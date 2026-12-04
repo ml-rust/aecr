@@ -1,0 +1,908 @@
+//! Pure, testable CLI subcommand handlers for `aecr`.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{BufReader, Read as _, Seek as _};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use aecr_ai::{McpContext, McpRouter, SpatialDiffSession, parse_tool_call_json};
+use aecr_codes::{BuildingComplianceInput, ComplianceEngine, JurisdictionTrack, Severity};
+use aecr_cost::{
+    BoqChangeKind, BoqCompiler, BoqDiff, BoqDocument, ElementInput, MalaysianState, RateBook,
+    WorkSection, diff_boq, format_myr_from_sen, from_pig_box_node, round_qty, to_csv, to_json,
+};
+use aecr_draw::{
+    DrawingScale, DrawingSheet, HatchPattern, PaperOrientation, PaperSize, SheetFormat,
+    SheetViewport, TitleBlockSpec,
+};
+use aecr_pig::{
+    ActorId, CheckKind, Command, ContentHash, Diagnostic, DiagnosticSeverity, NodePayload,
+    PigGraph, PigNode, RevisionId, Sha256Hasher, VerificationPipeline, VerificationTier,
+};
+use aecr_sync::{ContainerId, ContainerMetadata, SuitabilityCode, SyncError, promote_to_shared};
+use cadr::brep::{BrepModel, SolidId};
+use cadr::hlr::{HlrConfig, SectionPlane, SectionVolume, ViewProjection};
+use ifcr::ids::{IdsEvalConfig, IdsLimits, IdsStatus, parse_ids_reader, validate_ids_reader};
+use ifcr::schema::{build_spatial_tree_reader, extract_georeferencing_reader};
+use ifcr::step::{ScanLimits, index_reader, parse_header};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::error::CliError;
+use crate::project::{ProjectFile, ensure_parent_dir};
+
+/// Process exit codes emitted by `aecr` CLI subcommands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ExitCode {
+    /// Command completed and all validations passed.
+    Success = 0,
+    /// Usage, I/O, parsing, or runtime error occurred.
+    Error = 1,
+    /// Validation or statutory compliance check reported one or more failures.
+    CheckFailed = 2,
+}
+
+impl ExitCode {
+    /// Returns the numeric `u8` representation of this exit code.
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Pure subcommand execution outcome returned to the CLI entrypoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    /// Numeric exit code (`0` = success, `1` = error, `2` = check failed).
+    pub exit_code: u8,
+    /// Text or JSON payload to emit to `stdout`.
+    pub stdout: String,
+}
+
+/// Initializes a new `.aecr` JSON project file on disk.
+pub fn cmd_init(
+    out_path: &Path,
+    name: &str,
+    container_code: &str,
+    state: MalaysianState,
+    jurisdiction: JurisdictionTrack,
+) -> Result<CommandOutput, CliError> {
+    if name.trim().is_empty() {
+        return Err(CliError::Usage("project name must not be empty".to_owned()));
+    }
+    let container_id = ContainerId::parse(container_code)?;
+    let project = ProjectFile::new_default(name, container_id, state, jurisdiction);
+    project.save(out_path)?;
+
+    let stdout = format!(
+        "Initialized project '{}' ({}) [state: {}, jurisdiction: {}] at {}\n",
+        project.name,
+        project.container.id.canonical_code(),
+        project.state,
+        project.jurisdiction,
+        out_path.display()
+    );
+    Ok(CommandOutput {
+        exit_code: ExitCode::Success.as_u8(),
+        stdout,
+    })
+}
+
+/// Inspects an `.ifc` STEP model or `.aecr` project file and prints model metadata.
+pub fn cmd_info(path: &Path, json: bool) -> Result<CommandOutput, CliError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+
+    match ext.as_deref() {
+        Some("ifc") => inspect_ifc_info(path, json),
+        Some("aecr") => inspect_aecr_info(path, json),
+        _ => Err(CliError::Usage(format!(
+            "unsupported file extension for info: {} (expected .ifc or .aecr)",
+            path.display()
+        ))),
+    }
+}
+
+fn inspect_ifc_info(path: &Path, json: bool) -> Result<CommandOutput, CliError> {
+    let limits = ScanLimits::default();
+    let file = File::open(path)?;
+    let mut reader = BufReader::new(file);
+
+    let header_cap = limits
+        .max_header_bytes
+        .saturating_mul(2)
+        .saturating_add(256);
+    let mut header_probe = Vec::new();
+    (&mut reader)
+        .take(header_cap as u64)
+        .read_to_end(&mut header_probe)?;
+    let header = parse_header(&header_probe, &limits)?;
+    reader.rewind()?;
+
+    let index = index_reader(&mut reader, &limits)?;
+    let georef = extract_georeferencing_reader(&mut reader, &index, &limits)?;
+    let spatial = build_spatial_tree_reader(&mut reader, &index, &limits)?;
+
+    let schemas = &header.file_schema.schema_identifiers;
+    let entity_count = index.len();
+    let spatial_node_count = spatial.num_nodes();
+
+    let stdout = if json {
+        let geo_val = match &georef {
+            Some(geo) => json!({
+                "projected_crs": {
+                    "entity_id": geo.projected_crs.entity_id,
+                    "name": geo.projected_crs.name,
+                    "description": geo.projected_crs.description,
+                    "geodetic_datum": geo.projected_crs.geodetic_datum,
+                    "vertical_datum": geo.projected_crs.vertical_datum,
+                    "map_projection": geo.projected_crs.map_projection,
+                    "map_zone": geo.projected_crs.map_zone,
+                    "map_unit_to_meters": geo.projected_crs.map_unit_to_meters,
+                },
+                "map_conversion": {
+                    "entity_id": geo.map_conversion.entity_id,
+                    "source_crs_id": geo.map_conversion.source_crs_id,
+                    "target_crs_id": geo.map_conversion.target_crs_id,
+                    "eastings": geo.map_conversion.eastings,
+                    "northings": geo.map_conversion.northings,
+                    "orthogonal_height": geo.map_conversion.orthogonal_height,
+                    "x_axis_abscissa": geo.map_conversion.x_axis_abscissa,
+                    "x_axis_ordinate": geo.map_conversion.x_axis_ordinate,
+                    "scale": geo.map_conversion.scale,
+                },
+                "local_to_meters": geo.local_to_meters,
+            }),
+            None => Value::Null,
+        };
+        let payload = json!({
+            "kind": "ifc",
+            "path": path.display().to_string(),
+            "schema": schemas,
+            "file_name": header.file_name.name,
+            "entity_count": entity_count,
+            "spatial_node_count": spatial_node_count,
+            "georeferencing": geo_val,
+        });
+        json_pretty_line(&payload)?
+    } else {
+        let mut out = String::new();
+        let schema_label = if schemas.is_empty() {
+            "<none>".to_owned()
+        } else {
+            schemas.join(", ")
+        };
+        let _ = writeln!(out, "schema: {schema_label}");
+        let _ = writeln!(out, "entity_count: {entity_count}");
+        let _ = writeln!(out, "spatial_node_count: {spatial_node_count}");
+        match &georef {
+            Some(geo) => {
+                let crs_name = geo.projected_crs.name.as_deref().unwrap_or("<unnamed>");
+                let datum = geo
+                    .projected_crs
+                    .geodetic_datum
+                    .as_deref()
+                    .unwrap_or("<none>");
+                let _ = writeln!(out, "crs: {crs_name} (datum: {datum})");
+                let _ = writeln!(
+                    out,
+                    "map_conversion: eastings={}, northings={}, orthogonal_height={}, scale={}",
+                    geo.map_conversion.eastings,
+                    geo.map_conversion.northings,
+                    geo.map_conversion.orthogonal_height,
+                    geo.map_conversion.scale
+                );
+            }
+            None => {
+                let _ = writeln!(out, "crs: none");
+            }
+        }
+        out
+    };
+
+    Ok(CommandOutput {
+        exit_code: ExitCode::Success.as_u8(),
+        stdout,
+    })
+}
+
+fn inspect_aecr_info(path: &Path, json: bool) -> Result<CommandOutput, CliError> {
+    let project = ProjectFile::load(path)?;
+    let container_code = project.container.id.canonical_code();
+    let cde_state = project.container.state.to_string();
+    let revision = project.snapshot.revision.get();
+    let root_hash = project.snapshot.root_hash.to_hex();
+    let node_count = project.snapshot.nodes.len();
+
+    let stdout = if json {
+        let payload = json!({
+            "kind": "aecr",
+            "name": project.name,
+            "container": container_code,
+            "cde_state": cde_state,
+            "suitability": project.container.suitability.to_string(),
+            "container_revision": project.container.revision,
+            "revision": revision,
+            "root_hash": root_hash,
+            "node_count": node_count,
+            "state": project.state,
+            "jurisdiction": project.jurisdiction,
+            "history_len": project.history.len(),
+            "verification_count": project.verifications.len(),
+        });
+        json_pretty_line(&payload)?
+    } else {
+        let mut out = String::new();
+        let _ = writeln!(out, "name: {}", project.name);
+        let _ = writeln!(out, "container: {container_code}");
+        let _ = writeln!(out, "cde_state: {cde_state}");
+        let _ = writeln!(out, "revision: {revision}");
+        let _ = writeln!(out, "root_hash: {root_hash}");
+        let _ = writeln!(out, "node_count: {node_count}");
+        let _ = writeln!(out, "jurisdiction: {}", project.jurisdiction);
+        let _ = writeln!(out, "state: {}", project.state);
+        let _ = writeln!(out, "verification_count: {}", project.verifications.len());
+        out
+    };
+
+    Ok(CommandOutput {
+        exit_code: ExitCode::Success.as_u8(),
+        stdout,
+    })
+}
+
+/// Validates an IFC STEP file against a buildingSMART IDS 1.0 XML specification.
+pub fn cmd_validate(
+    ifc_path: &Path,
+    ids_path: &Path,
+    json: bool,
+) -> Result<CommandOutput, CliError> {
+    let mut ids_reader = BufReader::new(File::open(ids_path)?);
+    let doc = parse_ids_reader(&mut ids_reader, &IdsLimits::default())?;
+
+    let mut ifc_reader = BufReader::new(File::open(ifc_path)?);
+    let report = validate_ids_reader(
+        &mut ifc_reader,
+        &doc,
+        &ScanLimits::default(),
+        &IdsEvalConfig::default(),
+    )?;
+
+    let exit_code = match report.status {
+        IdsStatus::Pass => ExitCode::Success.as_u8(),
+        IdsStatus::Fail => ExitCode::CheckFailed.as_u8(),
+    };
+
+    let stdout = if json {
+        let specs: Vec<Value> = report
+            .specifications
+            .iter()
+            .map(|spec| {
+                let failures: Vec<Value> = spec
+                    .failures
+                    .iter()
+                    .map(|f| {
+                        json!({
+                            "entity_id": f.entity_id,
+                            "entity_type": f.entity_type,
+                            "kind": format!("{:?}", f.kind),
+                            "reason": f.reason,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "name": spec.name,
+                    "identifier": spec.identifier,
+                    "status": ids_status_label(spec.status),
+                    "applicable_count": spec.applicable_count,
+                    "passed_count": spec.passed_count,
+                    "failed_count": spec.failed_count,
+                    "failures": failures,
+                })
+            })
+            .collect();
+        let payload = json!({
+            "status": ids_status_label(report.status),
+            "specifications": specs,
+        });
+        json_pretty_line(&payload)?
+    } else {
+        let mut out = String::new();
+        let overall = ids_status_label(report.status);
+        let _ = writeln!(out, "status: {overall}");
+        for spec in &report.specifications {
+            let st = ids_status_label(spec.status);
+            let _ = writeln!(
+                out,
+                "specification '{}' [{}]: applicable={}, passed={}, failed={}",
+                spec.name, st, spec.applicable_count, spec.passed_count, spec.failed_count
+            );
+            for failure in &spec.failures {
+                let id_str = failure
+                    .entity_id
+                    .map_or_else(|| "-".to_owned(), |id| format!("#{id}"));
+                let type_str = failure.entity_type.as_deref().unwrap_or("-");
+                let _ = writeln!(
+                    out,
+                    "  {id_str} ({type_str}) [{:?}]: {}",
+                    failure.kind, failure.reason
+                );
+            }
+        }
+        out
+    };
+
+    Ok(CommandOutput { exit_code, stdout })
+}
+
+/// Compiles a deterministic Malaysian SMM2 / MyCESMM2 Bill of Quantities with optional VO diff.
+pub fn cmd_boq(
+    input_path: &Path,
+    state: Option<MalaysianState>,
+    format_csv: bool,
+    baseline_path: Option<&Path>,
+) -> Result<CommandOutput, CliError> {
+    let (project_name, resolved_state, elements) = load_boq_elements(input_path, state)?;
+    let rate_book = RateBook::default_malaysia_combined()?;
+    let compiler = BoqCompiler::new(rate_book, resolved_state);
+    let document = compiler.compile(&project_name, &elements)?;
+
+    let stdout = if let Some(base_path) = baseline_path {
+        let baseline_doc = load_baseline_boq(base_path, &compiler, state)?;
+        let diff = diff_boq(&baseline_doc, &document);
+        if format_csv {
+            boq_diff_to_csv(&diff)?
+        } else {
+            json_pretty_line(&diff)?
+        }
+    } else if format_csv {
+        to_csv(&document)?
+    } else {
+        append_newline(to_json(&document)?)
+    };
+
+    Ok(CommandOutput {
+        exit_code: ExitCode::Success.as_u8(),
+        stdout,
+    })
+}
+
+fn load_boq_elements(
+    path: &Path,
+    state_override: Option<MalaysianState>,
+) -> Result<(String, MalaysianState, Vec<ElementInput>), CliError> {
+    let raw = std::fs::read_to_string(path)?;
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('[') {
+        let elements: Vec<ElementInput> = serde_json::from_str(&raw)?;
+        let fallback_name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("BOQ Project")
+            .to_owned();
+        return Ok((
+            fallback_name,
+            state_override.unwrap_or(MalaysianState::Selangor),
+            elements,
+        ));
+    }
+
+    let project = ProjectFile::from_json_str(&raw)?;
+    let elements = extract_box_elements(project.snapshot.nodes.values())?;
+    let target_state = state_override.unwrap_or(project.state);
+    Ok((project.name, target_state, elements))
+}
+
+fn load_baseline_boq(
+    path: &Path,
+    compiler: &BoqCompiler,
+    state_override: Option<MalaysianState>,
+) -> Result<BoqDocument, CliError> {
+    let raw = std::fs::read_to_string(path)?;
+    if let Ok(doc) = serde_json::from_str::<BoqDocument>(&raw) {
+        return Ok(doc);
+    }
+
+    let (base_name, base_state, base_elements) = load_boq_elements(path, state_override)?;
+    if base_state == compiler.state() {
+        Ok(compiler.compile(&base_name, &base_elements)?)
+    } else {
+        let base_compiler = BoqCompiler::new(compiler.rate_book().clone(), base_state);
+        Ok(base_compiler.compile(&base_name, &base_elements)?)
+    }
+}
+
+fn extract_box_elements<'a>(
+    nodes: impl Iterator<Item = &'a PigNode>,
+) -> Result<Vec<ElementInput>, CliError> {
+    let mut elements = Vec::new();
+    for node in nodes {
+        if matches!(node.payload, NodePayload::BoxSolid { .. }) {
+            elements.push(from_pig_box_node(
+                node,
+                "JKR-CONC-G25",
+                WorkSection::ConcreteWork,
+            )?);
+        }
+    }
+    Ok(elements)
+}
+
+fn boq_diff_to_csv(diff: &BoqDiff) -> Result<String, CliError> {
+    let mut out = String::from(
+        "change,standard,section_label,rate_code,description,unit,baseline_qty,revised_qty,\
+         delta_qty,baseline_rate_myr,revised_rate_myr,baseline_amount_myr,revised_amount_myr,\
+         delta_amount_myr\n",
+    );
+    for item in &diff.items {
+        let change_label = match item.change {
+            BoqChangeKind::Added => "added",
+            BoqChangeKind::Omitted => "omitted",
+            BoqChangeKind::Modified => "modified",
+        };
+        push_csv_field(&mut out, change_label);
+        out.push(',');
+        push_csv_field(&mut out, item.standard.as_str());
+        out.push(',');
+        push_csv_field(&mut out, &item.section_label);
+        out.push(',');
+        push_csv_field(&mut out, &item.rate_code);
+        out.push(',');
+        push_csv_field(&mut out, &item.description);
+        out.push(',');
+        push_csv_field(&mut out, item.unit.as_str());
+        out.push(',');
+        push_csv_qty(&mut out, item.baseline_qty)?;
+        out.push(',');
+        push_csv_qty(&mut out, item.revised_qty)?;
+        out.push(',');
+        push_csv_qty(&mut out, item.delta_qty)?;
+        out.push(',');
+        push_csv_field(&mut out, &format_myr_from_sen(item.baseline_rate_sen));
+        out.push(',');
+        push_csv_field(&mut out, &format_myr_from_sen(item.revised_rate_sen));
+        out.push(',');
+        push_csv_field(&mut out, &format_myr_from_sen(item.baseline_amount_sen));
+        out.push(',');
+        push_csv_field(&mut out, &format_myr_from_sen(item.revised_amount_sen));
+        out.push(',');
+        push_csv_field(&mut out, &format_myr_from_sen(item.delta_amount_sen));
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn push_csv_field(out: &mut String, field: &str) {
+    if field.contains([',', '"', '\n', '\r']) {
+        out.push('"');
+        for ch in field.chars() {
+            if ch == '"' {
+                out.push('"');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+    } else {
+        out.push_str(field);
+    }
+}
+
+fn push_csv_qty(out: &mut String, val: f64) -> Result<(), CliError> {
+    if !val.is_finite() {
+        return Err(CliError::Cost(aecr_cost::CostError::ExportError {
+            reason: format!("non-finite quantity {val} in BOQ diff"),
+        }));
+    }
+    let clean = round_qty(val, 6);
+    let _ = write!(out, "{clean:.6}");
+    Ok(())
+}
+
+/// Evaluates Malaysian statutory compliance and optional ISO 19650 Shared promotion gating.
+pub fn cmd_check(
+    input_path: &Path,
+    jurisdiction_override: Option<JurisdictionTrack>,
+    promote_shared: bool,
+) -> Result<CommandOutput, CliError> {
+    let raw = std::fs::read_to_string(input_path)?;
+    let mut input: BuildingComplianceInput = serde_json::from_str(&raw)?;
+    if let Some(track) = jurisdiction_override {
+        input.jurisdiction = track;
+    }
+
+    let report = ComplianceEngine::evaluate(&input)?;
+    let exit_code = if report.summary.failed > 0 {
+        ExitCode::CheckFailed.as_u8()
+    } else {
+        ExitCode::Success.as_u8()
+    };
+
+    let stdout = if promote_shared {
+        let mut meta = ContainerMetadata::new_wip(
+            ContainerId::parse("AECR-CHK-ZZ-00-RP-A-0001")?,
+            "P01.01",
+            RevisionId(1),
+            ContentHash::ZERO,
+        );
+        let mut pipeline = VerificationPipeline::new();
+        pipeline.register_check(CheckKind::AlgebraicCodeCheck, VerificationTier::Tier1Commit);
+        let rev = RevisionId(1);
+        let diagnostics: Vec<Diagnostic> = report
+            .findings
+            .iter()
+            .filter(|f| f.severity == Severity::Fail)
+            .map(|f| Diagnostic {
+                node: f.node_id,
+                code: f.rule_id.clone(),
+                message: f.message.clone(),
+                severity: DiagnosticSeverity::Error,
+            })
+            .collect();
+        let _ = pipeline.record_result(CheckKind::AlgebraicCodeCheck, rev, rev, diagnostics);
+        let root_hash = Sha256Hasher::digest(report.to_json()?.as_bytes());
+
+        let promotion_json = match promote_to_shared(
+            &mut meta,
+            &pipeline,
+            rev,
+            0,
+            root_hash,
+            ActorId::new("aecr-cli"),
+            SuitabilityCode::S1,
+            0,
+            "Statutory compliance check gate",
+        ) {
+            Ok(transition) => json!({
+                "allowed": true,
+                "cde_state": meta.state.to_string(),
+                "suitability": meta.suitability.to_string(),
+                "transition": transition,
+            }),
+            Err(SyncError::PromotionBlocked(blocking)) => json!({
+                "allowed": false,
+                "cde_state": meta.state.to_string(),
+                "suitability": meta.suitability.to_string(),
+                "blocking_diagnostics": blocking,
+            }),
+            Err(other) => return Err(CliError::Sync(other)),
+        };
+
+        let combined = json!({
+            "report": report,
+            "promotion_gate": promotion_json,
+        });
+        json_pretty_line(&combined)?
+    } else {
+        append_newline(report.to_json()?)
+    };
+
+    Ok(CommandOutput { exit_code, stdout })
+}
+
+/// Rebuilds a 2D plan/section drawing sheet from an `.aecr` project and exports it.
+pub fn cmd_draw(
+    project_path: &Path,
+    format: SheetFormat,
+    out_path: &Path,
+) -> Result<CommandOutput, CliError> {
+    let project = ProjectFile::load(project_path)?;
+    let bus = project.to_command_bus()?;
+    let graph = bus.graph();
+    let geometry = build_draw_geometry(graph)?;
+
+    let cx = 0.5 * (geometry.min_pt[0] + geometry.max_pt[0]);
+    let cy = 0.5 * (geometry.min_pt[1] + geometry.max_pt[1]);
+    let cz_mid = 0.5 * (geometry.min_pt[2] + geometry.max_pt[2]);
+    let z_span = (geometry.max_pt[2] - geometry.min_pt[2]).max(1.0);
+    let xy_span = (geometry.max_pt[0] - geometry.min_pt[0])
+        .max(geometry.max_pt[1] - geometry.min_pt[1])
+        .max(1.0);
+
+    let scale = if xy_span * 10.0 <= 220.0 {
+        DrawingScale::scale_1_100()
+    } else if xy_span * 5.0 <= 220.0 {
+        DrawingScale::scale_1_200()
+    } else {
+        DrawingScale::custom((xy_span * 1000.0 / 220.0).ceil())?
+    };
+
+    let title_block = TitleBlockSpec {
+        project_title: project.name.clone(),
+        drawing_title: "PLAN SECTION".to_owned(),
+        drawing_no: project.container.id.canonical_code(),
+        revision: project.container.revision.clone(),
+        pbt_authority: project.jurisdiction.to_string(),
+        psp_name: "AECR CLI".to_owned(),
+        psp_reg_no: "-".to_owned(),
+        date_iso: "2026-01-01".to_owned(),
+        client_name: project.state.to_string(),
+        sheet_index: "1 OF 1".to_owned(),
+    };
+
+    let mut sheet = DrawingSheet::new(
+        PaperSize::IsoA3,
+        PaperOrientation::Landscape,
+        scale,
+        title_block,
+    );
+    sheet.add_viewport(SheetViewport {
+        id: "plan-section".to_owned(),
+        title: format!("PLAN SECTION AT Z={cz_mid:.2}M"),
+        view: ViewProjection::plan([cx, cy, geometry.min_pt[2]], z_span + 10.0)?,
+        section: Some(SectionVolume::half_space(SectionPlane::horizontal(cz_mid)?)),
+        hlr_config: HlrConfig::default(),
+        scale,
+        sheet_origin_mm: [210.0, 175.0],
+        default_hatch: HatchPattern::Diagonal45 { spacing_mm: 3.0 },
+        hatch_by_solid: BTreeMap::new(),
+        layer_by_solid: BTreeMap::new(),
+    });
+
+    let evaluated = sheet.rebuild(&geometry.brep, &geometry.solids, Some(graph))?;
+    let bytes = sheet.export(&evaluated, format)?;
+
+    ensure_parent_dir(out_path)?;
+    std::fs::write(out_path, &bytes)?;
+
+    let stdout = format!(
+        "Exported {:?} ({} bytes, {} primitives) to {}\n",
+        format,
+        bytes.len(),
+        evaluated.primitives.len(),
+        out_path.display()
+    );
+    Ok(CommandOutput {
+        exit_code: ExitCode::Success.as_u8(),
+        stdout,
+    })
+}
+
+struct DrawGeometry {
+    brep: BrepModel,
+    solids: Vec<SolidId>,
+    min_pt: [f64; 3],
+    max_pt: [f64; 3],
+}
+
+fn build_draw_geometry(graph: &PigGraph) -> Result<DrawGeometry, CliError> {
+    let mut brep = BrepModel::new();
+    let mut solids = Vec::new();
+    let mut min_pt = [f64::INFINITY; 3];
+    let mut max_pt = [f64::NEG_INFINITY; 3];
+
+    for node in graph.nodes().values() {
+        match &node.payload {
+            NodePayload::BoxSolid { origin, size } => {
+                let solid = brep.make_box(*origin, *size)?;
+                let _ = brep.check_manifold_and_euler(solid)?;
+                solids.push(solid);
+                let opposite = [
+                    origin[0] + size[0],
+                    origin[1] + size[1],
+                    origin[2] + size[2],
+                ];
+                expand_bounds(&mut min_pt, &mut max_pt, *origin, opposite, 0.0);
+            }
+            NodePayload::CylinderSolid {
+                origin,
+                axis,
+                radius,
+                height,
+            } => {
+                let solid = brep.make_cylinder(*origin, *axis, *radius, *height)?;
+                let _ = brep.check_manifold_and_euler(solid)?;
+                solids.push(solid);
+                let len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+                let dir = if len > 1e-12 {
+                    [axis[0] / len, axis[1] / len, axis[2] / len]
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
+                let top = [
+                    origin[0] + dir[0] * height,
+                    origin[1] + dir[1] * height,
+                    origin[2] + dir[2] * height,
+                ];
+                expand_bounds(&mut min_pt, &mut max_pt, *origin, top, radius.abs());
+            }
+            _ => {}
+        }
+    }
+
+    if solids.is_empty() {
+        return Err(CliError::Draw(aecr_draw::DrawError::EmptyDrawing));
+    }
+
+    Ok(DrawGeometry {
+        brep,
+        solids,
+        min_pt,
+        max_pt,
+    })
+}
+
+fn expand_bounds(min_pt: &mut [f64; 3], max_pt: &mut [f64; 3], a: [f64; 3], b: [f64; 3], pad: f64) {
+    for axis_idx in 0..3 {
+        let lo = a[axis_idx].min(b[axis_idx]) - pad;
+        let hi = a[axis_idx].max(b[axis_idx]) + pad;
+        min_pt[axis_idx] = min_pt[axis_idx].min(lo);
+        max_pt[axis_idx] = max_pt[axis_idx].max(hi);
+    }
+}
+
+/// Applies PIG commands or routes an AI MCP tool call against an `.aecr` project.
+pub fn cmd_apply(
+    project_path: &Path,
+    commands_json_path: Option<&Path>,
+    ai_tool_json_path: Option<&Path>,
+    commit: bool,
+    actor: &str,
+) -> Result<CommandOutput, CliError> {
+    if actor.trim().is_empty() {
+        return Err(CliError::Usage("actor must not be empty".to_owned()));
+    }
+    match (commands_json_path, ai_tool_json_path) {
+        (Some(cmds_path), None) => apply_command_batch(project_path, cmds_path, actor),
+        (None, Some(tool_path)) => apply_ai_tool(project_path, tool_path, commit, actor),
+        _ => Err(CliError::Usage(
+            "specify exactly one of --commands or --ai-tool".to_owned(),
+        )),
+    }
+}
+
+fn apply_command_batch(
+    project_path: &Path,
+    commands_json_path: &Path,
+    actor: &str,
+) -> Result<CommandOutput, CliError> {
+    let mut project = ProjectFile::load(project_path)?;
+    if project.container.is_immutable() {
+        return Err(CliError::Sync(SyncError::ContainerLocked(
+            project.container.state,
+        )));
+    }
+
+    let raw = std::fs::read_to_string(commands_json_path)?;
+    let value: Value = serde_json::from_str(&raw)?;
+    let commands: Vec<Command> = if value.is_array() {
+        serde_json::from_value(value)?
+    } else {
+        vec![serde_json::from_value(value)?]
+    };
+
+    let mut bus = project.to_command_bus()?;
+    let record = bus.apply_batch(ActorId::new(actor), current_utc_ns(), commands)?;
+    project.sync_from_bus(&bus);
+    project.save(project_path)?;
+
+    let summary = json!({
+        "committed": true,
+        "revision": project.snapshot.revision.get(),
+        "root_hash": project.snapshot.root_hash.to_hex(),
+        "node_count": project.snapshot.nodes.len(),
+        "record": record,
+    });
+    Ok(CommandOutput {
+        exit_code: ExitCode::Success.as_u8(),
+        stdout: json_pretty_line(&summary)?,
+    })
+}
+
+fn apply_ai_tool(
+    project_path: &Path,
+    ai_tool_json_path: &Path,
+    commit: bool,
+    actor: &str,
+) -> Result<CommandOutput, CliError> {
+    let mut project = ProjectFile::load(project_path)?;
+    let mut bus = project.to_command_bus()?;
+
+    let raw = std::fs::read_to_string(ai_tool_json_path)?;
+    let call = parse_tool_call_json(&raw)?;
+    let rate_book = RateBook::default_malaysia_combined()?;
+    let mut pipeline = VerificationPipeline::new();
+    for rec in &project.verifications {
+        pipeline.register_check(rec.check, rec.tier);
+        let _ = pipeline.record_result(
+            rec.check,
+            rec.revision,
+            bus.graph().revision(),
+            rec.diagnostics.clone(),
+        );
+        if let Some(waiver) = &rec.waiver {
+            pipeline.waive_check(waiver.clone())?;
+        }
+    }
+
+    let router = McpRouter::new();
+    if call.is_read_only() {
+        if commit {
+            return Err(CliError::Ai(aecr_ai::AiError::ReadToolNotAllowedInStage(
+                call.tool_name().to_owned(),
+            )));
+        }
+        let ctx = McpContext::new(&bus, &pipeline, &rate_book, project.state);
+        let result = router.dispatch_read(&call, &ctx)?;
+        return Ok(CommandOutput {
+            exit_code: ExitCode::Success.as_u8(),
+            stdout: json_pretty_line(&result)?,
+        });
+    }
+
+    let mut session = SpatialDiffSession::new();
+    let group_id = {
+        let ctx = McpContext::new(&bus, &pipeline, &rate_book, project.state);
+        router.stage_proposal(call, &mut session, &ctx)?
+    };
+    let staged_preview = session
+        .groups()
+        .iter()
+        .find(|g| g.id == group_id)
+        .cloned()
+        .ok_or(aecr_ai::AiError::GroupNotFound(group_id))?;
+
+    if !commit {
+        let payload = json!({
+            "committed": false,
+            "preview": staged_preview,
+        });
+        return Ok(CommandOutput {
+            exit_code: ExitCode::Success.as_u8(),
+            stdout: json_pretty_line(&payload)?,
+        });
+    }
+
+    if project.container.is_immutable() {
+        return Err(CliError::Sync(SyncError::ContainerLocked(
+            project.container.state,
+        )));
+    }
+
+    session.accept_group(group_id)?;
+    let committed_record =
+        session.commit_accepted(&mut bus, ActorId::new(actor), current_utc_ns())?;
+    project.sync_from_bus(&bus);
+    project.save(project_path)?;
+
+    let payload = json!({
+        "committed": true,
+        "revision": project.snapshot.revision.get(),
+        "root_hash": project.snapshot.root_hash.to_hex(),
+        "node_count": project.snapshot.nodes.len(),
+        "preview": staged_preview,
+        "record": committed_record,
+    });
+    Ok(CommandOutput {
+        exit_code: ExitCode::Success.as_u8(),
+        stdout: json_pretty_line(&payload)?,
+    })
+}
+
+const fn ids_status_label(status: IdsStatus) -> &'static str {
+    match status {
+        IdsStatus::Pass => "PASS",
+        IdsStatus::Fail => "FAIL",
+    }
+}
+
+fn json_pretty_line<T: Serialize>(value: &T) -> Result<String, CliError> {
+    let mut out = serde_json::to_string_pretty(value)?;
+    out.push('\n');
+    Ok(out)
+}
+
+fn append_newline(mut text: String) -> String {
+    text.push('\n');
+    text
+}
+
+fn current_utc_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}

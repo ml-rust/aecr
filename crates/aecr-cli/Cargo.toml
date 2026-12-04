@@ -12,7 +12,14 @@ publish.workspace = true
 aecr-ai = { workspace = true }
 aecr-codes = { workspace = true }
 aecr-cost = { workspace = true }
+aecr-draw = { workspace = true }
 aecr-pig = { workspace = true }
+aecr-sync = { workspace = true }
+cadr = { workspace = true }
+ifcr = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
 
 [lints]
 workspace = true
