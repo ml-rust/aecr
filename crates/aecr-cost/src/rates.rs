@@ -9,11 +9,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::CostError;
 use crate::units::{CurrencyCode, MeasureUnit, MeasurementStandard};
 
-const ISO_GENERIC_SI_JSON: &str = include_str!("../../../data/packs/iso/generic_si_rates.json");
-const MY_JKR_BUILDING_SAMPLE_JSON: &str =
-    include_str!("../../../data/packs/my/jkr_sor_building_sample.json");
+const ISO_GENERIC_SI_JSON: &str = include_str!("../packs/iso/generic_si_rates.json");
+const MY_JKR_BUILDING_SAMPLE_JSON: &str = include_str!("../packs/my/jkr_sor_building_sample.json");
 const MY_MYCESMM2_CIVIL_SAMPLE_JSON: &str =
-    include_str!("../../../data/packs/my/mycesmm2_civil_sample.json");
+    include_str!("../packs/my/mycesmm2_civil_sample.json");
 const BPS_DENOMINATOR: i128 = 10_000;
 const BPS_HALF: i128 = 5_000;
 

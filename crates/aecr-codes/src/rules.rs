@@ -7,11 +7,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::CodeError;
 use crate::jurisdiction::{AuthorityId, ClauseCitation, JurisdictionId, PurposeGroup};
 
-const ISO_BASELINE_JSON: &str = include_str!("../../../data/packs/iso/baseline_building_code.json");
-const MY_PENINSULAR_UBBL_JSON: &str =
-    include_str!("../../../data/packs/my/peninsular_ubbl_1984_2021.json");
-const MY_SARAWAK_SBO_JSON: &str = include_str!("../../../data/packs/my/sarawak_sbo_1994.json");
-const MY_SABAH_BY_LAWS_JSON: &str = include_str!("../../../data/packs/my/sabah_by_laws.json");
+const ISO_BASELINE_JSON: &str = include_str!("../packs/iso/baseline_building_code.json");
+const MY_PENINSULAR_UBBL_JSON: &str = include_str!("../packs/my/peninsular_ubbl_1984_2021.json");
+const MY_SARAWAK_SBO_JSON: &str = include_str!("../packs/my/sarawak_sbo_1994.json");
+const MY_SABAH_BY_LAWS_JSON: &str = include_str!("../packs/my/sabah_by_laws.json");
 
 const BUILTIN_IDS: [&str; 4] = [
     "iso-baseline",
