@@ -1,26 +1,15 @@
-//! Civil engineering authoring (TIN, earthworks, road alignments) and `hydr` stormwater bridge.
+//! Civil engineering authoring: TIN/DEM terrain, 3D alignments, earthworks, and MSMA stormwater.
 
-/// Civil infrastructure domain layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CivilDomain {
-    /// Survey TIN and cut-and-fill earthworks grading.
-    Earthworks,
-    /// Horizontal and vertical road corridor alignments.
-    RoadCorridor,
-    /// Stormwater runoff, detention storage, and open/piped drainage via `hydr`.
-    StormwaterDrainage,
-    /// Gravity sewerage network.
-    Sewerage,
-    /// Pressurized water reticulation network.
-    WaterReticulation,
-}
+pub mod alignment;
+pub mod earthworks;
+pub mod error;
+pub mod stormwater;
+pub mod tin;
 
-#[cfg(test)]
-mod tests {
-    use super::CivilDomain;
-
-    #[test]
-    fn civil_domains_are_distinct() {
-        assert_ne!(CivilDomain::Earthworks, CivilDomain::StormwaterDrainage);
-    }
-}
+pub use alignment::{Alignment3D, AlignmentSample, HorizontalElement, TurnSign, VerticalElement};
+pub use earthworks::{EarthworkSummary, compute_cut_fill_tin, earthwork_to_cost_inputs};
+pub use error::CivilError;
+pub use stormwater::{
+    CatchmentSpec, GreenAmptSoilSpec, IdfCurve, OsdEvaluationResult, OsdPondSpec, evaluate_msma_osd,
+};
+pub use tin::{CivilDomain, DemGrid, GradingPad, TinSurface};

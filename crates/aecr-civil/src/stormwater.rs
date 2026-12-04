@@ -1,0 +1,1024 @@
+//! MSMA 2nd Edition IDF storm curves, alternating-block hyetographs, and `hydr` OSD routing.
+
+use std::f64::consts::PI;
+
+use aecr_pig::{Diagnostic, DiagnosticSeverity, NodeId};
+use hydr::coupling::{
+    CoupledLevelPoolConfig, CoupledLevelPoolSetup, CoupledPoolAttachment, CoupledPoolConnection,
+    CoupledPoolInflowBinding, CoupledPoolSupport, RunoffPoolBatch, RunoffPoolConfig,
+    RunoffPoolForcingInterval, RunoffPoolInitialState, RunoffPoolMeteorology,
+    RunoffPoolOutletBinding, RunoffPoolSetup,
+};
+use hydr::runoff::{
+    ReservoirConfig, Subarea, SubcatchmentBatch, SubcatchmentConfig, SubcatchmentDefinition,
+    SubcatchmentGeometry, SubcatchmentInput, SubcatchmentParameters, SubcatchmentRouting,
+    SubcatchmentState,
+};
+use hydr::soil::ModifiedGreenAmptParameters;
+use hydr::storage::{
+    LevelPoolConfig, LevelPoolCurve, LevelPoolElement, LevelPoolKnot, LevelPoolState,
+};
+use hydr::structures::{
+    DirectionPolicy, GateApplicability, GateParameters, StructureCondition, StructureElement,
+    StructureLaw, StructureOperatingPoint, StructureOperation, SuppressedRectangularWeirParameters,
+    WeirApplicability,
+};
+use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime, ParallelismConfig};
+use serde::{Deserialize, Serialize};
+
+use crate::error::CivilError;
+
+const ORIFICE_CD: f64 = 0.62;
+const WEIR_CW: f64 = 1.70;
+const GRAVITY_M_PER_S2: f64 = 9.81;
+const COMMON_DATUM_LABEL: &str = "MSMA OSD local invert datum";
+const MAX_HYDR_STEP_S: f64 = 15.0;
+const MIN_HYDR_STEP_S: f64 = 1e-4;
+const MAX_SUBSTEPS_PER_BLOCK: usize = 50_000;
+
+/// MSMA 2nd Edition polynomial Intensity-Duration-Frequency (IDF) storm curve.
+///
+/// Computes design rainfall intensity `i` in `mm/hr` from storm duration `t` in minutes:
+/// `ln(i) = a + b * ln(t) + c * (ln(t))^2 + d * (ln(t))^3`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct IdfCurve {
+    /// Constant polynomial term `a`.
+    pub a: f64,
+    /// Linear `ln(t)` coefficient `b`.
+    pub b: f64,
+    /// Quadratic `(ln(t))^2` coefficient `c`.
+    pub c: f64,
+    /// Cubic `(ln(t))^3` coefficient `d`.
+    pub d: f64,
+    /// Average Recurrence Interval (ARI) in years (for example, `10.0` or `100.0`).
+    pub ari_years: f64,
+}
+
+/// Green-Ampt soil infiltration parameters for pervious subcatchment surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GreenAmptSoilSpec {
+    /// Wetting-front capillary suction head in meters (`m`, `>= 0.0`).
+    pub suction_m: f64,
+    /// Saturated hydraulic conductivity in meters per second (`m/s`, `> 0.0`).
+    pub conductivity_m_per_s: f64,
+    /// Initial/maximum soil moisture deficit (`0.0..=1.0`).
+    pub moisture_deficit: f64,
+}
+
+/// Urban or rural drainage catchment specification routed via `hydr::runoff`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CatchmentSpec {
+    /// Total catchment plan area in square meters (`m2`, `> 0.0`).
+    pub area_m2: f64,
+    /// Representative overland flow path length in meters (`m`, `> 0.0`).
+    pub flow_length_m: f64,
+    /// Average dimensionless overland slope (`m/m`, `> 0.0`).
+    pub slope: f64,
+    /// Impervious cover fraction (`0.0..=1.0`).
+    pub impervious_fraction: f64,
+    /// Overland Manning roughness coefficient (`n > 0.0`).
+    pub manning_n: f64,
+    /// Modified Green-Ampt soil parameters applied to pervious area (`1 - impervious_fraction`).
+    pub soil: GreenAmptSoilSpec,
+}
+
+/// On-Site Stormwater Detention (OSD) pond geometry and two-stage outlet specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OsdPondSpec {
+    /// Strictly increasing `(stage_m, surface_area_m2)` pairs on the pond datum (`>= 2` entries).
+    pub stage_area: Vec<(f64, f64)>,
+    /// Primary low-level circular orifice diameter in meters (`m`, `> 0.0`).
+    pub orifice_diameter_m: f64,
+    /// Emergency suppressed rectangular spillway weir crest width in meters (`m`, `> 0.0`).
+    pub emergency_weir_width_m: f64,
+    /// Emergency weir crest elevation on the `stage_area` datum (`> stage_area[0].0`).
+    pub emergency_weir_crest_m: f64,
+}
+
+/// Coupled MSMA 2nd Edition runoff and OSD detention routing verification result.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OsdEvaluationResult {
+    /// Peak pre-development catchment discharge in cubic meters per second (`m3/s`).
+    pub q_pre_peak_m3s: f64,
+    /// Peak undetained post-development catchment discharge in cubic meters per second (`m3/s`).
+    pub q_post_undetained_peak_m3s: f64,
+    /// Peak attenuated discharge leaving the OSD pond outlet in cubic meters per second (`m3/s`).
+    pub q_post_detained_peak_m3s: f64,
+    /// Maximum water depth reached above the OSD pond invert (`stage_area[0].0`) in meters (`m`).
+    pub max_pond_depth_m: f64,
+    /// Peak live stormwater storage detained above the OSD pond invert in cubic meters (`m3`).
+    pub peak_storage_m3: f64,
+    /// `true` when `q_post_detained_peak_m3s <= q_pre_peak_m3s` per MSMA 2nd Edition control criteria.
+    pub compliant: bool,
+}
+
+impl IdfCurve {
+    /// Representative Kuala Lumpur 10-year ARI MSMA polynomial IDF parameters.
+    pub const fn msma_kuala_lumpur_10yr() -> Self {
+        Self {
+            a: 5.1462,
+            b: 0.0644,
+            c: -0.0887,
+            d: 0.0044,
+            ari_years: 10.0,
+        }
+    }
+
+    /// Representative Kuala Lumpur 100-year ARI MSMA polynomial IDF parameters.
+    pub const fn msma_kuala_lumpur_100yr() -> Self {
+        Self {
+            a: 5.4210,
+            b: 0.0720,
+            c: -0.0860,
+            d: 0.0042,
+            ari_years: 100.0,
+        }
+    }
+
+    /// Validates polynomial coefficients and ARI value.
+    pub fn validate(&self) -> Result<(), CivilError> {
+        if !self.a.is_finite()
+            || !self.b.is_finite()
+            || !self.c.is_finite()
+            || !self.d.is_finite()
+            || !self.ari_years.is_finite()
+            || self.ari_years <= 0.0
+        {
+            return Err(CivilError::InvalidStormwater(
+                "IDF curve requires finite coefficients and positive ari_years".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Computes design rainfall intensity (`mm/hr`) for `duration_min > 0.0`.
+    pub fn intensity_mm_per_hr(&self, duration_min: f64) -> Result<f64, CivilError> {
+        self.validate()?;
+        if !duration_min.is_finite() || duration_min <= 0.0 {
+            return Err(CivilError::InvalidStormwater(format!(
+                "IDF duration_min must be finite and > 0 (got {duration_min})"
+            )));
+        }
+        let u = duration_min.ln();
+        let ln_i = self.a + self.b * u + self.c * u * u + self.d * u * u * u;
+        let intensity = ln_i.exp();
+        if !intensity.is_finite() || intensity <= 0.0 {
+            return Err(CivilError::InvalidStormwater(format!(
+                "IDF intensity overflow/underflow at duration_min={duration_min}: {intensity}"
+            )));
+        }
+        Ok(intensity)
+    }
+
+    /// Synthesizes an alternating-block design storm hyetograph (`m/s` per time block).
+    pub fn design_hyetograph_m_per_s(
+        &self,
+        duration_min: f64,
+        dt_s: f64,
+    ) -> Result<Vec<f64>, CivilError> {
+        self.validate()?;
+        if !duration_min.is_finite() || duration_min <= 0.0 || !dt_s.is_finite() || dt_s <= 0.0 {
+            return Err(CivilError::InvalidStormwater(format!(
+                "hyetograph requires finite positive duration_min ({duration_min}) and dt_s ({dt_s})"
+            )));
+        }
+
+        let total_s = duration_min * 60.0;
+        let n_blocks = ((total_s / dt_s).round() as usize).max(1);
+        let block_dt_s = total_s / n_blocks as f64;
+        let block_dt_min = block_dt_s / 60.0;
+
+        let mut prev_depth_mm = 0.0;
+        let mut sorted_rates_m_per_s = Vec::with_capacity(n_blocks);
+        for k in 1..=n_blocks {
+            let t_min = k as f64 * block_dt_min;
+            let intensity = self.intensity_mm_per_hr(t_min)?;
+            let cum_depth_mm = intensity * (t_min / 60.0);
+            let inc_mm = cum_depth_mm - prev_depth_mm;
+            if inc_mm < -1e-6 {
+                return Err(CivilError::InvalidStormwater(format!(
+                    "IDF curve yields decreasing cumulative depth at t={t_min} min (delta={inc_mm} mm)"
+                )));
+            }
+            let rate_m_per_s = (inc_mm.max(0.0) / 1_000.0) / block_dt_s;
+            sorted_rates_m_per_s.push(rate_m_per_s);
+            prev_depth_mm = cum_depth_mm;
+        }
+
+        sorted_rates_m_per_s.sort_by(|a, b| b.total_cmp(a));
+
+        let mut hyetograph = vec![0.0; n_blocks];
+        let center = (n_blocks - 1) / 2;
+        hyetograph[center] = sorted_rates_m_per_s[0];
+        let mut left = center;
+        let mut right = center;
+        let mut put_right = true;
+
+        for &rate in sorted_rates_m_per_s.iter().skip(1) {
+            if put_right && right + 1 < n_blocks {
+                right += 1;
+                hyetograph[right] = rate;
+            } else if left > 0 {
+                left -= 1;
+                hyetograph[left] = rate;
+            } else if right + 1 < n_blocks {
+                right += 1;
+                hyetograph[right] = rate;
+            }
+            put_right = !put_right;
+        }
+
+        Ok(hyetograph)
+    }
+}
+
+impl GreenAmptSoilSpec {
+    /// Converts SI Green-Ampt soil parameters into `hydr::soil::ModifiedGreenAmptParameters`.
+    pub fn to_hydr(&self) -> Result<ModifiedGreenAmptParameters, CivilError> {
+        ModifiedGreenAmptParameters::from_si(
+            self.suction_m,
+            self.conductivity_m_per_s,
+            self.moisture_deficit,
+        )
+        .map_err(|err| CivilError::Hydr(err.to_string()))
+    }
+}
+
+impl CatchmentSpec {
+    /// Validates physical parameters and builds checked `hydr::runoff::SubcatchmentParameters`.
+    pub fn to_hydr_parameters(&self) -> Result<SubcatchmentParameters, CivilError> {
+        let checks = [
+            ("area_m2", self.area_m2, true),
+            ("flow_length_m", self.flow_length_m, true),
+            ("slope", self.slope, true),
+            ("manning_n", self.manning_n, true),
+            ("impervious_fraction", self.impervious_fraction, false),
+        ];
+        for (name, val, strictly_pos) in checks {
+            if !val.is_finite() || (strictly_pos && val <= 0.0) || (!strictly_pos && val < 0.0) {
+                return Err(CivilError::InvalidStormwater(format!(
+                    "catchment {name} is invalid: {val}"
+                )));
+            }
+        }
+        if self.impervious_fraction > 1.0 {
+            return Err(CivilError::InvalidStormwater(format!(
+                "catchment impervious_fraction must be in [0, 1] (got {})",
+                self.impervious_fraction
+            )));
+        }
+
+        let width_m = self.area_m2 / self.flow_length_m;
+        if !width_m.is_finite() || width_m <= 0.0 {
+            return Err(CivilError::InvalidStormwater(
+                "derived catchment overland width_m must be finite and positive".to_owned(),
+            ));
+        }
+
+        let soil = if self.impervious_fraction < 1.0 {
+            Some(self.soil.to_hydr()?)
+        } else {
+            None
+        };
+
+        SubcatchmentParameters::new(
+            SubcatchmentGeometry {
+                total_area_m2: self.area_m2,
+                width_m,
+                slope: self.slope,
+                impervious_fraction: self.impervious_fraction,
+                zero_storage_impervious_fraction: 1.0,
+                impervious_manning: self.manning_n,
+                pervious_manning: self.manning_n,
+                impervious_depression_m: 0.0,
+                pervious_depression_m: 0.0,
+            },
+            soil,
+            SubcatchmentRouting::Direct,
+        )
+        .map_err(|err| CivilError::Hydr(err.to_string()))
+    }
+}
+
+impl OsdPondSpec {
+    /// Validates stage-area knots, orifice diameter, and emergency weir geometry.
+    pub fn validate(&self) -> Result<(), CivilError> {
+        if self.stage_area.len() < 2 {
+            return Err(CivilError::InvalidStormwater(
+                "OSD pond stage_area curve requires at least 2 knots".to_owned(),
+            ));
+        }
+        for (idx, &(stage_m, area_m2)) in self.stage_area.iter().enumerate() {
+            if !stage_m.is_finite() || !area_m2.is_finite() || area_m2 <= 0.0 {
+                return Err(CivilError::InvalidStormwater(format!(
+                    "OSD stage_area knot {idx} invalid: stage={stage_m}, area={area_m2}"
+                )));
+            }
+        }
+        for pair in self.stage_area.windows(2) {
+            if pair[1].0 <= pair[0].0 {
+                return Err(CivilError::InvalidStormwater(format!(
+                    "OSD stage_area stages must strictly increase: {} -> {}",
+                    pair[0].0, pair[1].0
+                )));
+            }
+        }
+        if !self.orifice_diameter_m.is_finite() || self.orifice_diameter_m <= 0.0 {
+            return Err(CivilError::InvalidStormwater(format!(
+                "OSD orifice_diameter_m must be finite and > 0 (got {})",
+                self.orifice_diameter_m
+            )));
+        }
+        if !self.emergency_weir_width_m.is_finite() || self.emergency_weir_width_m <= 0.0 {
+            return Err(CivilError::InvalidStormwater(format!(
+                "OSD emergency_weir_width_m must be finite and > 0 (got {})",
+                self.emergency_weir_width_m
+            )));
+        }
+        let base_stage = self.stage_area[0].0;
+        if !self.emergency_weir_crest_m.is_finite() || self.emergency_weir_crest_m <= base_stage {
+            return Err(CivilError::InvalidStormwater(format!(
+                "OSD emergency_weir_crest_m ({}) must exceed pond invert stage ({base_stage})",
+                self.emergency_weir_crest_m
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl OsdEvaluationResult {
+    /// Emits `aecr-pig` verification diagnostics for MSMA 2nd Edition OSD peak attenuation compliance.
+    pub fn to_verification_diagnostics(&self, node_id: Option<NodeId>) -> Vec<Diagnostic> {
+        let mut diagnostics = Vec::new();
+        if self.compliant {
+            diagnostics.push(Diagnostic {
+                node: node_id,
+                code: "MSMA_OSD_COMPLIANT".to_owned(),
+                message: format!(
+                    "OSD detained peak {:.4} m3/s <= pre-development peak {:.4} m3/s \
+                     (undetained {:.4} m3/s, max depth {:.3} m, peak storage {:.2} m3)",
+                    self.q_post_detained_peak_m3s,
+                    self.q_pre_peak_m3s,
+                    self.q_post_undetained_peak_m3s,
+                    self.max_pond_depth_m,
+                    self.peak_storage_m3
+                ),
+                severity: DiagnosticSeverity::Info,
+            });
+        } else {
+            diagnostics.push(Diagnostic {
+                node: node_id,
+                code: "MSMA_OSD_PEAK_EXCEEDED".to_owned(),
+                message: format!(
+                    "OSD detained peak {:.4} m3/s exceeds pre-development peak {:.4} m3/s \
+                     (max depth {:.3} m, peak storage {:.2} m3)",
+                    self.q_post_detained_peak_m3s,
+                    self.q_pre_peak_m3s,
+                    self.max_pond_depth_m,
+                    self.peak_storage_m3
+                ),
+                severity: DiagnosticSeverity::Error,
+            });
+        }
+
+        if self.q_post_detained_peak_m3s >= self.q_post_undetained_peak_m3s
+            && self.q_post_undetained_peak_m3s > 0.0
+        {
+            diagnostics.push(Diagnostic {
+                node: node_id,
+                code: "MSMA_OSD_NO_ATTENUATION".to_owned(),
+                message: format!(
+                    "OSD outflow {:.4} m3/s did not attenuate undetained peak {:.4} m3/s",
+                    self.q_post_detained_peak_m3s, self.q_post_undetained_peak_m3s
+                ),
+                severity: DiagnosticSeverity::Warning,
+            });
+        }
+        diagnostics
+    }
+}
+
+/// Evaluates pre-development vs post-development runoff and OSD detention routing via `hydr`.
+///
+/// Builds and advances `SubcatchmentBatch` models for pre-development and undetained
+/// post-development runoff, and a coupled `RunoffPoolBatch` routing post-development runoff
+/// through a level-pool OSD basin fitted with a primary invert orifice (`Cd = 0.62`,
+/// area-equivalent aperture) and emergency suppressed rectangular spillway weir (`Cw = 1.70`).
+pub fn evaluate_msma_osd(
+    pre: &CatchmentSpec,
+    post: &CatchmentSpec,
+    pond: &OsdPondSpec,
+    idf: &IdfCurve,
+    duration_min: f64,
+    dt_s: f64,
+) -> Result<OsdEvaluationResult, CivilError> {
+    pond.validate()?;
+    let hyetograph = idf.design_hyetograph_m_per_s(duration_min, dt_s)?;
+    let block_dt_s = (duration_min * 60.0) / hyetograph.len() as f64;
+
+    let q_pre_peak_m3s = simulate_catchment_peak(pre, &hyetograph, block_dt_s, "pre-dev")?;
+    let q_post_undetained_peak_m3s =
+        simulate_catchment_peak(post, &hyetograph, block_dt_s, "post-dev")?;
+    let (q_post_detained_peak_m3s, max_pond_depth_m, peak_storage_m3) =
+        simulate_coupled_osd(post, pond, &hyetograph, block_dt_s)?;
+
+    let compliant = q_post_detained_peak_m3s <= q_pre_peak_m3s + 1e-12;
+
+    Ok(OsdEvaluationResult {
+        q_pre_peak_m3s,
+        q_post_undetained_peak_m3s,
+        q_post_detained_peak_m3s,
+        max_pond_depth_m,
+        peak_storage_m3,
+        compliant,
+    })
+}
+
+fn hydr_cpu_client() -> CpuClient {
+    CpuClient::new(CpuDevice::new()).with_parallelism(ParallelismConfig::new(Some(1), None))
+}
+
+fn subcatchment_config_for_area(area_m2: f64) -> SubcatchmentConfig {
+    let tol_abs = 1e-9_f64.max(1e-11 * area_m2);
+    let soil_budget = 1e-9_f64.max(1e-10 * area_m2);
+    SubcatchmentConfig {
+        reservoir: ReservoirConfig {
+            volume_absolute: tol_abs,
+            ..ReservoirConfig::default()
+        },
+        max_cumulative_water_adjustment_m3: soil_budget,
+    }
+}
+
+fn simulate_catchment_peak(
+    spec: &CatchmentSpec,
+    hyetograph: &[f64],
+    block_dt_s: f64,
+    id: &str,
+) -> Result<f64, CivilError> {
+    let params = spec.to_hydr_parameters()?;
+    let init_state =
+        SubcatchmentState::initialized(&params).map_err(|err| CivilError::Hydr(err.to_string()))?;
+    let config = subcatchment_config_for_area(spec.area_m2);
+    let mut batch = SubcatchmentBatch::<CpuRuntime>::new(
+        hydr_cpu_client(),
+        vec![SubcatchmentDefinition {
+            id: id.to_owned(),
+            parameters: params,
+        }],
+        vec![init_state],
+        0.0,
+        config,
+    )
+    .map_err(|err| CivilError::Hydr(err.to_string()))?;
+
+    let sub_steps = ((block_dt_s / MAX_HYDR_STEP_S).ceil() as usize).max(1);
+    let sub_dt_s = block_dt_s / sub_steps as f64;
+    let mut peak_q = 0.0_f64;
+
+    for (block_idx, &rain_rate) in hyetograph.iter().enumerate() {
+        let block_start = block_idx as f64 * block_dt_s;
+        for s in 1..=sub_steps {
+            let target_t = if s == sub_steps {
+                (block_idx + 1) as f64 * block_dt_s
+            } else {
+                block_start + s as f64 * sub_dt_s
+            };
+            let actual_dt = target_t - batch.time();
+            let trial = batch
+                .trial_to(
+                    target_t,
+                    &[SubcatchmentInput {
+                        rain_rate_m_per_s: rain_rate,
+                        potential_evaporation_m_per_s: 0.0,
+                        external_runon_volumes_m3: [0.0; 3],
+                    }],
+                )
+                .map_err(|err| CivilError::Hydr(err.to_string()))?;
+            let outputs = trial
+                .outputs()
+                .map_err(|err| CivilError::Hydr(err.to_string()))?;
+            let out = outputs
+                .first()
+                .ok_or_else(|| CivilError::Hydr("missing subcatchment step output".to_owned()))?;
+            if actual_dt > 0.0 {
+                peak_q = peak_q.max(out.outlet_volume_m3 / actual_dt);
+            }
+            batch = trial.into_next();
+        }
+    }
+
+    Ok(peak_q)
+}
+
+fn simulate_coupled_osd(
+    post: &CatchmentSpec,
+    pond: &OsdPondSpec,
+    hyetograph: &[f64],
+    block_dt_s: f64,
+) -> Result<(f64, f64, f64), CivilError> {
+    let (setup, initial, min_step, step_cap) = build_coupled_osd_setup(post, pond, block_dt_s)?;
+    let batch = RunoffPoolBatch::<CpuRuntime>::new(hydr_cpu_client(), setup, initial)
+        .map_err(|err| CivilError::Hydr(err.to_string()))?;
+    run_coupled_osd_loop(batch, hyetograph, block_dt_s, min_step, step_cap)
+}
+
+const TAILWATER_FLOOR_STAGE_M: f64 = -10.0;
+
+fn build_osd_curves(
+    pond: &OsdPondSpec,
+    post_area_m2: f64,
+) -> Result<(LevelPoolCurve, LevelPoolCurve, f64), CivilError> {
+    // Shift elevations onto a local invert datum (invert = 0.0 m) so small early-storm
+    // midpoint stages stay strictly positive above origin even on high survey datums.
+    let base_stage = pond.stage_area[0].0;
+    let mut osd_knots = Vec::with_capacity(pond.stage_area.len() + 1);
+    osd_knots.push(LevelPoolKnot {
+        volume_m3: 0.0,
+        stage_m: 0.0,
+    });
+    let mut cum_vol = 0.0;
+    for pair in pond.stage_area.windows(2) {
+        let dh = pair[1].0 - pair[0].0;
+        let avg_area = 0.5 * (pair[0].1 + pair[1].1);
+        cum_vol += avg_area * dh;
+        osd_knots.push(LevelPoolKnot {
+            volume_m3: cum_vol,
+            stage_m: pair[1].0 - base_stage,
+        });
+    }
+    let &(top_stage, top_area) = pond
+        .stage_area
+        .last()
+        .ok_or_else(|| CivilError::InvalidStormwater("OSD stage_area curve is empty".to_owned()))?;
+    let headroom_m = 20.0;
+    let rel_top_stage = (top_stage - base_stage) + headroom_m;
+    osd_knots.push(LevelPoolKnot {
+        volume_m3: cum_vol + top_area * headroom_m,
+        stage_m: rel_top_stage,
+    });
+
+    let osd_curve = LevelPoolCurve::new(
+        osd_knots,
+        COMMON_DATUM_LABEL.to_owned(),
+        "Trapezoidal OSD detention pond stage-volume curve".to_owned(),
+    )
+    .map_err(|err| CivilError::Hydr(err.to_string()))?;
+
+    // Receiving tailwater channel/drain modeled as a large constant-area pool below the pond invert
+    // so the invert orifice drains freely across partial-opening and full-aperture regimes.
+    let tail_area = (10.0 * post_area_m2).max(1.0e4);
+    let tail_init_vol = tail_area * 1.0;
+    let tail_top_vol = tail_area * (rel_top_stage - TAILWATER_FLOOR_STAGE_M);
+    let outlet_curve = LevelPoolCurve::new(
+        vec![
+            LevelPoolKnot {
+                volume_m3: 0.0,
+                stage_m: TAILWATER_FLOOR_STAGE_M,
+            },
+            LevelPoolKnot {
+                volume_m3: tail_top_vol,
+                stage_m: rel_top_stage,
+            },
+        ],
+        COMMON_DATUM_LABEL.to_owned(),
+        "Receiving storm drain tailwater basin".to_owned(),
+    )
+    .map_err(|err| CivilError::Hydr(err.to_string()))?;
+
+    Ok((osd_curve, outlet_curve, tail_init_vol))
+}
+
+fn build_osd_outlet_structures(
+    pond: &OsdPondSpec,
+    base_stage: f64,
+) -> Result<(StructureElement, StructureElement, f64), CivilError> {
+    // Area-equivalent hydrostatic aperture at the pond invert (`width * opening = pi * D^2 / 4`).
+    // Using the continuous hydrostatic aperture avoids the infinite dQ/dh singularity of a doubly
+    // flooded submerged-orifice connection at dh = 0 while preserving free/submerged orifice flow.
+    let orifice_area_m2 = PI * (0.5 * pond.orifice_diameter_m).powi(2);
+    let orifice_opening_m = pond.orifice_diameter_m;
+    let orifice_width_m = orifice_area_m2 / orifice_opening_m;
+    let orifice = StructureElement {
+        id: "osd-primary-orifice".to_owned(),
+        endpoint_a: "osd".to_owned(),
+        endpoint_b: "outlet".to_owned(),
+        datum: COMMON_DATUM_LABEL.to_owned(),
+        direction: DirectionPolicy::AtoBOnly,
+        law: StructureLaw::HydrostaticRectangularGate(
+            GateParameters::new(
+                orifice_width_m,
+                0.0,
+                orifice_opening_m,
+                ORIFICE_CD,
+                GRAVITY_M_PER_S2,
+                GateApplicability {
+                    coefficient_provenance: "MSMA 2nd Ed. sharp-edged orifice Cd = 0.62".to_owned(),
+                    hydrostatic_quiescent_pool_assertion:
+                        "Quiescent OSD detention basin discharges to lower receiving drain"
+                            .to_owned(),
+                    free_submerged_aperture_applicability:
+                        "Area-equivalent orifice aperture admits partial-head and full-head outflow"
+                            .to_owned(),
+                    unobstructed_aperture_assertion:
+                        "Unobstructed pond invert outlet opening into receiving chamber".to_owned(),
+                    symmetric_reversal: false,
+                },
+            )
+            .map_err(|err| CivilError::Hydr(err.to_string()))?,
+        ),
+        condition: StructureCondition::AsBuilt,
+    };
+
+    let rel_weir_crest_m = pond.emergency_weir_crest_m - base_stage;
+    let weir = StructureElement {
+        id: "osd-emergency-weir".to_owned(),
+        endpoint_a: "osd".to_owned(),
+        endpoint_b: "outlet".to_owned(),
+        datum: COMMON_DATUM_LABEL.to_owned(),
+        direction: DirectionPolicy::AtoBOnly,
+        law: StructureLaw::SuppressedRectangularWeir(
+            SuppressedRectangularWeirParameters::new(
+                pond.emergency_weir_width_m,
+                rel_weir_crest_m,
+                WEIR_CW,
+                WeirApplicability {
+                    coefficient_provenance: "MSMA 2nd Ed. rectangular spillway weir Cw = 1.70"
+                        .to_owned(),
+                    free_nappe_and_approach_assertion:
+                        "Emergency spillway crest discharges cleanly over OSD perimeter".to_owned(),
+                    submergence_correction_assertion:
+                        "Adopted Villemonte submergence correction where downstream rises"
+                            .to_owned(),
+                    symmetric_reversal: false,
+                },
+            )
+            .map_err(|err| CivilError::Hydr(err.to_string()))?,
+        ),
+        condition: StructureCondition::AsBuilt,
+    };
+
+    Ok((orifice, weir, orifice_opening_m))
+}
+
+fn build_coupled_osd_setup(
+    post: &CatchmentSpec,
+    pond: &OsdPondSpec,
+    block_dt_s: f64,
+) -> Result<(RunoffPoolSetup, RunoffPoolInitialState, f64, f64), CivilError> {
+    let post_params = post.to_hydr_parameters()?;
+    let post_state = SubcatchmentState::initialized(&post_params)
+        .map_err(|err| CivilError::Hydr(err.to_string()))?;
+
+    let base_stage = pond.stage_area[0].0;
+    let (osd_curve, outlet_curve, tail_init_vol) = build_osd_curves(pond, post.area_m2)?;
+    let (orifice, weir, orifice_opening_m) = build_osd_outlet_structures(pond, base_stage)?;
+
+    let catchment_id = "post-dev-catchment".to_owned();
+    let mut external_inflows = Vec::new();
+    let mut outlets = Vec::new();
+    for subarea in Subarea::ALL {
+        if post_params.area_m2(subarea) > 0.0 && post_params.donor_fraction(subarea) < 1.0 {
+            let boundary_id = format!("post-outlet-{}", subarea.index());
+            external_inflows.push(CoupledPoolInflowBinding {
+                boundary_id: boundary_id.clone(),
+                pool_id: "osd".to_owned(),
+                input_id: format!("post-export-{}", subarea.index()),
+                physical_support_id: format!("post-subarea-{}", subarea.index()),
+                boundary_assertion: "Post-development catchment runoff drains freely into OSD pond"
+                    .to_owned(),
+                ownership_assertion: "Catchment area is disjoint from OSD detention pond footprint"
+                    .to_owned(),
+            });
+            outlets.push(RunoffPoolOutletBinding {
+                subcatchment_id: catchment_id.clone(),
+                subarea,
+                boundary_id,
+                free_outlet_assertion:
+                    "Overland runoff discharges above pond invert with no backwater feedback"
+                        .to_owned(),
+                nonoverlap_assertion:
+                    "Catchment hydrology excludes OSD basin storage and direct basin rainfall"
+                        .to_owned(),
+            });
+        }
+    }
+
+    let step_cap = block_dt_s.min(MAX_HYDR_STEP_S);
+    let min_step = MIN_HYDR_STEP_S.min(0.25 * step_cap).max(1e-9);
+    let pond_area_scale = pond.stage_area[0].1.max(1.0);
+    let transfer_tol = 1e-8_f64.max(1e-9 * pond_area_scale);
+    let mass_tol = 1e-7_f64.max(1e-9 * (tail_init_vol + post.area_m2));
+    let pool_config = CoupledLevelPoolConfig {
+        storage: LevelPoolConfig {
+            volume_absolute: 1e-8_f64.max(1e-10 * tail_init_vol),
+            volume_relative: 1e-11,
+        },
+        head_absolute_m: 1e-6,
+        transfer_absolute_m3: transfer_tol,
+        mass_absolute_m3: mass_tol,
+        mass_relative: 1e-10,
+        minimum_step_s: min_step,
+        maximum_step_s: step_cap,
+        iteration_limit: 128,
+        retry_limit: 16,
+    };
+
+    let pools_setup = CoupledLevelPoolSetup {
+        source_policies: None,
+        external_inflows,
+        pools: vec![
+            LevelPoolElement {
+                id: "osd".to_owned(),
+                curve: osd_curve,
+                connected_pool_assertion: "Level-pool MSMA OSD detention storage basin".to_owned(),
+                storage_support_identity: "osd-pond-storage".to_owned(),
+            },
+            LevelPoolElement {
+                id: "outlet".to_owned(),
+                curve: outlet_curve,
+                connected_pool_assertion: "Receiving drainage trunk tailwater pool".to_owned(),
+                storage_support_identity: "receiving-drain-storage".to_owned(),
+            },
+        ],
+        pool_support: vec![
+            CoupledPoolSupport {
+                pool_id: "osd".to_owned(),
+                zero_volume_stage_m: 0.0,
+                zero_volume_limit_assertion: "OSD detention basin invert floor datum".to_owned(),
+            },
+            CoupledPoolSupport {
+                pool_id: "outlet".to_owned(),
+                zero_volume_stage_m: TAILWATER_FLOOR_STAGE_M,
+                zero_volume_limit_assertion: "Receiving outlet chamber floor datum".to_owned(),
+            },
+        ],
+        structures: vec![orifice, weir],
+        operations: vec![
+            StructureOperation {
+                structure_id: "osd-primary-orifice".to_owned(),
+                operating_point: StructureOperatingPoint::GateOpening {
+                    opening_m: orifice_opening_m,
+                },
+            },
+            StructureOperation {
+                structure_id: "osd-emergency-weir".to_owned(),
+                operating_point: StructureOperatingPoint::Passive,
+            },
+        ],
+        connections: vec![
+            CoupledPoolConnection {
+                structure_id: "osd-primary-orifice".to_owned(),
+                endpoint_a: CoupledPoolAttachment {
+                    pool_id: "osd".to_owned(),
+                    bed_elevation_m: 0.0,
+                    physical_connection_assertion: "Orifice sits flush on OSD invert".to_owned(),
+                },
+                endpoint_b: CoupledPoolAttachment {
+                    pool_id: "outlet".to_owned(),
+                    bed_elevation_m: TAILWATER_FLOOR_STAGE_M,
+                    physical_connection_assertion: "Tailwater discharge chamber downstream"
+                        .to_owned(),
+                },
+            },
+            CoupledPoolConnection {
+                structure_id: "osd-emergency-weir".to_owned(),
+                endpoint_a: CoupledPoolAttachment {
+                    pool_id: "osd".to_owned(),
+                    bed_elevation_m: 0.0,
+                    physical_connection_assertion: "Emergency spillway weir on OSD pond rim"
+                        .to_owned(),
+                },
+                endpoint_b: CoupledPoolAttachment {
+                    pool_id: "outlet".to_owned(),
+                    bed_elevation_m: TAILWATER_FLOOR_STAGE_M,
+                    physical_connection_assertion: "Spillway discharges to receiving drain"
+                        .to_owned(),
+                },
+            },
+        ],
+        config: pool_config,
+    };
+
+    let setup = RunoffPoolSetup {
+        subcatchments: vec![SubcatchmentDefinition {
+            id: catchment_id,
+            parameters: post_params,
+        }],
+        runoff_config: subcatchment_config_for_area(post.area_m2),
+        pools: pools_setup,
+        outlets,
+        config: RunoffPoolConfig {
+            minimum_step_s: min_step,
+            maximum_step_s: step_cap,
+            retry_limit: 16,
+            mass_absolute_m3: mass_tol,
+            mass_relative: 1e-10,
+        },
+    };
+
+    let initial = RunoffPoolInitialState {
+        time_s: 0.0,
+        subcatchments: vec![post_state],
+        pools: vec![
+            LevelPoolState { volume_m3: 0.0 },
+            LevelPoolState {
+                volume_m3: tail_init_vol,
+            },
+        ],
+    };
+
+    Ok((setup, initial, min_step, step_cap))
+}
+
+fn run_coupled_osd_loop(
+    mut batch: RunoffPoolBatch<CpuRuntime>,
+    hyetograph: &[f64],
+    block_dt_s: f64,
+    min_step: f64,
+    step_cap: f64,
+) -> Result<(f64, f64, f64), CivilError> {
+    let mut q_peak = 0.0_f64;
+    let mut max_depth_m = 0.0_f64;
+    let mut peak_storage_m3 = 0.0_f64;
+    let mut dt_guess = step_cap;
+
+    for (block_idx, &rain_rate) in hyetograph.iter().enumerate() {
+        let block_start = (block_idx as f64 * block_dt_s).min(batch.time());
+        let block_end = (block_idx + 1) as f64 * block_dt_s;
+        let forcing = RunoffPoolForcingInterval {
+            start_s: block_start,
+            end_s: block_end,
+            subcatchments: vec![RunoffPoolMeteorology {
+                rain_rate_m_per_s: rain_rate,
+                potential_evaporation_m_per_s: 0.0,
+            }],
+            pool_sources: None,
+        };
+
+        let mut substeps = 0usize;
+        while batch.time() + 1e-9 < block_end {
+            substeps += 1;
+            if substeps > MAX_SUBSTEPS_PER_BLOCK {
+                return Err(CivilError::Hydr(format!(
+                    "coupled runoff-pool routing exceeded {MAX_SUBSTEPS_PER_BLOCK} substeps in block {block_idx}"
+                )));
+            }
+            let t_now = batch.time();
+            let mut target = (t_now + dt_guess).min(block_end);
+            if block_end - t_now <= step_cap && block_end - target < 0.05 * dt_guess {
+                target = block_end;
+            }
+            let next = batch
+                .trial_with_forcing_to(target, &forcing)
+                .map_err(|err| CivilError::Hydr(err.to_string()))?
+                .into_next();
+            if !next.time().is_finite() || next.time() <= t_now {
+                return Err(CivilError::Hydr(format!(
+                    "coupled runoff-pool step failed to advance time beyond {t_now}s"
+                )));
+            }
+            let step_diag = next
+                .last_step()
+                .map_err(|err| CivilError::Hydr(err.to_string()))?
+                .ok_or_else(|| {
+                    CivilError::Hydr("missing runoff-pool step diagnostics".to_owned())
+                })?;
+            let pool_step = next
+                .pools()
+                .last_step()
+                .map_err(|err| CivilError::Hydr(err.to_string()))?
+                .ok_or_else(|| {
+                    CivilError::Hydr("missing coupled level pool step diagnostics".to_owned())
+                })?;
+            let sub_dt = pool_step.end_s - pool_step.start_s;
+            if sub_dt > 0.0 {
+                let outflow_vol: f64 = pool_step.transfers.iter().map(|t| t.signed_volume_m3).sum();
+                q_peak = q_peak.max(outflow_vol / sub_dt);
+            }
+            let osd_out = next
+                .pools()
+                .pools()
+                .outputs()
+                .map_err(|err| CivilError::Hydr(err.to_string()))?;
+            if let Some(osd) = osd_out.first() {
+                if let Some(stage_m) = osd.stage_m {
+                    max_depth_m = max_depth_m.max(stage_m.max(0.0));
+                }
+                peak_storage_m3 = peak_storage_m3.max(osd.volume_m3.max(0.0));
+            }
+            let actual_dt = next.time() - t_now;
+            if next.time() + 1e-12 < target || step_diag.retries > 0 || pool_step.retries > 0 {
+                dt_guess = actual_dt.max(min_step);
+            } else {
+                dt_guess = (dt_guess * 1.5).min(step_cap);
+            }
+            batch = next;
+        }
+    }
+
+    Ok((q_peak, max_depth_m, peak_storage_m3))
+}
+
+#[cfg(test)]
+mod tests {
+    use aecr_pig::{DiagnosticSeverity, NodeId};
+
+    use super::{CatchmentSpec, GreenAmptSoilSpec, IdfCurve, OsdPondSpec, evaluate_msma_osd};
+    use crate::error::CivilError;
+
+    #[test]
+    fn msma_idf_and_alternating_block_hyetograph_conserve_storm_depth() -> Result<(), CivilError> {
+        let idf = IdfCurve::msma_kuala_lumpur_10yr();
+        let i5 = idf.intensity_mm_per_hr(5.0)?;
+        let i60 = idf.intensity_mm_per_hr(60.0)?;
+        let i180 = idf.intensity_mm_per_hr(180.0)?;
+        assert!(i5 > i60 && i60 > i180 && i180 > 0.0);
+
+        let dt_s = 300.0;
+        let duration_min = 60.0;
+        let hyetograph = idf.design_hyetograph_m_per_s(duration_min, dt_s)?;
+        assert_eq!(hyetograph.len(), 12);
+
+        // Peak block must be near the storm center.
+        let peak_idx = hyetograph
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .ok_or_else(|| CivilError::InvalidStormwater("empty hyetograph".to_owned()))?;
+        assert!(peak_idx == 5 || peak_idx == 6);
+
+        // Total storm depth from hyetograph must match IDF 60-minute total depth.
+        let total_m: f64 = hyetograph.iter().map(|&r| r * dt_s).sum();
+        let expected_m = (i60 * (duration_min / 60.0)) / 1_000.0;
+        assert!((total_m - expected_m).abs() < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn hydr_msma_osd_attenuates_post_development_peak_and_emits_diagnostics()
+    -> Result<(), CivilError> {
+        let sandy_clay = GreenAmptSoilSpec {
+            suction_m: 0.11,
+            conductivity_m_per_s: 3.0e-6,
+            moisture_deficit: 0.25,
+        };
+        let pre = CatchmentSpec {
+            area_m2: 10_000.0,
+            flow_length_m: 100.0,
+            slope: 0.01,
+            impervious_fraction: 0.10,
+            manning_n: 0.15,
+            soil: sandy_clay,
+        };
+        let post = CatchmentSpec {
+            area_m2: 10_000.0,
+            flow_length_m: 100.0,
+            slope: 0.015,
+            impervious_fraction: 0.85,
+            manning_n: 0.015,
+            soil: sandy_clay,
+        };
+        let pond = OsdPondSpec {
+            stage_area: vec![(125.0, 220.0), (126.0, 260.0), (127.0, 300.0)],
+            orifice_diameter_m: 0.20,
+            emergency_weir_width_m: 2.0,
+            emergency_weir_crest_m: 126.5,
+        };
+        let idf = IdfCurve::msma_kuala_lumpur_10yr();
+
+        let res = evaluate_msma_osd(&pre, &post, &pond, &idf, 30.0, 120.0)?;
+        assert!(res.q_pre_peak_m3s > 0.0);
+        assert!(res.q_post_undetained_peak_m3s > res.q_pre_peak_m3s);
+        assert!(
+            res.q_post_detained_peak_m3s < res.q_post_undetained_peak_m3s,
+            "detained {} must be below undetained {}",
+            res.q_post_detained_peak_m3s,
+            res.q_post_undetained_peak_m3s
+        );
+        assert!(res.compliant);
+        assert!(res.max_pond_depth_m > 0.0 && res.max_pond_depth_m < 2.0);
+        assert!(res.peak_storage_m3 > 0.0);
+
+        let diags = res.to_verification_diagnostics(Some(NodeId(99)));
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].node, Some(NodeId(99)));
+        assert_eq!(diags[0].severity, DiagnosticSeverity::Info);
+        assert_eq!(diags[0].code, "MSMA_OSD_COMPLIANT");
+
+        // Verify undersized pond / huge orifice fails compliance with Error diagnostic.
+        let oversized_orifice = OsdPondSpec {
+            stage_area: vec![(0.0, 20.0), (2.0, 25.0)],
+            orifice_diameter_m: 0.80,
+            emergency_weir_width_m: 3.0,
+            emergency_weir_crest_m: 0.8,
+        };
+        let fail_res = evaluate_msma_osd(&pre, &post, &oversized_orifice, &idf, 30.0, 120.0)?;
+        assert!(!fail_res.compliant);
+        let fail_diags = fail_res.to_verification_diagnostics(Some(NodeId(100)));
+        assert_eq!(fail_diags[0].severity, DiagnosticSeverity::Error);
+        assert_eq!(fail_diags[0].code, "MSMA_OSD_PEAK_EXCEEDED");
+        Ok(())
+    }
+}
