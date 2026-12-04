@@ -1,0 +1,37 @@
+# Rust build output
+/target/
+
+# Local dependency overrides
+/.cargo/config.toml
+/.ci-dependencies/
+
+# Agent session state, internal plans, research, and scratch
+/.agents/prep/
+/.codex/prep/
+/.claude/prep/
+/research/
+/plans/
+/devlog/
+/tmp-artifacts/
+/resource/
+
+# Local models, large fixtures, and generated output
+/output/
+*.aecr-cache
+*.ifc
+*.dwg
+*.rvt
+!tests/fixtures/*.ifc
+
+# Python helper bytecode
+__pycache__/
+
+# Credentials and machine-local files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+.DS_Store
+*~
