@@ -1,0 +1,990 @@
+//! Parametric Intent Graph (PIG): typed DAG, cycle checks, dirty tracking, and SHA-256 hashing.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::datum::{DatumAnchor, FaceSignatureRef, SurfaceKindRef};
+use crate::error::PigError;
+use crate::ids::{ContentHash, ElementGuid, NodeId, RevisionId, Sha256Hasher};
+
+/// Semantic category of a node in a [`PigGraph`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum NodeKind {
+    /// Reference datum (grid axis, storey level, or datum plane).
+    Datum,
+    /// Scalar engineering or dimensional parameter.
+    Parameter,
+    /// 2D/3D geometric sketch constraint relation.
+    SketchConstraint,
+    /// Solid B-Rep primitive or parametric feature body.
+    SolidFeature,
+    /// Hierarchical assembly or spatial transform group.
+    Assembly,
+    /// Hosted opening (door, window, penetration) associated with a host solid.
+    Opening,
+    /// Enclosed room, fire compartment, or MEP zone volume.
+    Space,
+}
+
+/// Canonical structured payload carried by a [`PigNode`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum NodePayload {
+    /// Infinite reference plane defined by origin and normal vector in meters.
+    DatumPlane {
+        /// Point lying on the datum plane in world meters.
+        origin: [f64; 3],
+        /// Plane normal vector.
+        normal: [f64; 3],
+    },
+    /// 2D structural grid axis line segment in plan meters.
+    GridAxis {
+        /// Start point `[x, y]` in plan meters.
+        start: [f64; 2],
+        /// End point `[x, y]` in plan meters.
+        end: [f64; 2],
+        /// Grid bubble label (for example, `"A"` or `"1"`).
+        label: String,
+    },
+    /// Horizontal building storey datum level.
+    Level {
+        /// Elevation above project datum in meters.
+        elevation_m: f64,
+        /// Human-readable storey name (for example, `"Level 01"`).
+        name: String,
+    },
+    /// Named scalar parameter with explicit engineering unit.
+    ScalarParam {
+        /// Numeric parameter value.
+        value: f64,
+        /// Unit identifier (for example, `"m"`, `"mm"`, `"kPa"`, `"deg"`).
+        unit: String,
+    },
+    /// Axis-aligned solid box primitive `[origin, origin + size]` in meters.
+    BoxSolid {
+        /// Minimum corner `[x, y, z]` in local meters.
+        origin: [f64; 3],
+        /// Box dimensions `[dx, dy, dz]` in meters.
+        size: [f64; 3],
+    },
+    /// Closed circular cylinder solid primitive in meters.
+    CylinderSolid {
+        /// Base center `[x, y, z]` in local meters.
+        origin: [f64; 3],
+        /// Cylinder axis direction vector.
+        axis: [f64; 3],
+        /// Cylinder radius in meters.
+        radius: f64,
+        /// Cylinder height along `axis` in meters.
+        height: f64,
+    },
+    /// Local rigid/affine placement transform (`matrix` stored column-major `matrix[col][row]`).
+    Placement {
+        /// Optional parent placement node identifier, or `None` for a root placement.
+        parent: Option<NodeId>,
+        /// Column-major 4x4 local transform matrix in meters (`matrix[3][0..3]` is translation).
+        matrix: [[f64; 4]; 4],
+    },
+    /// Extensible domain-specific JSON payload for downstream discipline crates.
+    CustomJson(serde_json::Value),
+}
+
+/// Immutable node value stored in [`PigGraph`] with content-addressed digest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PigNode {
+    /// Stable node identifier.
+    pub id: NodeId,
+    /// Persistent 22-character IFC GlobalId.
+    pub guid: ElementGuid,
+    /// Human-readable element name.
+    pub name: String,
+    /// Semantic node category.
+    pub kind: NodeKind,
+    /// Upstream dependency node identifiers evaluated before this node.
+    pub inputs: Vec<NodeId>,
+    /// Semantic datum anchors binding this node to datums or host B-Rep faces.
+    pub anchors: Vec<DatumAnchor>,
+    /// Structured parametric authoring payload.
+    pub payload: NodePayload,
+    /// Deterministic SHA-256 digest over this node and its upstream input hashes.
+    pub content_hash: ContentHash,
+}
+
+/// Complete deterministic snapshot of a [`PigGraph`] at a specific [`RevisionId`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PigSnapshot {
+    /// Graph revision counter at snapshot capture time.
+    pub revision: RevisionId,
+    /// Deterministic SHA-256 root hash across all nodes in the snapshot.
+    pub root_hash: ContentHash,
+    /// Ordered node map keyed by [`NodeId`].
+    pub nodes: BTreeMap<NodeId, PigNode>,
+}
+
+/// Directed acyclic Parametric Intent Graph with deterministic Merkle content addressing.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PigGraph {
+    revision: RevisionId,
+    root_hash: ContentHash,
+    nodes: BTreeMap<NodeId, PigNode>,
+    dirty_set: BTreeSet<NodeId>,
+}
+
+impl PigGraph {
+    /// Creates an empty [`PigGraph`] at [`RevisionId::ZERO`] with [`ContentHash::ZERO`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts a new node, returning [`PigError::DuplicateNode`] if `node.id` already exists.
+    pub fn insert_node(&mut self, node: PigNode) -> Result<(), PigError> {
+        if self.nodes.contains_key(&node.id) {
+            return Err(PigError::DuplicateNode(node.id));
+        }
+        self.upsert_node(node)
+    }
+
+    /// Inserts or replaces a node after validating its GUID, numeric payload, and DAG acyclicity.
+    ///
+    /// Recomputes deterministic SHA-256 hashes in topological order and marks the mutated node
+    /// together with its transitive downstream closure as dirty.
+    pub fn upsert_node(&mut self, node: PigNode) -> Result<(), PigError> {
+        let _ = node.guid.to_ifc_guid()?;
+        validate_payload(&node.payload)?;
+        for anchor in &node.anchors {
+            validate_anchor(anchor)?;
+        }
+        self.check_no_cycle(node.id, &node.inputs)?;
+
+        let id = node.id;
+        let old_dependents = self.transitive_downstream_from(&[id]);
+        self.nodes.insert(id, node);
+        self.mark_dirty_closure(&[id], &old_dependents);
+        self.recompute_hashes();
+        self.revision = self.revision.next();
+        Ok(())
+    }
+
+    /// Removes node `id`, returning [`PigError::NodeNotFound`] if absent.
+    ///
+    /// Marks remaining transitive downstream dependents dirty and recomputes hashes.
+    pub fn remove_node(&mut self, id: NodeId) -> Result<PigNode, PigError> {
+        if !self.nodes.contains_key(&id) {
+            return Err(PigError::NodeNotFound(id));
+        }
+        let downstream = self.transitive_downstream_from(&[id]);
+        let Some(removed) = self.nodes.remove(&id) else {
+            return Err(PigError::NodeNotFound(id));
+        };
+        self.dirty_set.remove(&id);
+        for dep_id in downstream {
+            if dep_id != id && self.nodes.contains_key(&dep_id) {
+                self.dirty_set.insert(dep_id);
+            }
+        }
+        self.recompute_hashes();
+        self.revision = self.revision.next();
+        Ok(removed)
+    }
+
+    /// Updates the payload of an existing node, propagating dirty state and hashes downstream.
+    pub fn set_payload(&mut self, id: NodeId, payload: NodePayload) -> Result<(), PigError> {
+        validate_payload(&payload)?;
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return Err(PigError::NodeNotFound(id));
+        };
+        node.payload = payload;
+        self.mark_dirty_closure(&[id], &[]);
+        self.recompute_hashes();
+        self.revision = self.revision.next();
+        Ok(())
+    }
+
+    /// Appends a semantic [`DatumAnchor`] to an existing node, propagating dirty state and hashes.
+    pub fn attach_anchor(&mut self, id: NodeId, anchor: DatumAnchor) -> Result<(), PigError> {
+        validate_anchor(&anchor)?;
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return Err(PigError::NodeNotFound(id));
+        };
+        node.anchors.push(anchor);
+        self.mark_dirty_closure(&[id], &[]);
+        self.recompute_hashes();
+        self.revision = self.revision.next();
+        Ok(())
+    }
+
+    /// Replaces the anchor at `anchor_index` on node `id`, propagating dirty state and hashes.
+    pub fn rehost_anchor(
+        &mut self,
+        id: NodeId,
+        anchor_index: usize,
+        new_anchor: DatumAnchor,
+    ) -> Result<(), PigError> {
+        validate_anchor(&new_anchor)?;
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return Err(PigError::NodeNotFound(id));
+        };
+        let Some(slot) = node.anchors.get_mut(anchor_index) else {
+            return Err(PigError::InvalidParameter(format!(
+                "anchor_index {anchor_index} out of bounds for node {id} (len {})",
+                node.anchors.len()
+            )));
+        };
+        *slot = new_anchor;
+        self.mark_dirty_closure(&[id], &[]);
+        self.recompute_hashes();
+        self.revision = self.revision.next();
+        Ok(())
+    }
+
+    /// Returns a reference to node `id`, or `None` if absent.
+    #[inline]
+    pub fn get(&self, id: NodeId) -> Option<&PigNode> {
+        self.nodes.get(&id)
+    }
+
+    /// Returns the ordered map of all nodes in the graph.
+    #[inline]
+    pub fn nodes(&self) -> &BTreeMap<NodeId, PigNode> {
+        &self.nodes
+    }
+
+    /// Returns the current monotonic [`RevisionId`].
+    #[inline]
+    pub fn revision(&self) -> RevisionId {
+        self.revision
+    }
+
+    /// Returns the deterministic root [`ContentHash`] across the entire graph.
+    #[inline]
+    pub fn root_hash(&self) -> ContentHash {
+        self.root_hash
+    }
+
+    /// Returns the ordered set of dirty node identifiers awaiting Tier 1/2 evaluation.
+    #[inline]
+    pub fn dirty_nodes(&self) -> &BTreeSet<NodeId> {
+        &self.dirty_set
+    }
+
+    /// Clears all dirty node flags after evaluation completes.
+    #[inline]
+    pub fn clear_dirty(&mut self) {
+        self.dirty_set.clear();
+    }
+
+    /// Captures a complete [`PigSnapshot`] of the current graph state.
+    pub fn snapshot(&self) -> PigSnapshot {
+        PigSnapshot {
+            revision: self.revision,
+            root_hash: self.root_hash,
+            nodes: self.nodes.clone(),
+        }
+    }
+
+    /// Computes a deterministic Kahn topological evaluation order restricted to `dirty_nodes`.
+    pub fn dirty_evaluation_order(&self) -> Result<Vec<NodeId>, PigError> {
+        kahn_topo_sort(&self.nodes, Some(&self.dirty_set))
+    }
+
+    pub(crate) fn get_mut_internal(&mut self, id: NodeId) -> Option<&mut PigNode> {
+        self.nodes.get_mut(&id)
+    }
+
+    pub(crate) fn finalize_mutation(&mut self, seeds: &[NodeId], new_revision: RevisionId) {
+        self.mark_dirty_closure(seeds, &[]);
+        self.recompute_hashes();
+        self.revision = new_revision;
+    }
+
+    pub(crate) fn restore_snapshot(&mut self, snapshot: PigSnapshot, dirty_seeds: &[NodeId]) {
+        self.revision = snapshot.revision;
+        self.root_hash = snapshot.root_hash;
+        self.nodes = snapshot.nodes;
+        self.dirty_set.clear();
+        self.mark_dirty_closure(dirty_seeds, &[]);
+    }
+
+    pub(crate) fn transitive_downstream_from(&self, seeds: &[NodeId]) -> Vec<NodeId> {
+        let mut dependents: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+        for (&uid, node) in &self.nodes {
+            for &dep in &node.inputs {
+                dependents.entry(dep).or_default().push(uid);
+            }
+        }
+
+        let mut visited: BTreeSet<NodeId> = BTreeSet::new();
+        let mut stack: Vec<NodeId> = Vec::new();
+        for &seed in seeds {
+            if visited.insert(seed) {
+                stack.push(seed);
+            }
+        }
+        while let Some(cur) = stack.pop() {
+            if let Some(children) = dependents.get(&cur) {
+                for &child in children {
+                    if visited.insert(child) {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        visited.into_iter().collect()
+    }
+
+    fn check_no_cycle(&self, target_id: NodeId, new_inputs: &[NodeId]) -> Result<(), PigError> {
+        if new_inputs.contains(&target_id) {
+            return Err(PigError::CycleDetected {
+                from: target_id,
+                to: target_id,
+            });
+        }
+        if new_inputs.is_empty() {
+            return Ok(());
+        }
+
+        let input_set: HashSet<NodeId> = new_inputs.iter().copied().collect();
+        let mut dependents: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+        for (&uid, existing) in &self.nodes {
+            if uid == target_id {
+                continue;
+            }
+            for &dep in &existing.inputs {
+                dependents.entry(dep).or_default().push(uid);
+            }
+        }
+
+        let mut visited: HashSet<NodeId> = HashSet::new();
+        let mut stack: Vec<NodeId> = vec![target_id];
+        visited.insert(target_id);
+
+        while let Some(cur) = stack.pop() {
+            if let Some(children) = dependents.get(&cur) {
+                for &child in children {
+                    if input_set.contains(&child) {
+                        return Err(PigError::CycleDetected {
+                            from: child,
+                            to: target_id,
+                        });
+                    }
+                    if visited.insert(child) {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn mark_dirty_closure(&mut self, seeds: &[NodeId], extra: &[NodeId]) {
+        for &id in extra {
+            if self.nodes.contains_key(&id) {
+                self.dirty_set.insert(id);
+            }
+        }
+        for id in self.transitive_downstream_from(seeds) {
+            if self.nodes.contains_key(&id) {
+                self.dirty_set.insert(id);
+            }
+        }
+    }
+
+    fn recompute_hashes(&mut self) {
+        if self.nodes.is_empty() {
+            self.root_hash = ContentHash::ZERO;
+            return;
+        }
+
+        let topo_order = kahn_topo_sort(&self.nodes, None)
+            .unwrap_or_else(|_| self.nodes.keys().copied().collect());
+
+        for id in topo_order {
+            if let Some(node) = self.nodes.get(&id) {
+                let hash = compute_node_hash(node, &self.nodes);
+                if let Some(mut_node) = self.nodes.get_mut(&id) {
+                    mut_node.content_hash = hash;
+                }
+            }
+        }
+
+        let mut root_hasher = Sha256Hasher::new();
+        root_hasher.update(b"aecr-pig-root-v1");
+        hash_u64(&mut root_hasher, self.nodes.len() as u64);
+        for (&id, node) in &self.nodes {
+            hash_u64(&mut root_hasher, id.0);
+            root_hasher.update(node.content_hash.as_bytes());
+        }
+        self.root_hash = root_hasher.finalize();
+    }
+}
+
+fn kahn_topo_sort(
+    nodes: &BTreeMap<NodeId, PigNode>,
+    subset: Option<&BTreeSet<NodeId>>,
+) -> Result<Vec<NodeId>, PigError> {
+    let mut in_degree: BTreeMap<NodeId, usize> = BTreeMap::new();
+    let mut adj: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+
+    match subset {
+        Some(keys) => {
+            for &id in keys {
+                if nodes.contains_key(&id) {
+                    in_degree.insert(id, 0);
+                }
+            }
+        }
+        None => {
+            for &id in nodes.keys() {
+                in_degree.insert(id, 0);
+            }
+        }
+    }
+
+    if in_degree.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let node_count = in_degree.len();
+    for (&id, deg) in &mut in_degree {
+        let Some(node) = nodes.get(&id) else {
+            continue;
+        };
+        let mut unique_deps: BTreeSet<NodeId> = BTreeSet::new();
+        for &dep in &node.inputs {
+            let in_scope =
+                nodes.contains_key(&dep) && subset.is_none_or(|keys| keys.contains(&dep));
+            if in_scope {
+                unique_deps.insert(dep);
+            }
+        }
+        *deg = unique_deps.len();
+        for dep in unique_deps {
+            adj.entry(dep).or_default().push(id);
+        }
+    }
+
+    let mut ready: BTreeSet<NodeId> = BTreeSet::new();
+    for (&id, &deg) in &in_degree {
+        if deg == 0 {
+            ready.insert(id);
+        }
+    }
+
+    let mut order = Vec::with_capacity(node_count);
+    while let Some(cur) = ready.pop_first() {
+        order.push(cur);
+        if let Some(children) = adj.get(&cur) {
+            for &child in children {
+                if let Some(deg) = in_degree.get_mut(&child) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        ready.insert(child);
+                    }
+                }
+            }
+        }
+    }
+
+    if order.len() != node_count {
+        let stuck = in_degree
+            .iter()
+            .find(|&(_, &deg)| deg > 0)
+            .map_or(NodeId(0), |(&id, _)| id);
+        return Err(PigError::CycleDetected {
+            from: stuck,
+            to: stuck,
+        });
+    }
+
+    Ok(order)
+}
+
+pub(crate) fn validate_payload(payload: &NodePayload) -> Result<(), PigError> {
+    match payload {
+        NodePayload::DatumPlane { origin, normal } => {
+            check_finite_slice(origin, "DatumPlane.origin")?;
+            check_finite_slice(normal, "DatumPlane.normal")?;
+        }
+        NodePayload::GridAxis { start, end, .. } => {
+            check_finite_slice(start, "GridAxis.start")?;
+            check_finite_slice(end, "GridAxis.end")?;
+        }
+        NodePayload::Level { elevation_m, .. } => {
+            check_finite(*elevation_m, "Level.elevation_m")?;
+        }
+        NodePayload::ScalarParam { value, .. } => {
+            check_finite(*value, "ScalarParam.value")?;
+        }
+        NodePayload::BoxSolid { origin, size } => {
+            check_finite_slice(origin, "BoxSolid.origin")?;
+            check_finite_slice(size, "BoxSolid.size")?;
+        }
+        NodePayload::CylinderSolid {
+            origin,
+            axis,
+            radius,
+            height,
+        } => {
+            check_finite_slice(origin, "CylinderSolid.origin")?;
+            check_finite_slice(axis, "CylinderSolid.axis")?;
+            check_finite(*radius, "CylinderSolid.radius")?;
+            check_finite(*height, "CylinderSolid.height")?;
+        }
+        NodePayload::Placement { matrix, .. } => {
+            for col in matrix {
+                check_finite_slice(col, "Placement.matrix")?;
+            }
+        }
+        NodePayload::CustomJson(value) => {
+            check_json_finite(value)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_anchor(anchor: &DatumAnchor) -> Result<(), PigError> {
+    match anchor {
+        DatumAnchor::GridLine { offset_m, .. } => check_finite(*offset_m, "GridLine.offset_m"),
+        DatumAnchor::GridIntersection { .. } => Ok(()),
+        DatumAnchor::LevelDatum {
+            elevation_offset_m, ..
+        } => check_finite(*elevation_offset_m, "LevelDatum.elevation_offset_m"),
+        DatumAnchor::CenterlineParam {
+            t,
+            lateral_offset_m,
+            ..
+        } => {
+            check_finite(*t, "CenterlineParam.t")?;
+            check_finite(*lateral_offset_m, "CenterlineParam.lateral_offset_m")
+        }
+        DatumAnchor::OpeningAnchor { opening_guid } => {
+            let _ = opening_guid.to_ifc_guid()?;
+            Ok(())
+        }
+        DatumAnchor::FaceAnchor {
+            fallback_signature, ..
+        } => {
+            check_finite_slice(&fallback_signature.normal, "FaceSignatureRef.normal")?;
+            check_finite_slice(&fallback_signature.centroid, "FaceSignatureRef.centroid")?;
+            check_finite(fallback_signature.area, "FaceSignatureRef.area")
+        }
+    }
+}
+
+fn check_finite(v: f64, label: &str) -> Result<(), PigError> {
+    if v.is_finite() {
+        Ok(())
+    } else {
+        Err(PigError::InvalidParameter(format!(
+            "{label} must be finite, got {v}"
+        )))
+    }
+}
+
+fn check_finite_slice(values: &[f64], label: &str) -> Result<(), PigError> {
+    for &v in values {
+        check_finite(v, label)?;
+    }
+    Ok(())
+}
+
+fn check_json_finite(value: &serde_json::Value) -> Result<(), PigError> {
+    match value {
+        serde_json::Value::Number(n) => {
+            let Some(f) = n.as_f64() else {
+                return Err(PigError::InvalidParameter(
+                    "JSON number exceeds finite f64 range".to_owned(),
+                ));
+            };
+            check_finite(f, "CustomJson.number")
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                check_json_finite(item)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values() {
+                check_json_finite(item)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::String(_) => {
+            Ok(())
+        }
+    }
+}
+
+fn compute_node_hash(node: &PigNode, all_nodes: &BTreeMap<NodeId, PigNode>) -> ContentHash {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(b"aecr-pig-node-v1");
+    hash_u64(&mut hasher, node.id.0);
+    hash_str(&mut hasher, node.guid.as_str());
+    hash_str(&mut hasher, &node.name);
+    hasher.update(&[node_kind_tag(node.kind)]);
+
+    hash_u64(&mut hasher, node.inputs.len() as u64);
+    for &dep in &node.inputs {
+        hash_u64(&mut hasher, dep.0);
+        let dep_hash = all_nodes
+            .get(&dep)
+            .map_or(ContentHash::ZERO, |n| n.content_hash);
+        hasher.update(dep_hash.as_bytes());
+    }
+
+    hash_u64(&mut hasher, node.anchors.len() as u64);
+    for anchor in &node.anchors {
+        hash_anchor(&mut hasher, anchor);
+    }
+
+    hash_payload(&mut hasher, &node.payload);
+    hasher.finalize()
+}
+
+const fn node_kind_tag(kind: NodeKind) -> u8 {
+    match kind {
+        NodeKind::Datum => 0,
+        NodeKind::Parameter => 1,
+        NodeKind::SketchConstraint => 2,
+        NodeKind::SolidFeature => 3,
+        NodeKind::Assembly => 4,
+        NodeKind::Opening => 5,
+        NodeKind::Space => 6,
+    }
+}
+
+const fn surface_kind_tag(kind: SurfaceKindRef) -> u8 {
+    match kind {
+        SurfaceKindRef::Plane => 0,
+        SurfaceKindRef::Cylinder => 1,
+        SurfaceKindRef::Cone => 2,
+        SurfaceKindRef::Sphere => 3,
+        SurfaceKindRef::Torus => 4,
+    }
+}
+
+fn hash_anchor(hasher: &mut Sha256Hasher, anchor: &DatumAnchor) {
+    match anchor {
+        DatumAnchor::GridLine { grid_id, offset_m } => {
+            hasher.update(&[0]);
+            hash_u64(hasher, grid_id.0);
+            hash_f64(hasher, *offset_m);
+        }
+        DatumAnchor::GridIntersection {
+            grid_u,
+            grid_v,
+            level,
+        } => {
+            hasher.update(&[1]);
+            hash_u64(hasher, grid_u.0);
+            hash_u64(hasher, grid_v.0);
+            hash_u64(hasher, level.0);
+        }
+        DatumAnchor::LevelDatum {
+            level_id,
+            elevation_offset_m,
+        } => {
+            hasher.update(&[2]);
+            hash_u64(hasher, level_id.0);
+            hash_f64(hasher, *elevation_offset_m);
+        }
+        DatumAnchor::CenterlineParam {
+            host_id,
+            t,
+            lateral_offset_m,
+        } => {
+            hasher.update(&[3]);
+            hash_u64(hasher, host_id.0);
+            hash_f64(hasher, *t);
+            hash_f64(hasher, *lateral_offset_m);
+        }
+        DatumAnchor::OpeningAnchor { opening_guid } => {
+            hasher.update(&[4]);
+            hash_str(hasher, opening_guid.as_str());
+        }
+        DatumAnchor::FaceAnchor {
+            host_id,
+            topo_tag,
+            fallback_signature,
+        } => {
+            hasher.update(&[5]);
+            hash_u64(hasher, host_id.0);
+            hasher.update(&topo_tag.source.to_le_bytes());
+            hasher.update(&topo_tag.index.to_le_bytes());
+            hasher.update(&topo_tag.generation.to_le_bytes());
+            hash_face_signature(hasher, fallback_signature);
+        }
+    }
+}
+
+fn hash_face_signature(hasher: &mut Sha256Hasher, sig: &FaceSignatureRef) {
+    hasher.update(&[surface_kind_tag(sig.kind)]);
+    hash_f64_slice(hasher, &sig.normal);
+    hash_f64_slice(hasher, &sig.centroid);
+    hash_f64(hasher, sig.area);
+}
+
+fn hash_payload(hasher: &mut Sha256Hasher, payload: &NodePayload) {
+    match payload {
+        NodePayload::DatumPlane { origin, normal } => {
+            hasher.update(&[0]);
+            hash_f64_slice(hasher, origin);
+            hash_f64_slice(hasher, normal);
+        }
+        NodePayload::GridAxis { start, end, label } => {
+            hasher.update(&[1]);
+            hash_f64_slice(hasher, start);
+            hash_f64_slice(hasher, end);
+            hash_str(hasher, label);
+        }
+        NodePayload::Level { elevation_m, name } => {
+            hasher.update(&[2]);
+            hash_f64(hasher, *elevation_m);
+            hash_str(hasher, name);
+        }
+        NodePayload::ScalarParam { value, unit } => {
+            hasher.update(&[3]);
+            hash_f64(hasher, *value);
+            hash_str(hasher, unit);
+        }
+        NodePayload::BoxSolid { origin, size } => {
+            hasher.update(&[4]);
+            hash_f64_slice(hasher, origin);
+            hash_f64_slice(hasher, size);
+        }
+        NodePayload::CylinderSolid {
+            origin,
+            axis,
+            radius,
+            height,
+        } => {
+            hasher.update(&[5]);
+            hash_f64_slice(hasher, origin);
+            hash_f64_slice(hasher, axis);
+            hash_f64(hasher, *radius);
+            hash_f64(hasher, *height);
+        }
+        NodePayload::Placement { parent, matrix } => {
+            hasher.update(&[6]);
+            match parent {
+                Some(pid) => {
+                    hasher.update(&[1]);
+                    hash_u64(hasher, pid.0);
+                }
+                None => hasher.update(&[0]),
+            }
+            for col in matrix {
+                hash_f64_slice(hasher, col);
+            }
+        }
+        NodePayload::CustomJson(val) => {
+            hasher.update(&[7]);
+            hash_json_value(hasher, val);
+        }
+    }
+}
+
+fn hash_json_value(hasher: &mut Sha256Hasher, val: &serde_json::Value) {
+    match val {
+        serde_json::Value::Null => hasher.update(&[0]),
+        serde_json::Value::Bool(b) => hasher.update(&[1, u8::from(*b)]),
+        serde_json::Value::Number(n) => {
+            hasher.update(&[2]);
+            if let Some(i) = n.as_i64() {
+                hasher.update(&[0]);
+                hasher.update(&i.to_le_bytes());
+            } else if let Some(u) = n.as_u64() {
+                hasher.update(&[1]);
+                hash_u64(hasher, u);
+            } else if let Some(f) = n.as_f64() {
+                hasher.update(&[2]);
+                hash_f64(hasher, f);
+            } else {
+                hash_str(hasher, &n.to_string());
+            }
+        }
+        serde_json::Value::String(s) => {
+            hasher.update(&[3]);
+            hash_str(hasher, s);
+        }
+        serde_json::Value::Array(items) => {
+            hasher.update(&[4]);
+            hash_u64(hasher, items.len() as u64);
+            for item in items {
+                hash_json_value(hasher, item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            hasher.update(&[5]);
+            let mut sorted: Vec<(&str, &serde_json::Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            sorted.sort_unstable_by_key(|&(k, _)| k);
+            hash_u64(hasher, sorted.len() as u64);
+            for (k, v) in sorted {
+                hash_str(hasher, k);
+                hash_json_value(hasher, v);
+            }
+        }
+    }
+}
+
+#[inline]
+fn hash_u64(hasher: &mut Sha256Hasher, v: u64) {
+    hasher.update(&v.to_le_bytes());
+}
+
+#[inline]
+fn hash_str(hasher: &mut Sha256Hasher, s: &str) {
+    hash_u64(hasher, s.len() as u64);
+    hasher.update(s.as_bytes());
+}
+
+#[inline]
+fn hash_f64(hasher: &mut Sha256Hasher, v: f64) {
+    let canonical = if v == 0.0 { 0.0_f64 } else { v };
+    hasher.update(&canonical.to_le_bytes());
+}
+
+#[inline]
+fn hash_f64_slice(hasher: &mut Sha256Hasher, vals: &[f64]) {
+    for &v in vals {
+        hash_f64(hasher, v);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NodeKind, NodePayload, PigGraph, PigNode};
+    use crate::error::PigError;
+    use crate::ids::{ContentHash, ElementGuid, NodeId, RevisionId};
+
+    fn make_param_node(id: u64, value: f64, inputs: Vec<NodeId>) -> PigNode {
+        PigNode {
+            id: NodeId(id),
+            guid: ElementGuid::from_seed(&id.to_le_bytes()),
+            name: format!("node_{id}"),
+            kind: NodeKind::Parameter,
+            inputs,
+            anchors: Vec::new(),
+            payload: NodePayload::ScalarParam {
+                value,
+                unit: "m".to_owned(),
+            },
+            content_hash: ContentHash::ZERO,
+        }
+    }
+
+    #[test]
+    fn rejects_direct_and_indirect_cycles_before_mutation() -> Result<(), PigError> {
+        let mut graph = PigGraph::new();
+        graph.upsert_node(make_param_node(1, 1.0, vec![]))?;
+        graph.upsert_node(make_param_node(2, 2.0, vec![NodeId(1)]))?;
+        graph.upsert_node(make_param_node(3, 3.0, vec![NodeId(2)]))?;
+
+        let pre_root = graph.root_hash();
+        let pre_rev = graph.revision();
+
+        // Self-loop must be rejected.
+        let self_loop = graph.upsert_node(make_param_node(2, 2.0, vec![NodeId(2)]));
+        assert!(matches!(self_loop, Err(PigError::CycleDetected { .. })));
+
+        // Indirect cycle 1 <- 3 <- 2 <- 1 must be rejected without mutating node 1.
+        let indirect = graph.upsert_node(make_param_node(1, 9.0, vec![NodeId(3)]));
+        assert!(matches!(indirect, Err(PigError::CycleDetected { .. })));
+        assert_eq!(graph.root_hash(), pre_root);
+        assert_eq!(graph.revision(), pre_rev);
+        assert_eq!(
+            graph.get(NodeId(1)).map(|n| &n.payload),
+            Some(&NodePayload::ScalarParam {
+                value: 1.0,
+                unit: "m".to_owned(),
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_propagation_topological_order_and_merkle_hashing() -> Result<(), PigError> {
+        let mut graph = PigGraph::new();
+        // Use descending NodeIds along the dependency chain (30 -> 10 -> 20) plus unrelated 40.
+        graph.upsert_node(make_param_node(30, 3.0, vec![]))?;
+        graph.upsert_node(make_param_node(10, 4.0, vec![NodeId(30)]))?;
+        graph.upsert_node(make_param_node(20, 5.0, vec![NodeId(10)]))?;
+        graph.upsert_node(make_param_node(40, 9.0, vec![]))?;
+        graph.clear_dirty();
+        assert!(graph.dirty_nodes().is_empty());
+
+        let hash_20_before = graph
+            .get(NodeId(20))
+            .ok_or(PigError::NodeNotFound(NodeId(20)))?
+            .content_hash;
+        let hash_40_before = graph
+            .get(NodeId(40))
+            .ok_or(PigError::NodeNotFound(NodeId(40)))?
+            .content_hash;
+        let root_before = graph.root_hash();
+
+        // Mutate upstream root 30; downstream closure {30, 10, 20} becomes dirty, 40 stays clean.
+        graph.set_payload(
+            NodeId(30),
+            NodePayload::ScalarParam {
+                value: 3.5,
+                unit: "m".to_owned(),
+            },
+        )?;
+        assert_eq!(graph.dirty_nodes().len(), 3);
+        assert!(!graph.dirty_nodes().contains(&NodeId(40)));
+
+        let order = graph.dirty_evaluation_order()?;
+        assert_eq!(order, vec![NodeId(30), NodeId(10), NodeId(20)]);
+
+        let hash_20_after = graph
+            .get(NodeId(20))
+            .ok_or(PigError::NodeNotFound(NodeId(20)))?
+            .content_hash;
+        let hash_40_after = graph
+            .get(NodeId(40))
+            .ok_or(PigError::NodeNotFound(NodeId(40)))?
+            .content_hash;
+        assert_ne!(hash_20_after, hash_20_before);
+        assert_eq!(hash_40_after, hash_40_before);
+        assert_ne!(graph.root_hash(), root_before);
+
+        // Restoring original payload on 30 must reproduce the exact deterministic content hashes.
+        graph.set_payload(
+            NodeId(30),
+            NodePayload::ScalarParam {
+                value: 3.0,
+                unit: "m".to_owned(),
+            },
+        )?;
+        assert_eq!(
+            graph
+                .get(NodeId(20))
+                .ok_or(PigError::NodeNotFound(NodeId(20)))?
+                .content_hash,
+            hash_20_before
+        );
+        assert_eq!(graph.root_hash(), root_before);
+        assert_eq!(graph.revision(), RevisionId(6));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_non_finite_parameters_and_invalid_guids() {
+        let mut graph = PigGraph::new();
+        let bad_param = make_param_node(1, f64::NAN, vec![]);
+        assert!(matches!(
+            graph.upsert_node(bad_param),
+            Err(PigError::InvalidParameter(_))
+        ));
+
+        let mut bad_guid_node = make_param_node(2, 1.0, vec![]);
+        bad_guid_node.guid = ElementGuid("invalid".to_owned());
+        assert!(matches!(
+            graph.upsert_node(bad_guid_node),
+            Err(PigError::InvalidGuid(_))
+        ));
+    }
+}

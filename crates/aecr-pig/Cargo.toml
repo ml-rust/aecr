@@ -1,0 +1,26 @@
+[package]
+name = "aecr-pig"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Parametric Intent Graph (PIG), semantic datum anchors, Command Bus, and 3-tier verification state"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cadr = { workspace = true, default-features = false }
+ifcr = { workspace = true, default-features = false }
+numr = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[features]
+default = ["rayon"]
+rayon = ["numr/rayon", "cadr/rayon", "ifcr/rayon"]
+cuda = ["numr/cuda", "cadr/cuda", "ifcr/cuda"]
+wgpu = ["numr/wgpu", "cadr/wgpu", "ifcr/wgpu"]
+
+[lints]
+workspace = true
