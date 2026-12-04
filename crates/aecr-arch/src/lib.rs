@@ -1,26 +1,18 @@
-//! Parametric architectural authoring (walls, slabs, roofs, openings, stairs, spaces).
+//! Parametric architectural primitives: walls, openings, slabs, stairs, and roofs on
+//! `cadr::brep`, `aecr-pig`, `aecr-codes`, and `aecr-cost`.
 
-/// Architectural element category anchored to PIG semantic datums.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ArchCategory {
-    /// Multi-layer compound wall.
-    Wall,
-    /// Structural or architectural floor slab.
-    Slab,
-    /// Roof assembly.
-    Roof,
-    /// Hosted door or window opening.
-    Opening,
-    /// Enclosed room or fire compartment space.
-    Space,
-}
+pub mod error;
+pub mod geom;
+pub mod opening;
+pub mod roof;
+pub mod slab;
+pub mod stair;
+pub mod wall;
 
-#[cfg(test)]
-mod tests {
-    use super::ArchCategory;
-
-    #[test]
-    fn arch_categories_are_distinct() {
-        assert_ne!(ArchCategory::Wall, ArchCategory::Space);
-    }
-}
+pub use error::ArchError;
+pub use geom::{make_planar_polyhedron, make_prism_at, subtract_cutters};
+pub use opening::{DoorSwing, OpeningKind, OpeningSpec};
+pub use roof::{RoofEdge, RoofProfile, RoofSpec};
+pub use slab::{BuiltSlab, SlabSpec, SlabVoid};
+pub use stair::{StairFlight, StairLanding, StairSpec};
+pub use wall::{BuiltWall, LayerFunction, WallAssembly, WallLayer, WallSpec};
