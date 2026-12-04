@@ -10,6 +10,8 @@ publish.workspace = true
 
 [dependencies]
 aecr-pig = { workspace = true }
+aecr-cost = { workspace = true }
+aecr-codes = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
