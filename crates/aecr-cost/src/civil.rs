@@ -1,15 +1,15 @@
-//! Malaysian Civil Engineering Standard Method of Measurement (MyCESMM2 / MS 2701:2018).
+//! Civil engineering quantity takeoff rules (earthworks, pipe trenches, road corridors, drainage).
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::building::ensure_positive_finite;
 use crate::element::{ElementInput, ElementKind};
 use crate::error::CostError;
-use crate::smm2::ensure_positive_finite;
 use crate::units::{MeasureUnit, round_qty};
 
-/// Civil engineering work classes defined under MyCESMM2 (MS 2701:2018).
+/// Civil engineering work classes (for example, CESMM4 / MyCESMM2 Class A..Class X).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CivilClass {
@@ -36,7 +36,7 @@ pub enum CivilClass {
 }
 
 impl CivilClass {
-    /// Returns the short MyCESMM2 class identifier (for example, `"Class E"`).
+    /// Returns the short civil class identifier (for example, `"Class E"`).
     #[inline]
     pub const fn code(self) -> &'static str {
         match self {
@@ -53,7 +53,7 @@ impl CivilClass {
         }
     }
 
-    /// Returns the canonical MyCESMM2 class heading.
+    /// Returns the canonical civil class heading.
     #[inline]
     pub const fn label(self) -> &'static str {
         match self {
@@ -77,7 +77,7 @@ impl fmt::Display for CivilClass {
     }
 }
 
-/// Pipe trench invert depth bands defined by MyCESMM2 Class I/K.
+/// Pipe trench invert depth bands in metric increments (`1.5 m` steps).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum TrenchDepthBand {
     /// Depth exceeding `0.0 m` and not exceeding `1.5 m`.
@@ -95,7 +95,7 @@ pub enum TrenchDepthBand {
 }
 
 impl TrenchDepthBand {
-    /// Maps a trench invert depth in meters (`> 0.0`) to its MyCESMM2 depth band.
+    /// Maps a trench invert depth in meters (`> 0.0`) to its metric depth band.
     pub fn from_depth_m(depth_m: f64) -> Result<Self, CostError> {
         if !depth_m.is_finite() || depth_m <= 0.0 {
             return Err(CostError::InvalidGeometry {
@@ -114,7 +114,7 @@ impl TrenchDepthBand {
         }
     }
 
-    /// Returns the human-readable MyCESMM2 depth band label.
+    /// Returns the human-readable trench depth band label.
     #[inline]
     pub const fn label(self) -> &'static str {
         match self {
@@ -132,10 +132,10 @@ impl fmt::Display for TrenchDepthBand {
     }
 }
 
-/// Deterministic MyCESMM2 measured quantity result for a civil engineering element.
+/// Deterministic civil measured quantity result for a civil engineering element.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CivilMeasuredQuantity {
-    /// MyCESMM2 work class (`Class A`..`Class X`).
+    /// Civil work class (`Class A`..`Class X`).
     pub civil_class: CivilClass,
     /// Section heading preserving cut/fill earthworks separation when applicable.
     pub section_label: String,
@@ -159,8 +159,8 @@ pub struct CivilMeasuredQuantity {
     pub global_ids: Vec<String>,
 }
 
-/// Applies Malaysian MyCESMM2 (MS 2701:2018) measurement rules to a civil [`ElementInput`].
-pub fn measure_mycesmm2(element: &ElementInput) -> Result<CivilMeasuredQuantity, CostError> {
+/// Applies civil engineering measurement rules to a civil [`ElementInput`].
+pub fn measure_civil(element: &ElementInput) -> Result<CivilMeasuredQuantity, CostError> {
     let element_id = &element.element_id;
 
     match &element.kind {
@@ -277,14 +277,15 @@ pub fn measure_mycesmm2(element: &ElementInput) -> Result<CivilMeasuredQuantity,
         | ElementKind::Fitting(_)
         | ElementKind::Linear(_) => Err(CostError::InvalidGeometry {
             element_id: element_id.clone(),
-            reason: "building element requires SMM2 measurement, not MyCESMM2".to_owned(),
+            reason: "building element requires building measurement, not civil measurement"
+                .to_owned(),
         }),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CivilClass, TrenchDepthBand, measure_mycesmm2};
+    use super::{CivilClass, TrenchDepthBand, measure_civil};
     use crate::element::{
         EarthworkTakeoff, ElementInput, ElementKind, PipeTrenchTakeoff, RoadCorridorTakeoff,
     };
@@ -326,7 +327,7 @@ mod tests {
             element_id: "ew-cut".to_owned(),
             node_id: None,
             global_id: None,
-            rate_code: "MYC-E-CUT".to_owned(),
+            rate_code: "ISO-CIV-E-CUT".to_owned(),
             description: String::new(),
             kind: ElementKind::Earthwork(EarthworkTakeoff {
                 is_cut: true,
@@ -337,7 +338,7 @@ mod tests {
             element_id: "ew-fill".to_owned(),
             node_id: None,
             global_id: None,
-            rate_code: "MYC-E-FILL".to_owned(),
+            rate_code: "ISO-CIV-E-FILL".to_owned(),
             description: String::new(),
             kind: ElementKind::Earthwork(EarthworkTakeoff {
                 is_cut: false,
@@ -345,8 +346,8 @@ mod tests {
             }),
         };
 
-        let m_cut = measure_mycesmm2(&cut)?;
-        let m_fill = measure_mycesmm2(&fill)?;
+        let m_cut = measure_civil(&cut)?;
+        let m_fill = measure_civil(&fill)?;
         assert_eq!(m_cut.is_cut, Some(true));
         assert_eq!(m_fill.is_cut, Some(false));
         assert_ne!(m_cut.section_label, m_fill.section_label);
@@ -355,7 +356,7 @@ mod tests {
             element_id: "pipe-1".to_owned(),
             node_id: None,
             global_id: None,
-            rate_code: "MYC-I-DN300-D2".to_owned(),
+            rate_code: "ISO-CIV-I-DN300-D2".to_owned(),
             description: String::new(),
             kind: ElementKind::PipeTrench(PipeTrenchTakeoff {
                 civil_class: CivilClass::ClassI,
@@ -364,7 +365,7 @@ mod tests {
                 length_m: 85.5,
             }),
         };
-        let m_pipe = measure_mycesmm2(&pipe)?;
+        let m_pipe = measure_civil(&pipe)?;
         assert_eq!(m_pipe.unit, MeasureUnit::M);
         assert_eq!(m_pipe.dn_mm, Some(300));
         assert_eq!(m_pipe.depth_band, Some(TrenchDepthBand::D1_5To3_0m));
@@ -374,7 +375,7 @@ mod tests {
             element_id: "road-acwc".to_owned(),
             node_id: None,
             global_id: None,
-            rate_code: "MYC-R-ACWC".to_owned(),
+            rate_code: "ISO-CIV-R-ACWC".to_owned(),
             description: String::new(),
             kind: ElementKind::RoadCorridor(RoadCorridorTakeoff {
                 unit: MeasureUnit::M2,
@@ -383,7 +384,7 @@ mod tests {
                 thickness_m: 0.05,
             }),
         };
-        let m_road_area = measure_mycesmm2(&road_area)?;
+        let m_road_area = measure_civil(&road_area)?;
         assert_eq!(m_road_area.unit, MeasureUnit::M2);
         assert!((m_road_area.qty - 876.0).abs() < 1e-9);
 
@@ -391,7 +392,7 @@ mod tests {
             element_id: "road-premix".to_owned(),
             node_id: None,
             global_id: None,
-            rate_code: "MYC-R-PREMIX-M3".to_owned(),
+            rate_code: "ISO-CIV-R-PREMIX-M3".to_owned(),
             description: String::new(),
             kind: ElementKind::RoadCorridor(RoadCorridorTakeoff {
                 unit: MeasureUnit::M3,
@@ -400,22 +401,22 @@ mod tests {
                 thickness_m: 0.06,
             }),
         };
-        let m_road_vol = measure_mycesmm2(&road_vol)?;
+        let m_road_vol = measure_civil(&road_vol)?;
         assert_eq!(m_road_vol.unit, MeasureUnit::M3);
         assert!((m_road_vol.qty - 42.0).abs() < 1e-9);
 
         let drain = ElementInput {
-            element_id: "msma-drain-1".to_owned(),
+            element_id: "drain-1".to_owned(),
             node_id: None,
             global_id: None,
-            rate_code: "MYC-K-DRAIN-600".to_owned(),
+            rate_code: "ISO-CIV-K-DRAIN-600".to_owned(),
             description: String::new(),
             kind: ElementKind::Drainage {
                 civil_class: CivilClass::ClassK,
                 length_m: 64.0,
             },
         };
-        let m_drain = measure_mycesmm2(&drain)?;
+        let m_drain = measure_civil(&drain)?;
         assert_eq!(m_drain.civil_class, CivilClass::ClassK);
         assert_eq!(m_drain.unit, MeasureUnit::M);
         assert!((m_drain.qty - 64.0).abs() < 1e-9);

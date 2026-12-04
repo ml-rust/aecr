@@ -4,10 +4,10 @@ use std::fmt::Write as _;
 
 use crate::boq::{BoqDocument, BoqLineItem};
 use crate::error::CostError;
-use crate::units::{MeasurementStandard, format_myr_from_sen, round_qty};
+use crate::units::{CurrencyCode, MeasurementStandard, format_minor_units, round_qty};
 
 const CSV_HEADER: &str = "item_no,standard,section_label,rate_code,description,unit,gross_qty,\
-deducted_qty,net_qty,rate_myr,amount_myr,element_ids,global_ids";
+deducted_qty,net_qty,rate,amount,currency,element_ids,global_ids";
 
 fn push_csv_field(out: &mut String, field: &str) {
     if field.contains([',', '"', '\n', '\r']) {
@@ -89,7 +89,10 @@ fn push_sorted_joined<'a>(out: &mut String, scratch: &mut Vec<&'a str>, ids: &'a
     }
 }
 
-fn validate_doc_finite(doc: &BoqDocument) -> Result<(), CostError> {
+fn validate_doc_for_export(doc: &BoqDocument) -> Result<CurrencyCode, CostError> {
+    let currency = CurrencyCode::new(&doc.currency.0).map_err(|err| CostError::ExportError {
+        reason: err.to_string(),
+    })?;
     for line in &doc.lines {
         if !line.gross_qty.is_finite()
             || !line.deducted_qty.is_finite()
@@ -103,12 +106,12 @@ fn validate_doc_finite(doc: &BoqDocument) -> Result<(), CostError> {
             });
         }
     }
-    Ok(())
+    Ok(currency)
 }
 
-fn line_sort_key(line: &BoqLineItem) -> (MeasurementStandard, &str, &str, &str, usize) {
+fn line_sort_key(line: &BoqLineItem) -> (&MeasurementStandard, &str, &str, &str, usize) {
     (
-        line.standard,
+        &line.standard,
         &line.section_label,
         &line.rate_code,
         &line.description,
@@ -116,9 +119,10 @@ fn line_sort_key(line: &BoqLineItem) -> (MeasurementStandard, &str, &str, &str, 
     )
 }
 
-/// Exports a [`BoqDocument`] to RFC 4180 CSV with fixed columns and integer-sen MYR amounts.
+/// Exports a [`BoqDocument`] to RFC 4180 CSV with currency-neutral columns
+/// (`rate,amount,currency`).
 pub fn to_csv(doc: &BoqDocument) -> Result<String, CostError> {
-    validate_doc_finite(doc)?;
+    let currency = validate_doc_for_export(doc)?;
 
     let mut sorted_lines: Vec<&BoqLineItem> = doc.lines.iter().collect();
     sorted_lines.sort_by(|a, b| line_sort_key(a).cmp(&line_sort_key(b)));
@@ -154,9 +158,11 @@ pub fn to_csv(doc: &BoqDocument) -> Result<String, CostError> {
         out.push(',');
         push_formatted_qty(&mut out, &mut qty_scratch, line.net_qty, &line.rate_code)?;
         out.push(',');
-        push_csv_field(&mut out, &format_myr_from_sen(line.rate_sen));
+        push_csv_field(&mut out, &format_minor_units(line.rate_minor, &currency));
         out.push(',');
-        push_csv_field(&mut out, &format_myr_from_sen(line.amount_sen));
+        push_csv_field(&mut out, &format_minor_units(line.amount_minor, &currency));
+        out.push(',');
+        push_csv_field(&mut out, currency.as_str());
         out.push(',');
         push_sorted_joined(&mut out, &mut id_scratch, &line.element_ids);
         out.push(',');
@@ -169,7 +175,7 @@ pub fn to_csv(doc: &BoqDocument) -> Result<String, CostError> {
 
 /// Exports a [`BoqDocument`] to deterministic pretty-printed JSON.
 pub fn to_json(doc: &BoqDocument) -> Result<String, CostError> {
-    validate_doc_finite(doc)?;
+    let _ = validate_doc_for_export(doc)?;
     serde_json::to_string_pretty(doc).map_err(CostError::from)
 }
 
@@ -179,26 +185,22 @@ mod tests {
 
     use super::{to_csv, to_json};
     use crate::boq::BoqCompiler;
+    use crate::building::WorkSection;
+    use crate::civil::CivilClass;
     use crate::element::{
         EarthworkTakeoff, ElementInput, ElementKind, FittingTakeoff, OpeningCutout,
         PipeTrenchTakeoff, RebarTakeoff, SlabTakeoff, WallTakeoff,
     };
     use crate::error::CostError;
-    use crate::mycesmm2::CivilClass;
-    use crate::rates::{MalaysianState, RateBook};
-    use crate::smm2::WorkSection;
+    use crate::rates::{RateBook, RegionCode};
 
-    #[test]
-    fn csv_and_json_stay_byte_identical_for_shuffled_inputs() -> Result<(), CostError> {
-        let book = RateBook::default_malaysia_combined()?;
-        let compiler = BoqCompiler::new(book, MalaysianState::Selangor);
-
-        let elements = vec![
+    fn build_iso_elements() -> Vec<ElementInput> {
+        vec![
             ElementInput {
                 element_id: "wall-a".to_owned(),
                 node_id: None,
                 global_id: Some(ElementGuid::from_seed(b"wall-a")),
-                rate_code: "JKR-BRK-115".to_owned(),
+                rate_code: "ISO-BRK-115".to_owned(),
                 description: "Brick wall, 115mm \"standard\" finish".to_owned(),
                 kind: ElementKind::Wall(WallTakeoff {
                     work_section: WorkSection::BrickworkAndBlockwork,
@@ -216,7 +218,7 @@ mod tests {
                 element_id: "wall-b".to_owned(),
                 node_id: None,
                 global_id: Some(ElementGuid::from_seed(b"wall-b")),
-                rate_code: "JKR-BRK-115".to_owned(),
+                rate_code: "ISO-BRK-115".to_owned(),
                 description: "Brick wall, 115mm \"standard\" finish".to_owned(),
                 kind: ElementKind::Wall(WallTakeoff {
                     work_section: WorkSection::BrickworkAndBlockwork,
@@ -230,7 +232,7 @@ mod tests {
                 element_id: "slab-1".to_owned(),
                 node_id: None,
                 global_id: Some(ElementGuid::from_seed(b"slab-1")),
-                rate_code: "JKR-CONC-G25".to_owned(),
+                rate_code: "ISO-CONC-C25".to_owned(),
                 description: String::new(),
                 kind: ElementKind::Slab(SlabTakeoff {
                     work_section: WorkSection::ConcreteWork,
@@ -245,7 +247,7 @@ mod tests {
                 element_id: "rebar-1".to_owned(),
                 node_id: None,
                 global_id: None,
-                rate_code: "JKR-REBAR-HY".to_owned(),
+                rate_code: "ISO-REBAR-HY".to_owned(),
                 description: String::new(),
                 kind: ElementKind::Rebar(RebarTakeoff {
                     bar_diameter_mm: 16,
@@ -258,7 +260,7 @@ mod tests {
                 element_id: "door-1".to_owned(),
                 node_id: None,
                 global_id: None,
-                rate_code: "JKR-DOOR-TIMBER".to_owned(),
+                rate_code: "ISO-DOOR-TIMBER".to_owned(),
                 description: String::new(),
                 kind: ElementKind::Fitting(FittingTakeoff {
                     work_section: WorkSection::CarpentryAndJoinery,
@@ -269,7 +271,7 @@ mod tests {
                 element_id: "pipe-1".to_owned(),
                 node_id: None,
                 global_id: None,
-                rate_code: "MYC-I-DN150-D2".to_owned(),
+                rate_code: "ISO-CIV-I-DN150-D2".to_owned(),
                 description: String::new(),
                 kind: ElementKind::PipeTrench(PipeTrenchTakeoff {
                     civil_class: CivilClass::ClassI,
@@ -282,14 +284,21 @@ mod tests {
                 element_id: "ew-cut-1".to_owned(),
                 node_id: None,
                 global_id: None,
-                rate_code: "MYC-E-CUT".to_owned(),
+                rate_code: "ISO-CIV-E-CUT".to_owned(),
                 description: String::new(),
                 kind: ElementKind::Earthwork(EarthworkTakeoff {
                     is_cut: true,
                     volume_m3: 80.0,
                 }),
             },
-        ];
+        ]
+    }
+
+    #[test]
+    fn csv_and_json_stay_byte_identical_for_shuffled_iso_inputs() -> Result<(), CostError> {
+        let book = RateBook::builtin_pack("iso/generic")?;
+        let compiler = BoqCompiler::new(book, RegionCode::default());
+        let elements = build_iso_elements();
 
         let mut reversed = elements.clone();
         reversed.reverse();
@@ -297,9 +306,9 @@ mod tests {
         let mut rotated = elements.clone();
         rotated.rotate_left(3);
 
-        let doc_a = compiler.compile("Determinism Test", &elements)?;
-        let doc_b = compiler.compile("Determinism Test", &reversed)?;
-        let doc_c = compiler.compile("Determinism Test", &rotated)?;
+        let doc_a = compiler.compile("ISO Determinism Test", &elements)?;
+        let doc_b = compiler.compile("ISO Determinism Test", &reversed)?;
+        let doc_c = compiler.compile("ISO Determinism Test", &rotated)?;
 
         let csv_a = to_csv(&doc_a)?;
         let csv_b = to_csv(&doc_b)?;
@@ -307,15 +316,55 @@ mod tests {
         assert_eq!(csv_a, csv_b);
         assert_eq!(csv_a, csv_c);
 
+        assert!(csv_a.starts_with(
+            "item_no,standard,section_label,rate_code,description,unit,gross_qty,\
+             deducted_qty,net_qty,rate,amount,currency,element_ids,global_ids\n"
+        ));
         // RFC 4180 quoting check for comma and embedded double quotes in description.
         assert!(csv_a.contains("\"Brick wall, 115mm \"\"standard\"\" finish\""));
-        assert!(csv_a.contains("MYR 345.00"));
+        assert!(csv_a.contains(",145.00,"));
+        assert!(csv_a.contains(",USD,"));
 
         let json_a = to_json(&doc_a)?;
         let json_b = to_json(&doc_b)?;
         let json_c = to_json(&doc_c)?;
         assert_eq!(json_a, json_b);
         assert_eq!(json_a, json_c);
+        assert!(json_a.contains("\"currency\": \"USD\""));
+        Ok(())
+    }
+
+    #[test]
+    fn csv_exports_optional_malaysia_pack_with_myr_and_regional_rates() -> Result<(), CostError> {
+        let mut book = RateBook::builtin_pack("my/jkr-building")?;
+        let civil = RateBook::builtin_pack("my/mycesmm2-civil")?;
+        book.merge(&civil)?;
+
+        let elements = vec![ElementInput {
+            element_id: "slab-1".to_owned(),
+            node_id: None,
+            global_id: None,
+            rate_code: "JKR-CONC-G25".to_owned(),
+            description: String::new(),
+            kind: ElementKind::Slab(SlabTakeoff {
+                work_section: WorkSection::ConcreteWork,
+                area_m2: 10.0,
+                thickness_m: 0.2,
+                perimeter_m: 14.0,
+                measure_formwork: false,
+                voids: Vec::new(),
+            }),
+        }];
+
+        let my10 = BoqCompiler::new(book.clone(), RegionCode::new("MY-10")?)
+            .compile("MY-10 Export", &elements)?;
+        let my13 =
+            BoqCompiler::new(book, RegionCode::new("MY-13")?).compile("MY-13 Export", &elements)?;
+
+        let csv_my10 = to_csv(&my10)?;
+        let csv_my13 = to_csv(&my13)?;
+        assert!(csv_my10.contains(",345.00,690.00,MYR,"));
+        assert!(csv_my13.contains(",414.00,828.00,MYR,"));
         Ok(())
     }
 }

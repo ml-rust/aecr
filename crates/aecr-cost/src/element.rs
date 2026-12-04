@@ -3,12 +3,12 @@
 use aecr_pig::{ElementGuid, NodeId, NodePayload, PigNode};
 use serde::{Deserialize, Serialize};
 
+use crate::building::{WorkSection, ensure_positive_finite};
+use crate::civil::CivilClass;
 use crate::error::CostError;
-use crate::mycesmm2::CivilClass;
-use crate::smm2::{WorkSection, ensure_positive_finite};
 use crate::units::{MeasureUnit, MeasurementStandard};
 
-/// Rectangular opening or structural void cutout evaluated against SMM2 deduction thresholds.
+/// Rectangular opening or structural void cutout evaluated against opening deduction thresholds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpeningCutout {
     /// Stable opening or void identifier for audit trails.
@@ -22,7 +22,7 @@ pub struct OpeningCutout {
 /// Wall, partition, plastering, or painting elevation takeoff (`m2`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WallTakeoff {
-    /// SMM2 work section (e.g., `BrickworkAndBlockwork`, `PlasteringAndFinishes`, `Painting`).
+    /// Building work section (for example, `BrickworkAndBlockwork`, `PlasteringAndFinishes`, `Painting`).
     pub work_section: WorkSection,
     /// Gross wall length in meters (`m`).
     pub length_m: f64,
@@ -30,14 +30,14 @@ pub struct WallTakeoff {
     pub height_m: f64,
     /// Wall thickness in meters (`m`).
     pub thickness_m: f64,
-    /// Hosted door, window, or service openings evaluated under SMM2 `> 0.50 m2` rules.
+    /// Hosted door, window, or service openings evaluated under opening deduction rules.
     pub openings: Vec<OpeningCutout>,
 }
 
 /// Slab concrete (`m3`) or soffit-plus-edge formwork (`m2`) takeoff.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SlabTakeoff {
-    /// SMM2 work section (`ConcreteWork` or `Formwork`).
+    /// Building work section (`ConcreteWork` or `Formwork`).
     pub work_section: WorkSection,
     /// Gross slab plan area in square meters (`m2`).
     pub area_m2: f64,
@@ -47,11 +47,11 @@ pub struct SlabTakeoff {
     pub perimeter_m: f64,
     /// Measures soffit + edge formwork (`m2`) when `true` or `work_section == Formwork`.
     pub measure_formwork: bool,
-    /// Structural slab voids evaluated under SMM2 `> 0.50 m2` deduction rules.
+    /// Structural slab voids evaluated under opening deduction rules.
     pub voids: Vec<OpeningCutout>,
 }
 
-/// Steel bar reinforcement takeoff (`tonne`) priced by MS 146 / BS 4449 nominal mass.
+/// Steel bar reinforcement takeoff (`tonne`) priced by ISO 6935-2 / BS 4449 nominal mass.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RebarTakeoff {
     /// Nominal bar diameter in millimeters (`6, 8, 10, 12, 16, 20, 25, 32, 40`).
@@ -67,7 +67,7 @@ pub struct RebarTakeoff {
 /// Enumerated building component takeoff (`nr`), such as doors, windows, or sanitary fittings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FittingTakeoff {
-    /// SMM2 work section classifying this fitting.
+    /// Building work section classifying this fitting.
     pub work_section: WorkSection,
     /// Number of units (`nr`).
     pub count: u32,
@@ -76,13 +76,13 @@ pub struct FittingTakeoff {
 /// Linear building trim, skirting, kerb, or service run takeoff (`m`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LinearTakeoff {
-    /// SMM2 work section classifying this linear item.
+    /// Building work section classifying this linear item.
     pub work_section: WorkSection,
     /// Linear length in meters (`m`).
     pub length_m: f64,
 }
 
-/// Civil earthworks cut or fill takeoff (`m3`) under MyCESMM2 Class E.
+/// Civil earthworks cut or fill takeoff (`m3`) under Civil Class E.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EarthworkTakeoff {
     /// `true` for excavation/cut; `false` for filling/embankment.
@@ -91,10 +91,10 @@ pub struct EarthworkTakeoff {
     pub volume_m3: f64,
 }
 
-/// Depth-banded civil pipe trench takeoff (`m`) under MyCESMM2 Class I/K.
+/// Depth-banded civil pipe trench takeoff (`m`) under Civil Class I/K.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PipeTrenchTakeoff {
-    /// MyCESMM2 work class (`ClassI` for pipes or `ClassK` for culverts/ancillaries).
+    /// Civil work class (`ClassI` for pipes or `ClassK` for culverts/ancillaries).
     pub civil_class: CivilClass,
     /// Nominal internal pipe diameter in millimeters (`mm`).
     pub dn_mm: u32,
@@ -104,7 +104,7 @@ pub struct PipeTrenchTakeoff {
     pub length_m: f64,
 }
 
-/// Civil road corridor layer or kerb takeoff (`m`, `m2`, or `m3`) under MyCESMM2 Class R.
+/// Civil road corridor layer or kerb takeoff (`m`, `m2`, or `m3`) under Civil Class R.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoadCorridorTakeoff {
     /// Target measurement unit (`M` for kerbs, `M2` for surfaces, `M3` for premix volume).
@@ -131,15 +131,15 @@ pub enum ElementKind {
     Fitting(FittingTakeoff),
     /// Linear building item (`m`).
     Linear(LinearTakeoff),
-    /// MyCESMM2 Class E earthwork cut/fill (`m3`).
+    /// Civil Class E earthwork cut/fill (`m3`).
     Earthwork(EarthworkTakeoff),
-    /// MyCESMM2 Class I/K depth-banded pipe trench (`m`).
+    /// Civil Class I/K depth-banded pipe trench (`m`).
     PipeTrench(PipeTrenchTakeoff),
-    /// MyCESMM2 Class R roadwork layer or kerb (`m`, `m2`, or `m3`).
+    /// Civil Class R roadwork layer or kerb (`m`, `m2`, or `m3`).
     RoadCorridor(RoadCorridorTakeoff),
-    /// MyCESMM2 stormwater drainage channel or culvert (`m`).
+    /// Civil stormwater drainage channel or culvert (`m`).
     Drainage {
-        /// MyCESMM2 work class (typically `ClassK`).
+        /// Civil work class (typically `ClassK`).
         civil_class: CivilClass,
         /// Linear drain length in meters (`m`).
         length_m: f64,
@@ -164,7 +164,7 @@ pub struct ElementInput {
 }
 
 impl ElementInput {
-    /// Returns the governing [`MeasurementStandard`] for this element's payload variant.
+    /// Returns the governing [`MeasurementStandard`] category for this element's payload variant.
     #[inline]
     pub const fn standard(&self) -> MeasurementStandard {
         match &self.kind {
@@ -172,11 +172,11 @@ impl ElementInput {
             | ElementKind::Slab(_)
             | ElementKind::Rebar(_)
             | ElementKind::Fitting(_)
-            | ElementKind::Linear(_) => MeasurementStandard::Smm2,
+            | ElementKind::Linear(_) => MeasurementStandard::Building,
             ElementKind::Earthwork(_)
             | ElementKind::PipeTrench(_)
             | ElementKind::RoadCorridor(_)
-            | ElementKind::Drainage { .. } => MeasurementStandard::MyCesmm2,
+            | ElementKind::Drainage { .. } => MeasurementStandard::Civil,
         }
     }
 
@@ -270,12 +270,13 @@ mod tests {
     use aecr_pig::{ContentHash, ElementGuid, NodeId, NodeKind, NodePayload, PigNode};
 
     use super::{ElementKind, from_pig_box_node};
+    use crate::building::{WorkSection, measure_building};
     use crate::error::CostError;
-    use crate::smm2::{WorkSection, measure_smm2};
-    use crate::units::{MeasureUnit, MeasurementStandard};
+    use crate::units::{MeasureUnit, MeasurementConfig, MeasurementStandard};
 
     #[test]
     fn converts_pig_box_solid_to_wall_and_slab_takeoff() -> Result<(), CostError> {
+        let cfg = MeasurementConfig::default();
         let wall_node = PigNode {
             id: NodeId(7),
             guid: ElementGuid::from_seed(b"grid-a-wall-01"),
@@ -292,17 +293,17 @@ mod tests {
 
         let wall_input = from_pig_box_node(
             &wall_node,
-            "JKR-BRK-115",
+            "ISO-BRK-115",
             WorkSection::BrickworkAndBlockwork,
         )?;
-        assert_eq!(wall_input.standard(), MeasurementStandard::Smm2);
+        assert_eq!(wall_input.standard(), MeasurementStandard::Building);
         assert_eq!(wall_input.node_id, Some(NodeId(7)));
         assert_eq!(
             wall_input.global_id.as_ref().map(|g| g.as_str()),
             Some(wall_node.guid.as_str())
         );
 
-        let wall_qty = measure_smm2(&wall_input)?;
+        let wall_qty = measure_building(&wall_input, &cfg)?;
         assert_eq!(wall_qty.unit, MeasureUnit::M2);
         assert!((wall_qty.net_qty - 18.0).abs() < 1e-9);
 
@@ -320,9 +321,9 @@ mod tests {
             content_hash: ContentHash::ZERO,
         };
 
-        let slab_input = from_pig_box_node(&slab_node, "JKR-CONC-G25", WorkSection::ConcreteWork)?;
+        let slab_input = from_pig_box_node(&slab_node, "ISO-CONC-C25", WorkSection::ConcreteWork)?;
         assert!(matches!(slab_input.kind, ElementKind::Slab(_)));
-        let slab_qty = measure_smm2(&slab_input)?;
+        let slab_qty = measure_building(&slab_input, &cfg)?;
         assert_eq!(slab_qty.unit, MeasureUnit::M3);
         assert!((slab_qty.net_qty - 10.0).abs() < 1e-9);
 
@@ -340,7 +341,7 @@ mod tests {
             content_hash: ContentHash::ZERO,
         };
         assert!(matches!(
-            from_pig_box_node(&non_box_node, "JKR-CONC-G25", WorkSection::ConcreteWork),
+            from_pig_box_node(&non_box_node, "ISO-CONC-C25", WorkSection::ConcreteWork),
             Err(CostError::InvalidGeometry { .. })
         ));
         Ok(())

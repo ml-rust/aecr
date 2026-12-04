@@ -1,4 +1,4 @@
-//! Error types for Malaysian SMM2, MyCESMM2, rate pack, and BOQ operations.
+//! Error types for quantity takeoff, rate pack, BOQ compilation, and export operations.
 
 use thiserror::Error;
 
@@ -25,16 +25,16 @@ pub enum CostError {
         actual: MeasureUnit,
     },
 
-    /// Element geometry, dimensions, or quantities are invalid or non-finite.
+    /// Element geometry, dimensions, configuration, or quantities are invalid or non-finite.
     #[error("invalid geometry for '{element_id}': {reason}")]
     InvalidGeometry {
         /// Identifier of the offending element or parameter.
         element_id: String,
-        /// Diagnostic explanation of the geometry constraint violation.
+        /// Diagnostic explanation of the geometry or measurement constraint violation.
         reason: String,
     },
 
-    /// Rate pack payload failed schema, citation, or state-factor validation.
+    /// Rate pack payload failed schema, citation, currency, or region-factor validation.
     #[error("invalid rate pack: {reason}")]
     InvalidRatePack {
         /// Diagnostic explanation of the rate pack error.
@@ -61,12 +61,12 @@ mod tests {
     #[test]
     fn error_variants_format_cleanly() {
         let unknown = CostError::UnknownRateCode {
-            code: "JKR-MISSING".to_owned(),
+            code: "ISO-MISSING".to_owned(),
         };
-        assert!(unknown.to_string().contains("JKR-MISSING"));
+        assert!(unknown.to_string().contains("ISO-MISSING"));
 
         let mismatch = CostError::UnitMismatch {
-            code: "JKR-CONC-G25".to_owned(),
+            code: "ISO-CONC-C25".to_owned(),
             expected: MeasureUnit::M3,
             actual: MeasureUnit::M2,
         };
@@ -80,9 +80,9 @@ mod tests {
         assert!(geom.to_string().contains("wall-1"));
 
         let pack = CostError::InvalidRatePack {
-            reason: "missing state factor".to_owned(),
+            reason: "missing region factor".to_owned(),
         };
-        assert!(pack.to_string().contains("missing state factor"));
+        assert!(pack.to_string().contains("missing region factor"));
 
         let export = CostError::ExportError {
             reason: "non-finite quantity".to_owned(),

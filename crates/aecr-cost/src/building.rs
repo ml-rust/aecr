@@ -1,4 +1,4 @@
-//! Malaysian Standard Method of Measurement of Building Works (SMM2) measurement rules.
+//! Configurable building quantity takeoff rules (walls, slabs, formwork, rebar, fittings, linear work).
 
 use std::fmt;
 
@@ -8,47 +8,46 @@ use crate::element::{
     ElementInput, ElementKind, OpeningCutout, RebarTakeoff, SlabTakeoff, WallTakeoff,
 };
 use crate::error::CostError;
-use crate::units::{MeasureUnit, kg_to_tonne, rebar_nominal_mass_kg_per_m, round_qty};
+use crate::units::{
+    MeasureUnit, MeasurementConfig, kg_to_tonne, rebar_nominal_mass_kg_per_m, round_qty,
+};
 
-/// SMM2 minimum opening/void area threshold (`> 0.50 m2` deducted; `<= 0.50 m2` kept).
-pub const SMM2_OPENING_DEDUCTION_THRESHOLD_M2: f64 = 0.5;
-
-/// Building trade work sections defined under Malaysian SMM2.
+/// Building trade work sections for elemental Bill of Quantities grouping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkSection {
-    /// Section A/B: Preliminaries and general conditions.
+    /// Preliminaries and general conditions.
     Preliminaries,
-    /// Section E: Piling works.
+    /// Piling and deep foundations.
     Piling,
-    /// Section D: Excavation and earthwork.
+    /// Excavation and earthwork.
     ExcavationAndEarthwork,
-    /// Section F: In-situ and precast concrete work.
+    /// In-situ and precast concrete work.
     ConcreteWork,
-    /// Section F: Formwork and shuttering.
+    /// Formwork and shuttering.
     Formwork,
-    /// Section F: Steel bar and fabric reinforcement.
+    /// Steel bar and fabric reinforcement.
     Reinforcement,
-    /// Section G: Brickwork and blockwork.
+    /// Brickwork and blockwork masonry.
     BrickworkAndBlockwork,
-    /// Section H/J: Roofing and waterproofing.
+    /// Roofing and waterproofing.
     Roofing,
-    /// Section K/L: Carpentry, joinery, and ironmongery.
+    /// Carpentry, joinery, and ironmongery.
     CarpentryAndJoinery,
-    /// Section M: Structural and architectural metalwork.
+    /// Structural and architectural metalwork.
     Metalwork,
-    /// Section N: Plastering, screeding, and wall/floor finishes.
+    /// Plastering, screeding, and wall/floor finishes.
     PlasteringAndFinishes,
-    /// Section P: Glazing works.
+    /// Glazing works.
     Glazing,
-    /// Section Q: Painting and decorating.
+    /// Painting and decorating.
     Painting,
-    /// Section R/S: Plumbing and MEP services.
+    /// Plumbing and MEP services.
     PlumbingAndMep,
 }
 
 impl WorkSection {
-    /// Returns the human-readable SMM2 section heading.
+    /// Returns the human-readable building trade section heading.
     #[inline]
     pub const fn label(self) -> &'static str {
         match self {
@@ -76,23 +75,23 @@ impl fmt::Display for WorkSection {
     }
 }
 
-/// Audit record capturing the SMM2 deduction decision for one opening or structural void.
+/// Audit record capturing the deduction decision for one opening or structural void.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeductionRecord {
     /// Identifier of the opening or void evaluated.
     pub opening_id: String,
     /// Plan or elevation area of the opening in square meters (`m2`).
     pub area_m2: f64,
-    /// `true` if `area_m2 > 0.50 m2` and deducted from gross quantity; `false` otherwise.
+    /// `true` if `area_m2` exceeded the configured threshold and was deducted; `false` otherwise.
     pub deducted: bool,
-    /// Authoritative SMM2 rule citation governing the decision.
+    /// Measurement rule citation governing the decision.
     pub rule_citation: String,
 }
 
-/// Deterministic SMM2 measured quantity result for an element or aggregated BOQ line.
+/// Deterministic building measured quantity result for an element or aggregated BOQ line.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MeasuredQuantity {
-    /// SMM2 work section classifying this measurement.
+    /// Building work section classifying this measurement.
     pub work_section: WorkSection,
     /// Rate code referencing the active rate book.
     pub rate_code: String,
@@ -100,9 +99,9 @@ pub struct MeasuredQuantity {
     pub description: String,
     /// Measurement unit for `gross_qty`, `deducted_qty`, and `net_qty`.
     pub unit: MeasureUnit,
-    /// Gross measured quantity before deductions.
+    /// Gross measured quantity before opening or void deductions.
     pub gross_qty: f64,
-    /// Total quantity deducted for openings or voids exceeding `0.50 m2`.
+    /// Total quantity deducted for openings or voids exceeding the configured threshold.
     pub deducted_qty: f64,
     /// Net billable quantity (`gross_qty - deducted_qty`).
     pub net_qty: f64,
@@ -145,6 +144,7 @@ pub(crate) fn ensure_non_negative_finite(
 fn evaluate_openings(
     element_id: &str,
     openings: &[OpeningCutout],
+    threshold_m2: f64,
     citation_deducted: &str,
     citation_kept: &str,
 ) -> Result<(f64, Vec<DeductionRecord>), CostError> {
@@ -155,7 +155,7 @@ fn evaluate_openings(
         let width_m = ensure_positive_finite(element_id, "opening.width_m", opening.width_m)?;
         let height_m = ensure_positive_finite(element_id, "opening.height_m", opening.height_m)?;
         let raw_area = width_m * height_m;
-        let deducted = raw_area > SMM2_OPENING_DEDUCTION_THRESHOLD_M2;
+        let deducted = raw_area > threshold_m2;
         if deducted {
             deducted_area_m2 += raw_area;
         }
@@ -174,18 +174,25 @@ fn evaluate_openings(
     Ok((deducted_area_m2, records))
 }
 
-fn measure_wall(element: &ElementInput, wall: &WallTakeoff) -> Result<MeasuredQuantity, CostError> {
+fn measure_wall(
+    element: &ElementInput,
+    wall: &WallTakeoff,
+    threshold_m2: f64,
+) -> Result<MeasuredQuantity, CostError> {
     let element_id = &element.element_id;
     let length_m = ensure_positive_finite(element_id, "wall.length_m", wall.length_m)?;
     let height_m = ensure_positive_finite(element_id, "wall.height_m", wall.height_m)?;
     let _thickness_m = ensure_positive_finite(element_id, "wall.thickness_m", wall.thickness_m)?;
 
     let gross_area = length_m * height_m;
+    let citation_deducted = format!("Building wall rule: opening > {threshold_m2:.2} m2 deducted");
+    let citation_kept = format!("Building wall rule: opening <= {threshold_m2:.2} m2 not deducted");
     let (deducted_area, deductions) = evaluate_openings(
         element_id,
         &wall.openings,
-        "SMM2 Section G/N/Q: opening > 0.50 m2 deducted",
-        "SMM2 Section G/N/Q: opening <= 0.50 m2 not deducted",
+        threshold_m2,
+        &citation_deducted,
+        &citation_kept,
     )?;
 
     if deducted_area > gross_area {
@@ -213,17 +220,26 @@ fn measure_wall(element: &ElementInput, wall: &WallTakeoff) -> Result<MeasuredQu
     })
 }
 
-fn measure_slab(element: &ElementInput, slab: &SlabTakeoff) -> Result<MeasuredQuantity, CostError> {
+fn measure_slab(
+    element: &ElementInput,
+    slab: &SlabTakeoff,
+    threshold_m2: f64,
+) -> Result<MeasuredQuantity, CostError> {
     let element_id = &element.element_id;
     let area_m2 = ensure_positive_finite(element_id, "slab.area_m2", slab.area_m2)?;
     let thickness_m = ensure_positive_finite(element_id, "slab.thickness_m", slab.thickness_m)?;
     let perimeter_m = ensure_non_negative_finite(element_id, "slab.perimeter_m", slab.perimeter_m)?;
 
+    let citation_deducted =
+        format!("Building slab rule: structural void > {threshold_m2:.2} m2 deducted");
+    let citation_kept =
+        format!("Building slab rule: structural void <= {threshold_m2:.2} m2 not deducted");
     let (deducted_void_area, deductions) = evaluate_openings(
         element_id,
         &slab.voids,
-        "SMM2 Section F: structural void > 0.50 m2 deducted",
-        "SMM2 Section F: structural void <= 0.50 m2 not deducted",
+        threshold_m2,
+        &citation_deducted,
+        &citation_kept,
     )?;
 
     if deducted_void_area > area_m2 {
@@ -314,12 +330,18 @@ fn measure_rebar(
     })
 }
 
-/// Applies Malaysian SMM2 measurement rules to an [`ElementInput`].
-pub fn measure_smm2(element: &ElementInput) -> Result<MeasuredQuantity, CostError> {
+/// Applies configurable building measurement rules to an [`ElementInput`].
+pub fn measure_building(
+    element: &ElementInput,
+    config: &MeasurementConfig,
+) -> Result<MeasuredQuantity, CostError> {
+    config.validate()?;
+    let threshold_m2 = config.opening_deduction_threshold_m2;
     let element_id = &element.element_id;
+
     match &element.kind {
-        ElementKind::Wall(wall) => measure_wall(element, wall),
-        ElementKind::Slab(slab) => measure_slab(element, slab),
+        ElementKind::Wall(wall) => measure_wall(element, wall, threshold_m2),
+        ElementKind::Slab(slab) => measure_slab(element, slab, threshold_m2),
         ElementKind::Rebar(rebar) => measure_rebar(element, rebar),
         ElementKind::Fitting(fitting) => {
             if fitting.count == 0 {
@@ -365,28 +387,29 @@ pub fn measure_smm2(element: &ElementInput) -> Result<MeasuredQuantity, CostErro
         | ElementKind::RoadCorridor(_)
         | ElementKind::Drainage { .. } => Err(CostError::InvalidGeometry {
             element_id: element_id.clone(),
-            reason: "civil element requires MyCESMM2 measurement, not SMM2".to_owned(),
+            reason: "civil element requires civil measurement, not building measurement".to_owned(),
         }),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{WorkSection, measure_smm2};
+    use super::{WorkSection, measure_building};
     use crate::element::{
         ElementInput, ElementKind, FittingTakeoff, LinearTakeoff, OpeningCutout, RebarTakeoff,
         SlabTakeoff, WallTakeoff,
     };
     use crate::error::CostError;
-    use crate::units::MeasureUnit;
+    use crate::units::{MeasureUnit, MeasurementConfig};
 
     #[test]
-    fn smm2_opening_deduction_boundary_049_050_051() -> Result<(), CostError> {
+    fn building_opening_deduction_respects_default_and_custom_thresholds() -> Result<(), CostError>
+    {
         let wall = ElementInput {
             element_id: "wall-test".to_owned(),
             node_id: None,
             global_id: None,
-            rate_code: "JKR-BRK-115".to_owned(),
+            rate_code: "ISO-BRK-115".to_owned(),
             description: "115mm clay brick wall".to_owned(),
             kind: ElementKind::Wall(WallTakeoff {
                 work_section: WorkSection::BrickworkAndBlockwork,
@@ -409,34 +432,41 @@ mod tests {
                         width_m: 0.51,
                         height_m: 1.0,
                     },
+                    OpeningCutout {
+                        opening_id: "op-105".to_owned(),
+                        width_m: 1.05,
+                        height_m: 1.0,
+                    },
                 ],
             }),
         };
 
-        let qty = measure_smm2(&wall)?;
-        assert_eq!(qty.unit, MeasureUnit::M2);
-        assert!((qty.gross_qty - 12.0).abs() < 1e-9);
-        assert!((qty.deducted_qty - 0.51).abs() < 1e-9);
-        assert!((qty.net_qty - 11.49).abs() < 1e-9);
-        assert_eq!(qty.deductions.len(), 3);
+        let default_cfg = MeasurementConfig::default();
+        let qty_default = measure_building(&wall, &default_cfg)?;
+        assert_eq!(qty_default.unit, MeasureUnit::M2);
+        assert!((qty_default.gross_qty - 12.0).abs() < 1e-9);
+        assert!((qty_default.deducted_qty - 1.56).abs() < 1e-9);
+        assert!((qty_default.net_qty - 10.44).abs() < 1e-9);
+        assert_eq!(qty_default.deductions.len(), 4);
+        assert!(!qty_default.deductions[0].deducted);
+        assert!(!qty_default.deductions[1].deducted);
+        assert!(qty_default.deductions[2].deducted);
+        assert!(qty_default.deductions[3].deducted);
+        assert!(qty_default.deductions[2].rule_citation.contains("0.50 m2"));
 
-        assert_eq!(qty.deductions[0].opening_id, "op-049");
-        assert!((qty.deductions[0].area_m2 - 0.49).abs() < 1e-9);
-        assert!(!qty.deductions[0].deducted);
-
-        assert_eq!(qty.deductions[1].opening_id, "op-050");
-        assert!((qty.deductions[1].area_m2 - 0.50).abs() < 1e-9);
-        assert!(!qty.deductions[1].deducted);
-
-        assert_eq!(qty.deductions[2].opening_id, "op-051");
-        assert!((qty.deductions[2].area_m2 - 0.51).abs() < 1e-9);
-        assert!(qty.deductions[2].deducted);
-        assert!(qty.deductions[2].rule_citation.contains("SMM2"));
+        let custom_cfg = MeasurementConfig::with_opening_deduction_threshold_m2(1.0)?;
+        let qty_custom = measure_building(&wall, &custom_cfg)?;
+        assert!((qty_custom.deducted_qty - 1.05).abs() < 1e-9);
+        assert!((qty_custom.net_qty - 10.95).abs() < 1e-9);
+        assert!(!qty_custom.deductions[2].deducted);
+        assert!(qty_custom.deductions[3].deducted);
+        assert!(qty_custom.deductions[3].rule_citation.contains("1.00 m2"));
         Ok(())
     }
 
     #[test]
-    fn smm2_slab_concrete_formwork_rebar_fittings_and_linear() -> Result<(), CostError> {
+    fn building_slab_concrete_formwork_rebar_fittings_and_linear() -> Result<(), CostError> {
+        let cfg = MeasurementConfig::default();
         let voids = vec![
             OpeningCutout {
                 opening_id: "small-pipe".to_owned(),
@@ -454,7 +484,7 @@ mod tests {
             element_id: "slab-c".to_owned(),
             node_id: None,
             global_id: None,
-            rate_code: "JKR-CONC-G25".to_owned(),
+            rate_code: "ISO-CONC-C25".to_owned(),
             description: String::new(),
             kind: ElementKind::Slab(SlabTakeoff {
                 work_section: WorkSection::ConcreteWork,
@@ -465,7 +495,7 @@ mod tests {
                 voids: voids.clone(),
             }),
         };
-        let conc_qty = measure_smm2(&concrete)?;
+        let conc_qty = measure_building(&concrete, &cfg)?;
         assert_eq!(conc_qty.unit, MeasureUnit::M3);
         assert!((conc_qty.gross_qty - 4.0).abs() < 1e-9);
         assert!((conc_qty.deducted_qty - 0.4).abs() < 1e-9);
@@ -475,7 +505,7 @@ mod tests {
             element_id: "slab-fw".to_owned(),
             node_id: None,
             global_id: None,
-            rate_code: "JKR-FORM-SOFFIT".to_owned(),
+            rate_code: "ISO-FORM-SOFFIT".to_owned(),
             description: String::new(),
             kind: ElementKind::Slab(SlabTakeoff {
                 work_section: WorkSection::Formwork,
@@ -486,7 +516,7 @@ mod tests {
                 voids,
             }),
         };
-        let fw_qty = measure_smm2(&formwork)?;
+        let fw_qty = measure_building(&formwork, &cfg)?;
         assert_eq!(fw_qty.unit, MeasureUnit::M2);
         assert!((fw_qty.gross_qty - 23.6).abs() < 1e-9);
         assert!((fw_qty.deducted_qty - 2.0).abs() < 1e-9);
@@ -496,7 +526,7 @@ mod tests {
             element_id: "rebar-1".to_owned(),
             node_id: None,
             global_id: None,
-            rate_code: "JKR-REBAR-HY".to_owned(),
+            rate_code: "ISO-REBAR-HY".to_owned(),
             description: String::new(),
             kind: ElementKind::Rebar(RebarTakeoff {
                 bar_diameter_mm: 12,
@@ -505,7 +535,7 @@ mod tests {
                 lap_factor: 1.1,
             }),
         };
-        let rebar_qty = measure_smm2(&rebar)?;
+        let rebar_qty = measure_building(&rebar, &cfg)?;
         assert_eq!(rebar_qty.unit, MeasureUnit::Tonne);
         assert!((rebar_qty.net_qty - 0.058608).abs() < 1e-9);
 
@@ -513,14 +543,14 @@ mod tests {
             element_id: "door-1".to_owned(),
             node_id: None,
             global_id: None,
-            rate_code: "JKR-DOOR-TIMBER".to_owned(),
+            rate_code: "ISO-DOOR-TIMBER".to_owned(),
             description: String::new(),
             kind: ElementKind::Fitting(FittingTakeoff {
                 work_section: WorkSection::CarpentryAndJoinery,
                 count: 3,
             }),
         };
-        let door_qty = measure_smm2(&door)?;
+        let door_qty = measure_building(&door, &cfg)?;
         assert_eq!(door_qty.unit, MeasureUnit::Nr);
         assert!((door_qty.net_qty - 3.0).abs() < 1e-9);
 
@@ -528,14 +558,14 @@ mod tests {
             element_id: "skirt-1".to_owned(),
             node_id: None,
             global_id: None,
-            rate_code: "JKR-TRIM-SKIRT".to_owned(),
+            rate_code: "ISO-TRIM-SKIRT".to_owned(),
             description: String::new(),
             kind: ElementKind::Linear(LinearTakeoff {
                 work_section: WorkSection::PlasteringAndFinishes,
                 length_m: 14.25,
             }),
         };
-        let skirt_qty = measure_smm2(&skirt)?;
+        let skirt_qty = measure_building(&skirt, &cfg)?;
         assert_eq!(skirt_qty.unit, MeasureUnit::M);
         assert!((skirt_qty.net_qty - 14.25).abs() < 1e-9);
         Ok(())
