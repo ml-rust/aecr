@@ -1,16 +1,24 @@
-//! Externalized JSON statutory rule packs for Peninsular Malaysia, Sarawak, and Sabah.
+//! Externalized JSON statutory rule packs for global baseline and regional building codes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::CodeError;
-use crate::jurisdiction::{ClauseCitation, JurisdictionTrack, LocalAuthorityOverlay, PurposeGroup};
+use crate::jurisdiction::{AuthorityId, ClauseCitation, JurisdictionId, PurposeGroup};
 
-const PENINSULAR_UBBL_JSON: &str =
-    include_str!("../../../data/malaysia/peninsular/ubbl_1984_2021.json");
-const SARAWAK_SBO_JSON: &str = include_str!("../../../data/malaysia/sarawak/sbo_1994.json");
-const SABAH_BY_LAWS_JSON: &str = include_str!("../../../data/malaysia/sabah/sabah_by_laws.json");
+const ISO_BASELINE_JSON: &str = include_str!("../../../data/packs/iso/baseline_building_code.json");
+const MY_PENINSULAR_UBBL_JSON: &str =
+    include_str!("../../../data/packs/my/peninsular_ubbl_1984_2021.json");
+const MY_SARAWAK_SBO_JSON: &str = include_str!("../../../data/packs/my/sarawak_sbo_1994.json");
+const MY_SABAH_BY_LAWS_JSON: &str = include_str!("../../../data/packs/my/sabah_by_laws.json");
+
+const BUILTIN_IDS: [&str; 4] = [
+    "iso-baseline",
+    "my-peninsular-ubbl",
+    "my-sarawak-sbo",
+    "my-sabah-bylaws",
+];
 
 /// Travel distance limits (`m`) for a [`PurposeGroup`] under sprinklered and unsprinklered states.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -63,14 +71,14 @@ pub struct DryRiserRule {
     pub max_topmost_floor_inclusive_m: f64,
 }
 
-/// Statutory fire safety and BOMBA compliance thresholds.
+/// Statutory fire safety and active fire-protection compliance thresholds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FireSafetyRules {
-    /// Citation for Seventh Schedule travel distance limits.
+    /// Citation for means-of-escape travel distance limits.
     pub travel_distance_citation: ClauseCitation,
     /// Travel distance limits keyed by [`PurposeGroup`].
     pub travel_distances: BTreeMap<PurposeGroup, TravelDistanceRule>,
-    /// Citation for Fifth and Ninth Schedule compartmentation rules.
+    /// Citation for fire compartmentation area and fire-resistance rules.
     pub compartment_citation: ClauseCitation,
     /// Compartment floor area and fire resistance rules keyed by [`PurposeGroup`].
     pub compartments: BTreeMap<PurposeGroup, CompartmentRule>,
@@ -78,7 +86,7 @@ pub struct FireSafetyRules {
     pub staircase_citation: ClauseCitation,
     /// Staircase requirements keyed by [`PurposeGroup`].
     pub staircases: BTreeMap<PurposeGroup, StaircaseRule>,
-    /// Fireman's lift height threshold rule.
+    /// Dedicated fireman/firefighters lift height threshold rule.
     pub fire_lift: HeightThresholdRule,
     /// Dry riser height-band threshold rule.
     pub dry_riser: DryRiserRule,
@@ -86,7 +94,7 @@ pub struct FireSafetyRules {
     pub wet_riser: HeightThresholdRule,
 }
 
-/// Universal design and MS 1184:2014 accessibility thresholds.
+/// Universal design and accessibility thresholds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccessibilityRules {
     /// Citation for accessible ramp gradient rules.
@@ -126,7 +134,7 @@ pub struct HabitableRules {
     pub min_ceiling_height_mm_by_purpose: BTreeMap<PurposeGroup, f64>,
 }
 
-/// Discretionary local-authority or Principal Submitting Person (PSP) review clause.
+/// Discretionary local-authority or qualified-person manual review clause.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ManualReviewClause {
     /// Stable machine-readable rule identifier emitted in findings.
@@ -137,79 +145,124 @@ pub struct ManualReviewClause {
     pub min_topmost_floor_m: Option<f64>,
     /// Optional list of applicable [`PurposeGroup`] values (empty applies to all groups).
     pub purpose_groups: Vec<PurposeGroup>,
-    /// Summary of the required PSP or PBT submission action.
+    /// Summary of the required authority or qualified-person submission action.
     pub required: String,
-    /// Actionable guidance emitted with the [`ManualPspReview`](crate::report::Severity::ManualPspReview) finding.
+    /// Actionable guidance emitted with the [`ManualReview`](crate::report::Severity::ManualReview) finding.
     pub message: String,
 }
 
-/// Local authority (PBT) discretionary review overlay embedded within a [`StatutoryRulePack`].
+/// Local authority manual-review overlay embedded within a [`StatutoryRulePack`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LocalAuthorityRuleOverlay {
-    /// Official name of the local authority or statutory board.
+pub struct LocalOverlayRule {
+    /// Official name of the local authority, municipality, or regulatory board.
     pub authority_name: String,
-    /// Discretionary clauses surfaced as [`ManualPspReview`](crate::report::Severity::ManualPspReview) findings.
+    /// Discretionary clauses surfaced as [`ManualReview`](crate::report::Severity::ManualReview) findings.
     pub manual_review_clauses: Vec<ManualReviewClause>,
 }
 
-/// Complete cited statutory compliance rule pack loaded from `data/malaysia/*.json`.
+/// Complete cited statutory compliance rule pack loaded from JSON.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatutoryRulePack {
-    /// Governing statutory jurisdiction track for this pack.
-    pub jurisdiction: JurisdictionTrack,
+    /// Governing statutory jurisdiction identifier for this pack.
+    pub jurisdiction: JurisdictionId,
     /// Human-readable pack title and edition summary.
     pub pack_name: String,
-    /// Fire safety and BOMBA compliance rules.
+    /// Local authority identifiers supported by this rule pack (must contain `"default"`).
+    pub supported_authorities: Vec<AuthorityId>,
+    /// Fire safety and active protection rules.
     pub fire_safety: FireSafetyRules,
-    /// Universal design and MS 1184:2014 accessibility rules.
+    /// Universal design and accessibility rules.
     pub accessibility: AccessibilityRules,
     /// Habitable room daylighting, ventilation, and ceiling height rules.
     pub statutory_habitable: HabitableRules,
-    /// Local authority (PBT) discretionary review overlays keyed by [`LocalAuthorityOverlay`].
-    pub local_authority_overlays: BTreeMap<LocalAuthorityOverlay, LocalAuthorityRuleOverlay>,
+    /// Local authority manual-review overlays keyed by authority identifier string.
+    pub local_authority_overlays: BTreeMap<String, LocalOverlayRule>,
 }
 
 impl StatutoryRulePack {
     /// Parses and validates a [`StatutoryRulePack`] from a JSON string.
-    pub fn from_json_str(raw: &str) -> Result<Self, CodeError> {
-        let pack: Self = serde_json::from_str(raw)?;
+    pub fn from_json_str(json: &str) -> Result<Self, CodeError> {
+        let pack: Self = serde_json::from_str(json)?;
         pack.validate()?;
         Ok(pack)
     }
 
-    /// Loads the embedded cited [`StatutoryRulePack`] for `track`.
-    pub fn for_jurisdiction(track: JurisdictionTrack) -> Result<Self, CodeError> {
-        let raw = match track {
-            JurisdictionTrack::PeninsularUbbl => PENINSULAR_UBBL_JSON,
-            JurisdictionTrack::SarawakSbo => SARAWAK_SBO_JSON,
-            JurisdictionTrack::SabahByLaws => SABAH_BY_LAWS_JSON,
+    /// Loads an embedded built-in [`StatutoryRulePack`] by canonical identifier.
+    ///
+    /// Built-in identifiers are listed by [`StatutoryRulePack::builtin_ids`].
+    pub fn builtin(id: &str) -> Result<Self, CodeError> {
+        let raw = match id {
+            "iso-baseline" => ISO_BASELINE_JSON,
+            "my-peninsular-ubbl" => MY_PENINSULAR_UBBL_JSON,
+            "my-sarawak-sbo" => MY_SARAWAK_SBO_JSON,
+            "my-sabah-bylaws" => MY_SABAH_BY_LAWS_JSON,
+            _ => {
+                return Err(CodeError::UnsupportedJurisdiction(format!(
+                    "unknown built-in statutory rule pack `{id}`"
+                )));
+            }
         };
         let pack = Self::from_json_str(raw)?;
-        if pack.jurisdiction != track {
+        if pack.jurisdiction.as_str() != id {
             return Err(CodeError::InvalidRulePack(format!(
-                "embedded pack jurisdiction {:?} does not match requested {:?}",
-                pack.jurisdiction, track
+                "embedded pack jurisdiction `{}` does not match requested `{id}`",
+                pack.jurisdiction
             )));
         }
         Ok(pack)
     }
 
-    /// Validates structural completeness, citations, and threshold positivity.
+    /// Returns all canonical built-in statutory rule pack identifiers.
+    pub const fn builtin_ids() -> &'static [&'static str] {
+        &BUILTIN_IDS
+    }
+
+    /// Returns `true` when `authority` is supported by this rule pack.
+    pub fn supports_authority(&self, authority: &AuthorityId) -> bool {
+        self.supported_authorities.iter().any(|a| a == authority)
+    }
+
+    /// Validates structural completeness, identifiers, citations, and threshold positivity.
     pub fn validate(&self) -> Result<(), CodeError> {
+        if let Err(err) = self.jurisdiction.validate() {
+            return Err(CodeError::InvalidRulePack(err.to_string()));
+        }
         if self.pack_name.trim().is_empty() {
             return Err(CodeError::InvalidRulePack(
                 "pack_name must not be empty".to_owned(),
             ));
         }
 
+        validate_supported_authorities(&self.supported_authorities)?;
         validate_fire_safety(&self.fire_safety)?;
         validate_purpose_groups(&self.fire_safety, &self.statutory_habitable)?;
         validate_accessibility(&self.accessibility)?;
         validate_habitable(&self.statutory_habitable)?;
-        validate_overlays(self.jurisdiction, &self.local_authority_overlays)?;
+        validate_overlays(&self.supported_authorities, &self.local_authority_overlays)?;
 
         Ok(())
     }
+}
+
+fn validate_supported_authorities(authorities: &[AuthorityId]) -> Result<(), CodeError> {
+    let mut seen = BTreeSet::new();
+    for authority in authorities {
+        if let Err(err) = authority.validate() {
+            return Err(CodeError::InvalidRulePack(err.to_string()));
+        }
+        if !seen.insert(authority.as_str()) {
+            return Err(CodeError::InvalidRulePack(format!(
+                "duplicate supported_authorities entry `{authority}`"
+            )));
+        }
+    }
+    if !seen.contains(AuthorityId::DEFAULT) {
+        return Err(CodeError::InvalidRulePack(format!(
+            "supported_authorities must include `{}`",
+            AuthorityId::DEFAULT
+        )));
+    }
+    Ok(())
 }
 
 fn validate_fire_safety(fire: &FireSafetyRules) -> Result<(), CodeError> {
@@ -329,30 +382,39 @@ fn validate_habitable(hab: &HabitableRules) -> Result<(), CodeError> {
 }
 
 fn validate_overlays(
-    jurisdiction: JurisdictionTrack,
-    overlays: &BTreeMap<LocalAuthorityOverlay, LocalAuthorityRuleOverlay>,
+    supported_authorities: &[AuthorityId],
+    overlays: &BTreeMap<String, LocalOverlayRule>,
 ) -> Result<(), CodeError> {
-    if !overlays.contains_key(&LocalAuthorityOverlay::Default) {
-        return Err(CodeError::InvalidRulePack(
-            "local_authority_overlays must contain Default".to_owned(),
-        ));
+    if !overlays.contains_key(AuthorityId::DEFAULT) {
+        return Err(CodeError::InvalidRulePack(format!(
+            "local_authority_overlays must contain `{}`",
+            AuthorityId::DEFAULT
+        )));
     }
 
-    for (&authority, overlay) in overlays {
-        if !jurisdiction.supports_authority(authority) {
+    for (authority_key, overlay) in overlays {
+        if let Err(err) = AuthorityId::parse(authority_key) {
             return Err(CodeError::InvalidRulePack(format!(
-                "overlay {authority:?} is incompatible with jurisdiction {jurisdiction:?}"
+                "invalid local_authority_overlays key `{authority_key}`: {err}"
+            )));
+        }
+        if !supported_authorities
+            .iter()
+            .any(|auth| auth.as_str() == authority_key)
+        {
+            return Err(CodeError::InvalidRulePack(format!(
+                "overlay `{authority_key}` is not listed in supported_authorities"
             )));
         }
         if overlay.authority_name.trim().is_empty() {
             return Err(CodeError::InvalidRulePack(format!(
-                "overlay {authority:?} authority_name must not be empty"
+                "overlay `{authority_key}` authority_name must not be empty"
             )));
         }
         for clause in &overlay.manual_review_clauses {
             if clause.rule_id.trim().is_empty() {
                 return Err(CodeError::InvalidRulePack(format!(
-                    "overlay {authority:?} has empty manual review rule_id"
+                    "overlay `{authority_key}` has empty manual review rule_id"
                 )));
             }
             validate_citation(&clause.citation, &clause.rule_id)?;
@@ -397,29 +459,108 @@ fn validate_positive_prefixed(value: f64, prefix: &str, field: &str) -> Result<(
 
 #[cfg(test)]
 mod tests {
-    use super::StatutoryRulePack;
+    use super::{LocalOverlayRule, ManualReviewClause, StatutoryRulePack};
     use crate::error::CodeError;
-    use crate::jurisdiction::JurisdictionTrack;
+    use crate::jurisdiction::{AuthorityId, ClauseCitation, JurisdictionId};
 
     #[test]
-    fn all_embedded_jurisdiction_packs_load_and_validate() -> Result<(), CodeError> {
-        for track in JurisdictionTrack::all() {
-            let pack = StatutoryRulePack::for_jurisdiction(track)?;
-            assert_eq!(pack.jurisdiction, track);
+    fn all_builtin_packs_load_and_validate() -> Result<(), CodeError> {
+        let ids = StatutoryRulePack::builtin_ids();
+        assert_eq!(
+            ids,
+            [
+                "iso-baseline",
+                "my-peninsular-ubbl",
+                "my-sarawak-sbo",
+                "my-sabah-bylaws",
+            ]
+            .as_slice()
+        );
+        for &id in ids {
+            let pack = StatutoryRulePack::builtin(id)?;
+            assert_eq!(pack.jurisdiction.as_str(), id);
+            assert!(pack.supports_authority(&AuthorityId::default_authority()));
         }
+
+        let unknown = StatutoryRulePack::builtin("unknown-pack");
+        assert!(matches!(
+            unknown,
+            Err(CodeError::UnsupportedJurisdiction(_))
+        ));
         Ok(())
     }
 
     #[test]
-    fn rejects_invalid_json_and_negative_thresholds() -> Result<(), CodeError> {
+    fn loads_custom_user_defined_json_pack() -> Result<(), CodeError> {
+        let mut custom = StatutoryRulePack::builtin("iso-baseline")?;
+        custom.jurisdiction = JurisdictionId::new("eu-sample")?;
+        custom.pack_name = "Synthetic EU Sample Building Code Pack".to_owned();
+        custom
+            .supported_authorities
+            .push(AuthorityId::new("de-berlin")?);
+        custom.local_authority_overlays.insert(
+            "de-berlin".to_owned(),
+            LocalOverlayRule {
+                authority_name: "Berlin Bauaufsicht".to_owned(),
+                manual_review_clauses: vec![ManualReviewClause {
+                    rule_id: "EU_BERLIN_SOLAR_ROOF".to_owned(),
+                    citation: ClauseCitation::new(
+                        "Solargesetz Berlin",
+                        "Section 3",
+                        "2023 Edition",
+                    ),
+                    min_topmost_floor_m: None,
+                    purpose_groups: Vec::new(),
+                    required: "Solar roof readiness verification".to_owned(),
+                    message: "Verify solar PV roof coverage under Berlin municipal rules."
+                        .to_owned(),
+                }],
+            },
+        );
+
+        let json = serde_json::to_string_pretty(&custom)?;
+        let reloaded = StatutoryRulePack::from_json_str(&json)?;
+        assert_eq!(reloaded.jurisdiction.as_str(), "eu-sample");
+        assert!(reloaded.supports_authority(&AuthorityId::new("de-berlin")?));
+        assert!(reloaded.local_authority_overlays.contains_key("de-berlin"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_json_negative_thresholds_and_bad_authorities() -> Result<(), CodeError> {
         let bad_json = StatutoryRulePack::from_json_str("{not valid json");
         assert!(matches!(bad_json, Err(CodeError::Json(_))));
 
-        let mut pack = StatutoryRulePack::for_jurisdiction(JurisdictionTrack::PeninsularUbbl)?;
-        pack.accessibility.min_corridor_clear_width_mm = -10.0;
-        let serialized = serde_json::to_string(&pack)?;
-        let bad_pack = StatutoryRulePack::from_json_str(&serialized);
-        assert!(matches!(bad_pack, Err(CodeError::InvalidRulePack(_))));
+        let base = StatutoryRulePack::builtin("iso-baseline")?;
+
+        let mut negative = base.clone();
+        negative.accessibility.min_corridor_clear_width_mm = -10.0;
+        let bad_threshold = StatutoryRulePack::from_json_str(&serde_json::to_string(&negative)?);
+        assert!(matches!(bad_threshold, Err(CodeError::InvalidRulePack(_))));
+
+        let mut missing_default_auth = base.clone();
+        missing_default_auth.supported_authorities.clear();
+        let bad_auths =
+            StatutoryRulePack::from_json_str(&serde_json::to_string(&missing_default_auth)?);
+        assert!(matches!(bad_auths, Err(CodeError::InvalidRulePack(_))));
+
+        let mut unlisted_overlay = base.clone();
+        unlisted_overlay.local_authority_overlays.insert(
+            "gla".to_owned(),
+            LocalOverlayRule {
+                authority_name: "Greater London Authority".to_owned(),
+                manual_review_clauses: Vec::new(),
+            },
+        );
+        let bad_overlay =
+            StatutoryRulePack::from_json_str(&serde_json::to_string(&unlisted_overlay)?);
+        assert!(matches!(bad_overlay, Err(CodeError::InvalidRulePack(_))));
+
+        let mut invalid_jurisdiction = base;
+        invalid_jurisdiction.jurisdiction = JurisdictionId(String::new());
+        let bad_id =
+            StatutoryRulePack::from_json_str(&serde_json::to_string(&invalid_jurisdiction)?);
+        assert!(matches!(bad_id, Err(CodeError::InvalidRulePack(_))));
         Ok(())
     }
 }

@@ -1,4 +1,4 @@
-//! Fire safety, means of escape, compartmentation, and BOMBA riser/lift compliance evaluator.
+//! Fire safety, means of escape, compartmentation, and active riser/lift compliance evaluator.
 
 use crate::error::CodeError;
 use crate::model::BuildingComplianceInput;
@@ -352,7 +352,7 @@ fn evaluate_wet_riser(
 mod tests {
     use super::evaluate_fire_rules;
     use crate::error::CodeError;
-    use crate::jurisdiction::{JurisdictionTrack, LocalAuthorityOverlay, PurposeGroup};
+    use crate::jurisdiction::{AuthorityId, JurisdictionId, PurposeGroup};
     use crate::model::{
         BuildingComplianceInput, CompartmentInput, EscapeRouteInput, StaircaseInput,
     };
@@ -380,9 +380,9 @@ mod tests {
 
     fn base_office_building(topmost_floor_m: f64, sprinklered: bool) -> BuildingComplianceInput {
         BuildingComplianceInput {
-            project_name: "Menara BOMBA Test".to_owned(),
-            jurisdiction: JurisdictionTrack::PeninsularUbbl,
-            local_authority: LocalAuthorityOverlay::Default,
+            project_name: "Fire Egress Test Building".to_owned(),
+            jurisdiction: JurisdictionId::iso_baseline(),
+            local_authority: AuthorityId::default_authority(),
             purpose_group: PurposeGroup::Office,
             topmost_occupied_floor_m: topmost_floor_m,
             sprinklered,
@@ -415,7 +415,7 @@ mod tests {
 
     #[test]
     fn travel_distance_sprinklered_vs_unsprinklered_boundaries() -> Result<(), CodeError> {
-        let pack = StatutoryRulePack::for_jurisdiction(JurisdictionTrack::PeninsularUbbl)?;
+        let pack = StatutoryRulePack::builtin("iso-baseline")?;
 
         let mut unsprinklered = base_office_building(12.0, false);
         unsprinklered.escape_routes = vec![
@@ -452,7 +452,7 @@ mod tests {
 
     #[test]
     fn compartment_and_staircase_width_boundaries() -> Result<(), CodeError> {
-        let pack = StatutoryRulePack::for_jurisdiction(JurisdictionTrack::PeninsularUbbl)?;
+        let pack = StatutoryRulePack::builtin("iso-baseline")?;
         let mut input = base_office_building(12.0, false);
         input.purpose_group = PurposeGroup::Shop;
         input.compartments = vec![
@@ -526,7 +526,7 @@ mod tests {
 
     #[test]
     fn fire_lift_dry_riser_and_wet_riser_height_boundaries() -> Result<(), CodeError> {
-        let pack = StatutoryRulePack::for_jurisdiction(JurisdictionTrack::PeninsularUbbl)?;
+        let pack = StatutoryRulePack::builtin("iso-baseline")?;
 
         let h18 = base_office_building(18.0, false);
         let f18 = evaluate_fire_rules(&h18, &pack)?;

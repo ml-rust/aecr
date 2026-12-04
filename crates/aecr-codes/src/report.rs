@@ -4,7 +4,7 @@ use aecr_pig::{ElementGuid, NodeId, VerificationState};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CodeError;
-use crate::jurisdiction::{ClauseCitation, JurisdictionTrack, LocalAuthorityOverlay};
+use crate::jurisdiction::{AuthorityId, ClauseCitation, JurisdictionId};
 
 /// Statutory compliance evaluation outcome for a single rule or building element check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -15,8 +15,8 @@ pub enum Severity {
     Fail,
     /// Non-blocking statutory advisory or edge-condition warning.
     Warning,
-    /// Discretionary local-authority or Principal Submitting Person (PSP) review required.
-    ManualPspReview,
+    /// Discretionary local-authority or qualified-person manual review required.
+    ManualReview,
 }
 
 impl Severity {
@@ -33,7 +33,7 @@ impl Severity {
         match self {
             Self::Fail => 0,
             Self::Warning => 1,
-            Self::ManualPspReview => 2,
+            Self::ManualReview => 2,
             Self::Pass => 3,
         }
     }
@@ -73,7 +73,7 @@ pub struct ComplianceSummary {
     pub failed: usize,
     /// Count of findings with [`Severity::Warning`].
     pub warnings: usize,
-    /// Count of findings with [`Severity::ManualPspReview`].
+    /// Count of findings with [`Severity::ManualReview`].
     pub manual_review: usize,
 }
 
@@ -92,7 +92,7 @@ impl ComplianceSummary {
                 Severity::Pass => summary.passed += 1,
                 Severity::Fail => summary.failed += 1,
                 Severity::Warning => summary.warnings += 1,
-                Severity::ManualPspReview => summary.manual_review += 1,
+                Severity::ManualReview => summary.manual_review += 1,
             }
         }
         summary
@@ -104,10 +104,10 @@ impl ComplianceSummary {
 pub struct ComplianceReport {
     /// Project or building submission name.
     pub project_name: String,
-    /// Statutory jurisdiction track applied during evaluation.
-    pub jurisdiction: JurisdictionTrack,
-    /// Local authority (PBT) overlay applied during evaluation.
-    pub local_authority: LocalAuthorityOverlay,
+    /// Statutory jurisdiction identifier applied during evaluation.
+    pub jurisdiction: JurisdictionId,
+    /// Local authority overlay identifier applied during evaluation.
+    pub local_authority: AuthorityId,
     /// Aggregated compliance finding counts.
     pub summary: ComplianceSummary,
     /// Deterministically ordered compliance findings.
@@ -118,8 +118,8 @@ impl ComplianceReport {
     /// Creates a [`ComplianceReport`], sorting `findings` and computing `summary`.
     pub fn new(
         project_name: impl Into<String>,
-        jurisdiction: JurisdictionTrack,
-        local_authority: LocalAuthorityOverlay,
+        jurisdiction: JurisdictionId,
+        local_authority: AuthorityId,
         findings: Vec<ComplianceFinding>,
     ) -> Self {
         let mut report = Self {
@@ -185,7 +185,7 @@ mod tests {
 
     use super::{ComplianceFinding, ComplianceReport, Severity};
     use crate::error::CodeError;
-    use crate::jurisdiction::{ClauseCitation, JurisdictionTrack, LocalAuthorityOverlay};
+    use crate::jurisdiction::{AuthorityId, ClauseCitation, JurisdictionId};
 
     fn sample_finding(
         rule_id: &str,
@@ -197,7 +197,7 @@ mod tests {
         ComplianceFinding {
             rule_id: rule_id.to_owned(),
             severity,
-            citation: ClauseCitation::new(statute, clause, "P.U.(A) 425/2021"),
+            citation: ClauseCitation::new(statute, clause, "ISO 21542:2021"),
             element_id: element_id.map(str::to_owned),
             node_id: Some(NodeId(7)),
             global_id: Some(ElementGuid::from_seed(b"sample-element")),
@@ -210,15 +210,21 @@ mod tests {
     #[test]
     fn report_ordering_verification_state_and_json_roundtrip() -> Result<(), CodeError> {
         let findings = vec![
-            sample_finding("R_PASS", Severity::Pass, "UBBL 1984", "39", Some("RM-2")),
-            sample_finding("R_PSP", Severity::ManualPspReview, "DBKL", "OSC 1", None),
-            sample_finding("R_FAIL_B", Severity::Fail, "UBBL 1984", "44", Some("RM-2")),
-            sample_finding("R_FAIL_A", Severity::Fail, "UBBL 1984", "34A", Some("RM-1")),
+            sample_finding("R_PASS", Severity::Pass, "ISO 17772", "6.4", Some("RM-2")),
+            sample_finding(
+                "R_REVIEW",
+                Severity::ManualReview,
+                "NYC DOB",
+                "Local Law 1",
+                None,
+            ),
+            sample_finding("R_FAIL_B", Severity::Fail, "ISO 17772", "5.0", Some("RM-2")),
+            sample_finding("R_FAIL_A", Severity::Fail, "ISO 17772", "4.1", Some("RM-1")),
             sample_finding(
                 "R_WARN",
                 Severity::Warning,
-                "UBBL 1984",
-                "165",
+                "ISO 23932",
+                "7.0",
                 Some("ER-1"),
             ),
         ];
@@ -226,18 +232,12 @@ mod tests {
         let mut reversed = findings.clone();
         reversed.reverse();
 
-        let report_a = ComplianceReport::new(
-            "Menara Tun",
-            JurisdictionTrack::PeninsularUbbl,
-            LocalAuthorityOverlay::Dbkl,
-            findings,
-        );
-        let report_b = ComplianceReport::new(
-            "Menara Tun",
-            JurisdictionTrack::PeninsularUbbl,
-            LocalAuthorityOverlay::Dbkl,
-            reversed,
-        );
+        let us_ibc = JurisdictionId::new("us-ibc-2024")?;
+        let nyc_dob = AuthorityId::new("nyc-dob")?;
+
+        let report_a =
+            ComplianceReport::new("Civic Tower", us_ibc.clone(), nyc_dob.clone(), findings);
+        let report_b = ComplianceReport::new("Civic Tower", us_ibc, nyc_dob, reversed);
 
         assert_eq!(report_a, report_b);
         assert_eq!(report_a.summary.total, 5);
@@ -254,7 +254,7 @@ mod tests {
             .collect();
         assert_eq!(
             ordered_ids,
-            vec!["R_FAIL_A", "R_FAIL_B", "R_WARN", "R_PSP", "R_PASS"]
+            vec!["R_FAIL_A", "R_FAIL_B", "R_WARN", "R_REVIEW", "R_PASS"]
         );
 
         let json = report_a.to_json()?;
@@ -262,12 +262,18 @@ mod tests {
         assert_eq!(roundtrip, report_a);
 
         let pass_only = ComplianceReport::new(
-            "Pavilion Annex",
-            JurisdictionTrack::PeninsularUbbl,
-            LocalAuthorityOverlay::Default,
+            "Baseline Annex",
+            JurisdictionId::iso_baseline(),
+            AuthorityId::default_authority(),
             vec![
-                sample_finding("R_PSP", Severity::ManualPspReview, "UBBL", "34A", None),
-                sample_finding("R_PASS", Severity::Pass, "UBBL", "39", Some("RM-1")),
+                sample_finding(
+                    "R_REVIEW",
+                    Severity::ManualReview,
+                    "ISO 21542",
+                    "Cl. 5",
+                    None,
+                ),
+                sample_finding("R_PASS", Severity::Pass, "ISO 17772", "6.4", Some("RM-1")),
             ],
         );
         assert_eq!(pass_only.verification_state(), VerificationState::FreshPass);

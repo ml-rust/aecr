@@ -4,7 +4,7 @@ use aecr_pig::{ElementGuid, NodeId};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CodeError;
-use crate::jurisdiction::{JurisdictionTrack, LocalAuthorityOverlay, PurposeGroup};
+use crate::jurisdiction::{AuthorityId, JurisdictionId, PurposeGroup};
 
 /// Fire compartment geometry and fire-resistance rating input.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -49,7 +49,7 @@ pub struct StaircaseInput {
     pub clear_width_mm: f64,
 }
 
-/// Door opening evaluated for MS 1184:2014 accessible clear opening width.
+/// Door opening evaluated for accessible clear opening width.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DoorInput {
     /// Human-readable door identifier.
@@ -60,11 +60,11 @@ pub struct DoorInput {
     pub global_id: Option<ElementGuid>,
     /// Effective clear leaf opening width in millimeters (`mm`).
     pub clear_width_mm: f64,
-    /// `true` for principal/main entrance doors (`900 mm` min); `false` for internal doors (`850 mm` min).
+    /// `true` for principal/main entrance doors; `false` for internal accessible doors.
     pub is_main_entrance: bool,
 }
 
-/// Circulation corridor evaluated for MS 1184:2014 accessible clear width.
+/// Circulation corridor evaluated for accessible clear width.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CorridorInput {
     /// Human-readable corridor identifier.
@@ -77,7 +77,7 @@ pub struct CorridorInput {
     pub clear_width_mm: f64,
 }
 
-/// Accessible ramp evaluated for MS 1184:2014 maximum slope (`rise / run`).
+/// Accessible ramp evaluated for maximum slope (`rise / run`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RampInput {
     /// Human-readable ramp identifier.
@@ -129,17 +129,17 @@ pub struct HabitableRoomInput {
 pub struct BuildingComplianceInput {
     /// Project or submission name recorded in the compliance report.
     pub project_name: String,
-    /// Governing Malaysian statutory building-law track.
-    pub jurisdiction: JurisdictionTrack,
-    /// Local authority (PBT) overlay within `jurisdiction`.
-    pub local_authority: LocalAuthorityOverlay,
-    /// Primary UBBL/SBO Fifth Schedule purpose group of the building.
+    /// Governing statutory or building-code jurisdiction identifier (for example, `"iso-baseline"`).
+    pub jurisdiction: JurisdictionId,
+    /// Local authority overlay identifier within `jurisdiction` (for example, `"default"`).
+    pub local_authority: AuthorityId,
+    /// Primary occupancy purpose group of the building.
     pub purpose_group: PurposeGroup,
     /// Height of the topmost occupied floor above fire appliance access level in meters (`m`).
     pub topmost_occupied_floor_m: f64,
     /// Whether the building is protected by an approved automatic sprinkler system.
     pub sprinklered: bool,
-    /// Whether a dedicated fireman's lift is provided.
+    /// Whether a dedicated firefighter's lift is provided.
     pub has_fire_lift: bool,
     /// Whether a dry rising fire main system is provided.
     pub has_dry_riser: bool,
@@ -164,13 +164,15 @@ pub struct BuildingComplianceInput {
 }
 
 impl BuildingComplianceInput {
-    /// Validates building header parameters and all element metrics across every discipline.
+    /// Validates building header parameters, jurisdiction IDs, and all element metrics across every discipline.
     pub fn validate(&self) -> Result<(), CodeError> {
         if self.project_name.trim().is_empty() {
             return Err(CodeError::MissingBuildingMetric(
                 "project_name must not be empty".to_owned(),
             ));
         }
+        self.jurisdiction.validate()?;
+        self.local_authority.validate()?;
         self.validate_fire()?;
         self.validate_accessibility()?;
         self.validate_habitable()?;
@@ -294,14 +296,14 @@ fn require_positive_finite(value: f64, element_id: &str, field: &str) -> Result<
 mod tests {
     use super::{BuildingComplianceInput, RampInput};
     use crate::error::CodeError;
-    use crate::jurisdiction::{JurisdictionTrack, LocalAuthorityOverlay, PurposeGroup};
+    use crate::jurisdiction::{AuthorityId, JurisdictionId, PurposeGroup};
 
     #[test]
-    fn rejects_non_positive_ramp_run_and_empty_project() {
+    fn rejects_non_positive_ramp_run_empty_project_and_invalid_ids() {
         let mut input = BuildingComplianceInput {
             project_name: "   ".to_owned(),
-            jurisdiction: JurisdictionTrack::PeninsularUbbl,
-            local_authority: LocalAuthorityOverlay::Default,
+            jurisdiction: JurisdictionId::iso_baseline(),
+            local_authority: AuthorityId::default_authority(),
             purpose_group: PurposeGroup::Office,
             topmost_occupied_floor_m: 12.0,
             sprinklered: false,
@@ -322,7 +324,14 @@ mod tests {
             Err(CodeError::MissingBuildingMetric(_))
         ));
 
-        input.project_name = "KL Office".to_owned();
+        input.project_name = "Baseline Office".to_owned();
+        input.jurisdiction = JurisdictionId("INVALID".to_owned());
+        assert!(matches!(
+            input.validate(),
+            Err(CodeError::UnsupportedJurisdiction(_))
+        ));
+
+        input.jurisdiction = JurisdictionId::iso_baseline();
         input.ramps.push(RampInput {
             element_id: "RMP-01".to_owned(),
             node_id: None,

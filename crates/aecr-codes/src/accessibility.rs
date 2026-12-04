@@ -1,4 +1,4 @@
-//! MS 1184:2014 and UBBL 34A / SBO 30A universal design accessibility compliance evaluator.
+//! Universal design and accessibility compliance evaluator.
 
 use crate::error::CodeError;
 use crate::model::BuildingComplianceInput;
@@ -7,7 +7,7 @@ use crate::rules::StatutoryRulePack;
 
 const EPS: f64 = 1e-9;
 
-/// Evaluates MS 1184 universal design rules against `pack` and emits cited findings.
+/// Evaluates universal design accessibility rules against `pack` and emits cited findings.
 pub fn evaluate_accessibility_rules(
     input: &BuildingComplianceInput,
     pack: &StatutoryRulePack,
@@ -57,7 +57,7 @@ fn evaluate_ramps(
             format!("Ramp {id} gradient {measured} exceeds maximum {required}.")
         };
         findings.push(ComplianceFinding {
-            rule_id: "MS1184_RAMP_GRADIENT".to_owned(),
+            rule_id: "ACCESSIBILITY_RAMP_GRADIENT".to_owned(),
             severity: Severity::from_pass(ok),
             citation: acc.ramp_citation.clone(),
             element_id: Some(ramp.element_id.clone()),
@@ -90,7 +90,7 @@ fn evaluate_doors(
             format!("Accessible {kind} door {id} clear width {w:.1} mm is below {min_w:.1} mm.")
         };
         findings.push(ComplianceFinding {
-            rule_id: "MS1184_DOOR_CLEAR_WIDTH".to_owned(),
+            rule_id: "ACCESSIBILITY_DOOR_CLEAR_WIDTH".to_owned(),
             severity: Severity::from_pass(ok),
             citation: acc.door_citation.clone(),
             element_id: Some(door.element_id.clone()),
@@ -119,7 +119,7 @@ fn evaluate_corridors(
             format!("Corridor {id} clear width {w:.1} mm is below {min_corridor:.1} mm.")
         };
         findings.push(ComplianceFinding {
-            rule_id: "MS1184_CORRIDOR_WIDTH".to_owned(),
+            rule_id: "ACCESSIBILITY_CORRIDOR_WIDTH".to_owned(),
             severity: Severity::from_pass(ok),
             citation: acc.corridor_citation.clone(),
             element_id: Some(corridor.element_id.clone()),
@@ -148,7 +148,7 @@ fn evaluate_toilets(
             format!("Accessible toilet {id} turning circle {diam:.1} mm is below {min_turn:.1} mm.")
         };
         findings.push(ComplianceFinding {
-            rule_id: "MS1184_TOILET_TURNING_CIRCLE".to_owned(),
+            rule_id: "ACCESSIBILITY_TOILET_TURNING_CIRCLE".to_owned(),
             severity: Severity::from_pass(ok),
             citation: acc.toilet_citation.clone(),
             element_id: Some(toilet.element_id.clone()),
@@ -165,7 +165,7 @@ fn evaluate_toilets(
 mod tests {
     use super::evaluate_accessibility_rules;
     use crate::error::CodeError;
-    use crate::jurisdiction::{JurisdictionTrack, LocalAuthorityOverlay, PurposeGroup};
+    use crate::jurisdiction::{AuthorityId, JurisdictionId, PurposeGroup};
     use crate::model::{
         AccessibleToiletInput, BuildingComplianceInput, CorridorInput, DoorInput, RampInput,
     };
@@ -174,9 +174,9 @@ mod tests {
 
     fn empty_building() -> BuildingComplianceInput {
         BuildingComplianceInput {
-            project_name: "MS1184 Boundary Suite".to_owned(),
-            jurisdiction: JurisdictionTrack::PeninsularUbbl,
-            local_authority: LocalAuthorityOverlay::Default,
+            project_name: "Accessibility Boundary Suite".to_owned(),
+            jurisdiction: JurisdictionId::iso_baseline(),
+            local_authority: AuthorityId::default_authority(),
             purpose_group: PurposeGroup::Office,
             topmost_occupied_floor_m: 0.0,
             sprinklered: false,
@@ -195,8 +195,8 @@ mod tests {
     }
 
     #[test]
-    fn ms1184_ramp_door_corridor_and_toilet_boundaries() -> Result<(), CodeError> {
-        let pack = StatutoryRulePack::for_jurisdiction(JurisdictionTrack::PeninsularUbbl)?;
+    fn baseline_ramp_door_corridor_and_toilet_boundaries() -> Result<(), CodeError> {
+        let pack = StatutoryRulePack::builtin("iso-baseline")?;
         let mut input = empty_building();
 
         input.ramps = vec![
@@ -295,6 +295,12 @@ mod tests {
         assert_eq!(find_sev("COR-1100"), Some(Severity::Fail));
         assert_eq!(find_sev("WC-1500"), Some(Severity::Pass));
         assert_eq!(find_sev("WC-1400"), Some(Severity::Fail));
+
+        assert!(
+            findings
+                .iter()
+                .all(|f| f.rule_id.starts_with("ACCESSIBILITY_"))
+        );
         Ok(())
     }
 }

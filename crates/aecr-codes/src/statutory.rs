@@ -1,35 +1,28 @@
-//! Habitable room statutory compliance, PBT manual review overlays, and top-level engine.
+//! Habitable room statutory compliance, local-authority manual review overlays, and top-level engine.
 
 use crate::accessibility::evaluate_accessibility_rules;
 use crate::error::CodeError;
 use crate::fire::evaluate_fire_rules;
-use crate::jurisdiction::LocalAuthorityOverlay;
+use crate::jurisdiction::AuthorityId;
 use crate::model::BuildingComplianceInput;
 use crate::report::{ComplianceFinding, ComplianceReport, Severity};
-use crate::rules::{LocalAuthorityRuleOverlay, StatutoryRulePack};
+use crate::rules::{LocalOverlayRule, StatutoryRulePack};
 
 const EPS: f64 = 1e-9;
 
-/// Top-level Malaysian multi-jurisdiction statutory compliance evaluation engine.
+/// Top-level config-driven statutory compliance evaluation engine.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ComplianceEngine;
 
 impl ComplianceEngine {
-    /// Evaluates `input` against the embedded [`StatutoryRulePack`] for `input.jurisdiction`.
-    pub fn evaluate(input: &BuildingComplianceInput) -> Result<ComplianceReport, CodeError> {
-        let pack = StatutoryRulePack::for_jurisdiction(input.jurisdiction)?;
-        Self::evaluate_with_pack(input, &pack)
-    }
-
     /// Evaluates `input` against an explicitly supplied [`StatutoryRulePack`].
-    pub fn evaluate_with_pack(
+    pub fn evaluate(
         input: &BuildingComplianceInput,
         pack: &StatutoryRulePack,
     ) -> Result<ComplianceReport, CodeError> {
-        validate_jurisdiction_alignment(input, pack)?;
-
         pack.validate()?;
         input.validate()?;
+        validate_jurisdiction_alignment(input, pack)?;
 
         let mut findings = evaluate_fire_rules(input, pack)?;
         findings.extend(evaluate_accessibility_rules(input, pack)?);
@@ -37,14 +30,22 @@ impl ComplianceEngine {
 
         Ok(ComplianceReport::new(
             input.project_name.clone(),
-            input.jurisdiction,
-            input.local_authority,
+            input.jurisdiction.clone(),
+            input.local_authority.clone(),
             findings,
         ))
     }
+
+    /// Evaluates `input` against the built-in [`StatutoryRulePack`] matching `input.jurisdiction`.
+    pub fn evaluate_builtin(
+        input: &BuildingComplianceInput,
+    ) -> Result<ComplianceReport, CodeError> {
+        let pack = StatutoryRulePack::builtin(&input.jurisdiction.0)?;
+        Self::evaluate(input, &pack)
+    }
 }
 
-/// Evaluates habitable room lighting, ventilation, ceiling height, and PBT manual review rules.
+/// Evaluates habitable room lighting, ventilation, ceiling height, and manual review overlays.
 pub fn evaluate_habitable_rules(
     input: &BuildingComplianceInput,
     pack: &StatutoryRulePack,
@@ -69,22 +70,20 @@ pub fn evaluate_habitable_rules(
 
     let default_overlay = pack
         .local_authority_overlays
-        .get(&LocalAuthorityOverlay::Default)
+        .get(AuthorityId::DEFAULT)
         .ok_or_else(|| {
-            CodeError::RuleEvalError("missing Default local authority overlay".to_owned())
+            CodeError::RuleEvalError(format!(
+                "missing `{}` local authority overlay",
+                AuthorityId::DEFAULT
+            ))
         })?;
     append_manual_review_findings(input, default_overlay, &mut findings);
 
-    if input.local_authority != LocalAuthorityOverlay::Default {
-        let authority_overlay = pack
+    if !input.local_authority.is_default()
+        && let Some(authority_overlay) = pack
             .local_authority_overlays
-            .get(&input.local_authority)
-            .ok_or_else(|| {
-                CodeError::UnsupportedJurisdiction(format!(
-                    "missing rule overlay for {:?}",
-                    input.local_authority
-                ))
-            })?;
+            .get(input.local_authority.as_str())
+    {
         append_manual_review_findings(input, authority_overlay, &mut findings);
     }
 
@@ -167,16 +166,18 @@ fn validate_jurisdiction_alignment(
     input: &BuildingComplianceInput,
     pack: &StatutoryRulePack,
 ) -> Result<(), CodeError> {
+    input.jurisdiction.validate()?;
+    input.local_authority.validate()?;
     if pack.jurisdiction != input.jurisdiction {
         return Err(CodeError::UnsupportedJurisdiction(format!(
-            "rule pack jurisdiction {:?} does not match building jurisdiction {:?}",
+            "rule pack jurisdiction `{}` does not match building jurisdiction `{}`",
             pack.jurisdiction, input.jurisdiction
         )));
     }
-    if !input.jurisdiction.supports_authority(input.local_authority) {
+    if !pack.supports_authority(&input.local_authority) {
         return Err(CodeError::UnsupportedJurisdiction(format!(
-            "local authority {:?} is not supported under {:?}",
-            input.local_authority, input.jurisdiction
+            "local authority `{}` is not supported by rule pack `{}`",
+            input.local_authority, pack.jurisdiction
         )));
     }
     Ok(())
@@ -184,7 +185,7 @@ fn validate_jurisdiction_alignment(
 
 fn append_manual_review_findings(
     input: &BuildingComplianceInput,
-    overlay: &LocalAuthorityRuleOverlay,
+    overlay: &LocalOverlayRule,
     findings: &mut Vec<ComplianceFinding>,
 ) {
     for clause in &overlay.manual_review_clauses {
@@ -196,12 +197,12 @@ fn append_manual_review_findings(
         if height_applies && purpose_applies {
             findings.push(ComplianceFinding {
                 rule_id: clause.rule_id.clone(),
-                severity: Severity::ManualPspReview,
+                severity: Severity::ManualReview,
                 citation: clause.citation.clone(),
                 element_id: None,
                 node_id: None,
                 global_id: None,
-                measured: format!("Pending {} PSP verification", overlay.authority_name),
+                measured: format!("Pending {} manual review", overlay.authority_name),
                 required: clause.required.clone(),
                 message: clause.message.clone(),
             });
@@ -215,16 +216,17 @@ mod tests {
 
     use super::ComplianceEngine;
     use crate::error::CodeError;
-    use crate::jurisdiction::{JurisdictionTrack, LocalAuthorityOverlay, PurposeGroup};
+    use crate::jurisdiction::{AuthorityId, ClauseCitation, JurisdictionId, PurposeGroup};
     use crate::model::{
         AccessibleToiletInput, BuildingComplianceInput, CompartmentInput, CorridorInput, DoorInput,
         EscapeRouteInput, HabitableRoomInput, RampInput, StaircaseInput,
     };
     use crate::report::Severity;
+    use crate::rules::{LocalOverlayRule, ManualReviewClause, StatutoryRulePack};
 
     fn full_sample_building(
-        jurisdiction: JurisdictionTrack,
-        local_authority: LocalAuthorityOverlay,
+        jurisdiction: JurisdictionId,
+        local_authority: AuthorityId,
     ) -> BuildingComplianceInput {
         BuildingComplianceInput {
             project_name: "Multi-Jurisdiction Civic Tower".to_owned(),
@@ -285,9 +287,9 @@ mod tests {
                 run_mm: 3600.0,
             }],
             accessible_toilets: vec![AccessibleToiletInput {
-                element_id: "WC-OKU-01".to_owned(),
+                element_id: "WC-ACC-01".to_owned(),
                 node_id: Some(NodeId(17)),
-                global_id: Some(ElementGuid::from_seed(b"wc-oku-01")),
+                global_id: Some(ElementGuid::from_seed(b"wc-acc-01")),
                 turning_diameter_mm: 1550.0,
             }],
             habitable_rooms: vec![HabitableRoomInput {
@@ -303,34 +305,113 @@ mod tests {
     }
 
     #[test]
-    fn multi_jurisdiction_divergence_produces_distinct_citations() -> Result<(), CodeError> {
+    fn iso_baseline_and_custom_json_pack_evaluation() -> Result<(), CodeError> {
+        let iso_input = full_sample_building(
+            JurisdictionId::iso_baseline(),
+            AuthorityId::default_authority(),
+        );
+        let iso_pack = StatutoryRulePack::builtin("iso-baseline")?;
+        let via_pack = ComplianceEngine::evaluate(&iso_input, &iso_pack)?;
+        let via_builtin = ComplianceEngine::evaluate_builtin(&iso_input)?;
+        assert_eq!(via_pack, via_builtin);
+        assert_eq!(via_pack.verification_state(), VerificationState::FreshPass);
+        assert_eq!(via_pack.summary.manual_review, 2);
+        assert!(
+            via_pack
+                .findings
+                .iter()
+                .any(|f| f.citation.statute.contains("ISO 21542"))
+        );
+
+        let mut custom = iso_pack;
+        custom.jurisdiction = JurisdictionId::new("eu-sample")?;
+        custom.pack_name = "Synthetic EU Sample Rule Pack".to_owned();
+        custom
+            .supported_authorities
+            .push(AuthorityId::new("de-berlin")?);
+        if let Some(office_stair) = custom.fire_safety.staircases.get_mut(&PurposeGroup::Office) {
+            office_stair.min_clear_width_mm = 1250.0;
+        }
+        custom
+            .statutory_habitable
+            .min_ceiling_height_mm_by_purpose
+            .insert(PurposeGroup::Office, 2900.0);
+        custom.local_authority_overlays.insert(
+            "de-berlin".to_owned(),
+            LocalOverlayRule {
+                authority_name: "Berlin Bauaufsicht".to_owned(),
+                manual_review_clauses: vec![ManualReviewClause {
+                    rule_id: "EU_BERLIN_SOLAR_ROOF".to_owned(),
+                    citation: ClauseCitation::new(
+                        "Berlin Building Directive",
+                        "Article 12",
+                        "2025 Edition",
+                    ),
+                    min_topmost_floor_m: None,
+                    purpose_groups: Vec::new(),
+                    required: "Municipal solar PV readiness endorsement".to_owned(),
+                    message: "Confirm roof PV allocation with Berlin Bauaufsicht.".to_owned(),
+                }],
+            },
+        );
+
+        let custom_json = serde_json::to_string(&custom)?;
+        let loaded_eu = StatutoryRulePack::from_json_str(&custom_json)?;
+
+        let eu_input = full_sample_building(
+            JurisdictionId::new("eu-sample")?,
+            AuthorityId::new("de-berlin")?,
+        );
+        let eu_report = ComplianceEngine::evaluate(&eu_input, &loaded_eu)?;
+        assert_eq!(eu_report.verification_state(), VerificationState::FreshFail);
+        assert!(
+            eu_report
+                .findings
+                .iter()
+                .any(|f| { f.rule_id == "FIRE_STAIRCASE_WIDTH" && f.severity == Severity::Fail })
+        );
+        assert!(
+            eu_report.findings.iter().any(|f| {
+                f.rule_id == "STATUTORY_CEILING_HEIGHT" && f.severity == Severity::Fail
+            })
+        );
+        assert!(eu_report.findings.iter().any(|f| {
+            f.rule_id == "EU_BERLIN_SOLAR_ROOF"
+                && f.severity == Severity::ManualReview
+                && f.measured.contains("Berlin Bauaufsicht")
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn multi_pack_divergence_across_regional_packs() -> Result<(), CodeError> {
         let base_pen = full_sample_building(
-            JurisdictionTrack::PeninsularUbbl,
-            LocalAuthorityOverlay::Default,
+            JurisdictionId::new("my-peninsular-ubbl")?,
+            AuthorityId::default_authority(),
         );
         let mut base_swk = base_pen.clone();
-        base_swk.jurisdiction = JurisdictionTrack::SarawakSbo;
+        base_swk.jurisdiction = JurisdictionId::new("my-sarawak-sbo")?;
         let mut base_sbh = base_pen.clone();
-        base_sbh.jurisdiction = JurisdictionTrack::SabahByLaws;
+        base_sbh.jurisdiction = JurisdictionId::new("my-sabah-bylaws")?;
 
-        let pen_default = ComplianceEngine::evaluate(&base_pen)?;
-        let swk_default = ComplianceEngine::evaluate(&base_swk)?;
-        let sbh_default = ComplianceEngine::evaluate(&base_sbh)?;
+        let pen_default = ComplianceEngine::evaluate_builtin(&base_pen)?;
+        let swk_default = ComplianceEngine::evaluate_builtin(&base_swk)?;
+        let sbh_default = ComplianceEngine::evaluate_builtin(&base_sbh)?;
         assert_ne!(pen_default.findings, swk_default.findings);
         assert_ne!(swk_default.findings, sbh_default.findings);
         assert_ne!(pen_default.findings, sbh_default.findings);
 
-        let peninsular = ComplianceEngine::evaluate(&full_sample_building(
-            JurisdictionTrack::PeninsularUbbl,
-            LocalAuthorityOverlay::Dbkl,
+        let peninsular = ComplianceEngine::evaluate_builtin(&full_sample_building(
+            JurisdictionId::new("my-peninsular-ubbl")?,
+            AuthorityId::new("dbkl")?,
         ))?;
-        let sarawak = ComplianceEngine::evaluate(&full_sample_building(
-            JurisdictionTrack::SarawakSbo,
-            LocalAuthorityOverlay::Dbku,
+        let sarawak = ComplianceEngine::evaluate_builtin(&full_sample_building(
+            JurisdictionId::new("my-sarawak-sbo")?,
+            AuthorityId::new("dbku")?,
         ))?;
-        let sabah = ComplianceEngine::evaluate(&full_sample_building(
-            JurisdictionTrack::SabahByLaws,
-            LocalAuthorityOverlay::Dbkk,
+        let sabah = ComplianceEngine::evaluate_builtin(&full_sample_building(
+            JurisdictionId::new("my-sabah-bylaws")?,
+            AuthorityId::new("dbkk")?,
         ))?;
 
         assert_eq!(
@@ -372,18 +453,18 @@ mod tests {
         assert_ne!(pen_statutes, sbh_statutes);
 
         let mut narrow_stair = full_sample_building(
-            JurisdictionTrack::PeninsularUbbl,
-            LocalAuthorityOverlay::Default,
+            JurisdictionId::new("my-peninsular-ubbl")?,
+            AuthorityId::default_authority(),
         );
         narrow_stair.staircases[0].clear_width_mm = 1080.0;
-        let pen_narrow = ComplianceEngine::evaluate(&narrow_stair)?;
+        let pen_narrow = ComplianceEngine::evaluate_builtin(&narrow_stair)?;
         assert_eq!(
             pen_narrow.verification_state(),
             VerificationState::FreshFail
         );
 
-        narrow_stair.jurisdiction = JurisdictionTrack::SarawakSbo;
-        let swk_narrow = ComplianceEngine::evaluate(&narrow_stair)?;
+        narrow_stair.jurisdiction = JurisdictionId::new("my-sarawak-sbo")?;
+        let swk_narrow = ComplianceEngine::evaluate_builtin(&narrow_stair)?;
         assert_eq!(
             swk_narrow.verification_state(),
             VerificationState::FreshPass
@@ -392,10 +473,10 @@ mod tests {
     }
 
     #[test]
-    fn habitable_lighting_ventilation_ceiling_and_manual_psp_review() -> Result<(), CodeError> {
+    fn habitable_lighting_ventilation_ceiling_and_manual_review() -> Result<(), CodeError> {
         let mut input = full_sample_building(
-            JurisdictionTrack::PeninsularUbbl,
-            LocalAuthorityOverlay::Ppj,
+            JurisdictionId::new("my-peninsular-ubbl")?,
+            AuthorityId::new("ppj")?,
         );
         input.purpose_group = PurposeGroup::SmallResidential;
         input.habitable_rooms = vec![
@@ -419,7 +500,7 @@ mod tests {
             },
         ];
 
-        let report = ComplianceEngine::evaluate(&input)?;
+        let report = ComplianceEngine::evaluate_builtin(&input)?;
         assert_eq!(report.verification_state(), VerificationState::FreshFail);
         assert!(report.summary.manual_review >= 1);
 
@@ -443,15 +524,37 @@ mod tests {
             .findings
             .iter()
             .find(|f| f.rule_id == "PSP_PPJ_PUDG_CONTROL");
-        assert_eq!(ppj.map(|f| f.severity), Some(Severity::ManualPspReview));
+        assert_eq!(ppj.map(|f| f.severity), Some(Severity::ManualReview));
         Ok(())
     }
 
     #[test]
-    fn rejects_mismatched_local_authority_overlay() {
-        let mismatched =
-            full_sample_building(JurisdictionTrack::SarawakSbo, LocalAuthorityOverlay::Dbkl);
-        let res = ComplianceEngine::evaluate(&mismatched);
-        assert!(matches!(res, Err(CodeError::UnsupportedJurisdiction(_))));
+    fn rejects_mismatched_jurisdiction_and_unsupported_authority() -> Result<(), CodeError> {
+        let mismatched_auth = full_sample_building(
+            JurisdictionId::new("my-sarawak-sbo")?,
+            AuthorityId::new("dbkl")?,
+        );
+        assert!(matches!(
+            ComplianceEngine::evaluate_builtin(&mismatched_auth),
+            Err(CodeError::UnsupportedJurisdiction(_))
+        ));
+
+        let iso_pack = StatutoryRulePack::builtin("iso-baseline")?;
+        let unsupported_iso_auth =
+            full_sample_building(JurisdictionId::iso_baseline(), AuthorityId::new("nyc-dob")?);
+        assert!(matches!(
+            ComplianceEngine::evaluate(&unsupported_iso_auth, &iso_pack),
+            Err(CodeError::UnsupportedJurisdiction(_))
+        ));
+
+        let wrong_pack_input = full_sample_building(
+            JurisdictionId::new("us-ibc-2024")?,
+            AuthorityId::default_authority(),
+        );
+        assert!(matches!(
+            ComplianceEngine::evaluate(&wrong_pack_input, &iso_pack),
+            Err(CodeError::UnsupportedJurisdiction(_))
+        ));
+        Ok(())
     }
 }

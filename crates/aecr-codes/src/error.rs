@@ -1,4 +1,4 @@
-//! Error types for Malaysian statutory rule pack loading and compliance evaluation.
+//! Error types for statutory rule pack loading and building compliance evaluation.
 
 use thiserror::Error;
 
@@ -9,7 +9,7 @@ pub enum CodeError {
     #[error("invalid statutory rule pack: {0}")]
     InvalidRulePack(String),
 
-    /// Requested jurisdiction track or local authority overlay is not supported.
+    /// Requested jurisdiction identifier or local authority overlay is invalid or unsupported.
     #[error("unsupported jurisdiction configuration: {0}")]
     UnsupportedJurisdiction(String),
 
@@ -35,8 +35,8 @@ mod tests {
         let pack = CodeError::InvalidRulePack("missing office threshold".to_owned());
         assert!(pack.to_string().contains("missing office threshold"));
 
-        let jurisdiction = CodeError::UnsupportedJurisdiction("Dbkl on SarawakSbo".to_owned());
-        assert!(jurisdiction.to_string().contains("Dbkl on SarawakSbo"));
+        let jurisdiction = CodeError::UnsupportedJurisdiction("nyc-dob on iso-baseline".to_owned());
+        assert!(jurisdiction.to_string().contains("nyc-dob on iso-baseline"));
 
         let metric = CodeError::MissingBuildingMetric("ramp run_mm <= 0".to_owned());
         assert!(metric.to_string().contains("ramp run_mm <= 0"));

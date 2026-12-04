@@ -1,91 +1,208 @@
-//! Malaysian statutory jurisdiction tracks, local authority overlays, purpose groups, and citations.
+//! Country-neutral jurisdiction identifiers, authority identifiers, occupancy groups, and citations.
 
 use std::fmt;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-/// Governing Malaysian statutory building-law track.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum JurisdictionTrack {
-    /// Peninsular Malaysia (Uniform Building By-Laws 1984, 2021 Amendment).
-    PeninsularUbbl,
-    /// Sarawak (Sarawak Building Ordinance 1994, Cap. 8).
-    SarawakSbo,
-    /// Sabah (Uniform Building By-Laws (Sabah) 1983).
-    SabahByLaws,
-}
+use crate::error::CodeError;
 
-impl JurisdictionTrack {
-    /// All supported Malaysian statutory jurisdiction tracks in canonical order.
-    pub const fn all() -> [Self; 3] {
-        [Self::PeninsularUbbl, Self::SarawakSbo, Self::SabahByLaws]
+/// Validated canonical jurisdiction or building-code pack identifier.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct JurisdictionId(
+    /// Canonical lowercase slug identifier (for example, `"iso-baseline"` or `"us-ibc-2024"`).
+    pub String,
+);
+
+impl JurisdictionId {
+    /// Canonical global ISO-aligned baseline jurisdiction identifier (`"iso-baseline"`).
+    pub const ISO_BASELINE: &str = "iso-baseline";
+
+    /// Constructs and validates a [`JurisdictionId`] from any string-like value.
+    pub fn new(id: impl Into<String>) -> Result<Self, CodeError> {
+        let value = id.into();
+        validate_slug_id(&value, "jurisdiction id")?;
+        Ok(Self(value))
     }
 
-    /// Returns `true` when `authority` belongs to this statutory jurisdiction track.
-    pub const fn supports_authority(self, authority: LocalAuthorityOverlay) -> bool {
-        matches!(
-            (self, authority),
-            (_, LocalAuthorityOverlay::Default)
-                | (Self::PeninsularUbbl, LocalAuthorityOverlay::Dbkl)
-                | (Self::PeninsularUbbl, LocalAuthorityOverlay::Mbsa)
-                | (Self::PeninsularUbbl, LocalAuthorityOverlay::Ppj)
-                | (Self::SarawakSbo, LocalAuthorityOverlay::Dbku)
-                | (Self::SarawakSbo, LocalAuthorityOverlay::Mbks)
-                | (Self::SabahByLaws, LocalAuthorityOverlay::Dbkk)
-        )
+    /// Parses and validates a [`JurisdictionId`] from a string slice.
+    pub fn parse(raw: &str) -> Result<Self, CodeError> {
+        Self::new(raw)
+    }
+
+    /// Returns the global neutral baseline [`JurisdictionId`] (`"iso-baseline"`).
+    pub fn iso_baseline() -> Self {
+        Self(Self::ISO_BASELINE.to_owned())
+    }
+
+    /// Returns the underlying jurisdiction identifier string slice.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Validates that the stored jurisdiction identifier satisfies canonical slug rules.
+    pub fn validate(&self) -> Result<(), CodeError> {
+        validate_slug_id(&self.0, "jurisdiction id")
     }
 }
 
-impl fmt::Display for JurisdictionTrack {
+impl Default for JurisdictionId {
+    fn default() -> Self {
+        Self::iso_baseline()
+    }
+}
+
+impl fmt::Display for JurisdictionId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::PeninsularUbbl => f.write_str("Peninsular UBBL 1984 (2021 Amendment)"),
-            Self::SarawakSbo => f.write_str("Sarawak Building Ordinance 1994"),
-            Self::SabahByLaws => f.write_str("Sabah Building By-Laws 1983"),
-        }
+        f.write_str(&self.0)
     }
 }
 
-/// Local authority (PBT) regulatory overlay applied on top of a [`JurisdictionTrack`].
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
-)]
-pub enum LocalAuthorityOverlay {
-    /// Base statutory track rules with no city-specific PBT overlay.
-    #[default]
-    Default,
-    /// Dewan Bandaraya Kuala Lumpur (Peninsular Federal Territory).
-    Dbkl,
-    /// Majlis Bandaraya Shah Alam (Selangor).
-    Mbsa,
-    /// Perbadanan Putrajaya (Putrajaya).
-    Ppj,
-    /// Dewan Bandaraya Kuching Utara (Sarawak).
-    Dbku,
-    /// Majlis Bandaraya Kuching Selatan (Sarawak).
-    Mbks,
-    /// Dewan Bandaraya Kota Kinabalu (Sabah).
-    Dbkk,
+impl AsRef<str> for JurisdictionId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
 }
 
-impl fmt::Display for LocalAuthorityOverlay {
+impl FromStr for JurisdictionId {
+    type Err = CodeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl TryFrom<&str> for JurisdictionId {
+    type Error = CodeError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl TryFrom<String> for JurisdictionId {
+    type Error = CodeError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+/// Validated canonical local authority or municipal overlay identifier within a jurisdiction.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct AuthorityId(
+    /// Canonical lowercase slug identifier (for example, `"default"`, `"nyc-dob"`, or `"gla"`).
+    pub String,
+);
+
+impl AuthorityId {
+    /// Canonical baseline authority identifier (`"default"`).
+    pub const DEFAULT: &str = "default";
+
+    /// Constructs and validates an [`AuthorityId`] from any string-like value.
+    pub fn new(id: impl Into<String>) -> Result<Self, CodeError> {
+        let value = id.into();
+        validate_slug_id(&value, "authority id")?;
+        Ok(Self(value))
+    }
+
+    /// Parses and validates an [`AuthorityId`] from a string slice.
+    pub fn parse(raw: &str) -> Result<Self, CodeError> {
+        Self::new(raw)
+    }
+
+    /// Returns the canonical baseline [`AuthorityId`] (`"default"`).
+    pub fn default_authority() -> Self {
+        Self(Self::DEFAULT.to_owned())
+    }
+
+    /// Returns `true` when this authority is the baseline `"default"` overlay.
+    #[inline]
+    pub fn is_default(&self) -> bool {
+        self.0 == Self::DEFAULT
+    }
+
+    /// Returns the underlying authority identifier string slice.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Validates that the stored authority identifier satisfies canonical slug rules.
+    pub fn validate(&self) -> Result<(), CodeError> {
+        validate_slug_id(&self.0, "authority id")
+    }
+}
+
+impl Default for AuthorityId {
+    fn default() -> Self {
+        Self::default_authority()
+    }
+}
+
+impl fmt::Display for AuthorityId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Default => f.write_str("Default"),
-            Self::Dbkl => f.write_str("DBKL"),
-            Self::Mbsa => f.write_str("MBSA"),
-            Self::Ppj => f.write_str("PPj"),
-            Self::Dbku => f.write_str("DBKU"),
-            Self::Mbks => f.write_str("MBKS"),
-            Self::Dbkk => f.write_str("DBKK"),
-        }
+        f.write_str(&self.0)
     }
 }
 
-/// Statutory building occupancy classification per UBBL Fifth Schedule / SBO Fifth Schedule.
+impl AsRef<str> for AuthorityId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for AuthorityId {
+    type Err = CodeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl TryFrom<&str> for AuthorityId {
+    type Error = CodeError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl TryFrom<String> for AuthorityId {
+    type Error = CodeError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+fn validate_slug_id(raw: &str, kind: &str) -> Result<(), CodeError> {
+    if raw.is_empty() || raw.len() > 128 {
+        return Err(CodeError::UnsupportedJurisdiction(format!(
+            "{kind} `{raw}` must be 1..=128 ASCII characters"
+        )));
+    }
+    let bytes = raw.as_bytes();
+    let is_edge = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let is_inner = |b: u8| is_edge(b) || b == b'-' || b == b'_';
+    if !is_edge(bytes[0]) || !is_edge(bytes[bytes.len() - 1]) {
+        return Err(CodeError::UnsupportedJurisdiction(format!(
+            "{kind} `{raw}` must start and end with a lowercase ASCII letter or digit"
+        )));
+    }
+    if !bytes.iter().copied().all(is_inner) {
+        return Err(CodeError::UnsupportedJurisdiction(format!(
+            "{kind} `{raw}` may contain only `[a-z0-9_-]`"
+        )));
+    }
+    Ok(())
+}
+
+/// Standard building occupancy classification (Groups I–VIII).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PurposeGroup {
-    /// Group I: Small residential buildings (detached, semi-detached, and terrace houses).
+    /// Group I: Small residential buildings (detached, semi-detached, and row houses).
     SmallResidential,
     /// Group II: Institutional buildings (hospitals, schools, nursing homes, clinics).
     Institutional,
@@ -97,14 +214,14 @@ pub enum PurposeGroup {
     Shop,
     /// Group VI: Factories, industrial workshops, and manufacturing plants.
     Factory,
-    /// Group VII: Places of assembly (auditoria, halls, theatres, religious buildings).
+    /// Group VII: Places of assembly (auditoria, halls, theatres, civic venues).
     PlaceOfAssembly,
     /// Group VIII: Storage buildings, warehouses, and general industrial storage.
     StorageAndGeneral,
 }
 
 impl PurposeGroup {
-    /// All eight statutory purpose groups in UBBL Fifth Schedule order.
+    /// All eight standard building occupancy groups in canonical order.
     pub const fn all() -> [Self; 8] {
         [
             Self::SmallResidential,
@@ -118,7 +235,7 @@ impl PurposeGroup {
         ]
     }
 
-    /// Roman numeral designation from the Fifth Schedule.
+    /// Roman numeral designation (`"I"` through `"VIII"`).
     pub const fn schedule_code(self) -> &'static str {
         match self {
             Self::SmallResidential => "I",
@@ -152,9 +269,9 @@ impl fmt::Display for PurposeGroup {
 /// Official statutory or technical standard citation backing a compliance finding.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ClauseCitation {
-    /// Statute, ordinance, by-law, or Malaysian Standard title.
+    /// Statute, building code, ordinance, or technical standard title.
     pub statute: String,
-    /// Specific section, by-law, schedule, or clause reference.
+    /// Specific section, clause, schedule, or article reference.
     pub clause: String,
     /// Gazette edition, amendment reference, or standard publication year.
     pub edition: String,
@@ -183,28 +300,64 @@ impl fmt::Display for ClauseCitation {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClauseCitation, JurisdictionTrack, LocalAuthorityOverlay, PurposeGroup};
+    use super::{AuthorityId, ClauseCitation, JurisdictionId, PurposeGroup};
+    use crate::error::CodeError;
 
     #[test]
-    fn authority_compatibility_matches_jurisdictions() {
-        let pen = JurisdictionTrack::PeninsularUbbl;
-        assert!(pen.supports_authority(LocalAuthorityOverlay::Dbkl));
-        assert!(pen.supports_authority(LocalAuthorityOverlay::Mbsa));
-        assert!(pen.supports_authority(LocalAuthorityOverlay::Ppj));
-        assert!(!pen.supports_authority(LocalAuthorityOverlay::Dbku));
+    fn validates_jurisdiction_and_authority_identifiers() -> Result<(), CodeError> {
+        let iso = JurisdictionId::iso_baseline();
+        assert_eq!(iso.as_str(), "iso-baseline");
+        assert_eq!(JurisdictionId::default(), iso);
 
-        let swk = JurisdictionTrack::SarawakSbo;
-        assert!(swk.supports_authority(LocalAuthorityOverlay::Dbku));
-        assert!(swk.supports_authority(LocalAuthorityOverlay::Mbks));
-        assert!(!swk.supports_authority(LocalAuthorityOverlay::Dbkl));
-
-        let sbh = JurisdictionTrack::SabahByLaws;
-        assert!(sbh.supports_authority(LocalAuthorityOverlay::Dbkk));
-        assert!(!sbh.supports_authority(LocalAuthorityOverlay::Ppj));
-
-        for track in JurisdictionTrack::all() {
-            assert!(track.supports_authority(LocalAuthorityOverlay::Default));
+        for valid in [
+            "iso-baseline",
+            "my-peninsular-ubbl",
+            "us-ibc-2024",
+            "uk-approved-docs",
+            "eu_sample_1",
+            "a",
+        ] {
+            let parsed: JurisdictionId = valid.parse()?;
+            assert_eq!(parsed.as_str(), valid);
+            assert_eq!(parsed.to_string(), valid);
         }
+
+        let default_auth = AuthorityId::default_authority();
+        assert_eq!(default_auth.as_str(), "default");
+        assert!(default_auth.is_default());
+        assert_eq!(AuthorityId::default(), default_auth);
+
+        for valid_auth in ["default", "dbkl", "nyc-dob", "gla"] {
+            let parsed = AuthorityId::new(valid_auth)?;
+            assert_eq!(parsed.as_ref(), valid_auth);
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "Bad-Upper",
+            "-leading",
+            "trailing-",
+            "_underscore",
+            "has space",
+            "path/traversal",
+        ] {
+            assert!(matches!(
+                JurisdictionId::new(invalid),
+                Err(CodeError::UnsupportedJurisdiction(_))
+            ));
+            assert!(matches!(
+                AuthorityId::new(invalid),
+                Err(CodeError::UnsupportedJurisdiction(_))
+            ));
+        }
+
+        let direct_bad = JurisdictionId(String::new());
+        assert!(matches!(
+            direct_bad.validate(),
+            Err(CodeError::UnsupportedJurisdiction(_))
+        ));
+        Ok(())
     }
 
     #[test]
@@ -212,10 +365,10 @@ mod tests {
         assert_eq!(PurposeGroup::all().len(), 8);
         assert_eq!(PurposeGroup::Office.schedule_code(), "IV");
         let cite = ClauseCitation::new(
-            "Uniform Building By-Laws 1984 (2021 Amendment)",
-            "By-Law 229",
-            "P.U.(A) 425/2021",
+            "ISO 21542:2021 (Accessibility and Usability of the Built Environment)",
+            "Clause 8.2",
+            "ISO 21542:2021",
         );
-        assert!(cite.to_string().contains("By-Law 229"));
+        assert!(cite.to_string().contains("Clause 8.2"));
     }
 }
