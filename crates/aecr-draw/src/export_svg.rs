@@ -1,0 +1,236 @@
+//! Deterministic SVG 1.1 vector exporter with layer grouping, even-odd fills, and XML escaping.
+
+use std::fmt::{self, Write as _};
+
+use crate::error::DrawError;
+use crate::paper::{SheetPrimitive, TextAlign};
+use crate::sheet::{EvaluatedSheet, Fmt4, primitives_by_layer, validate_evaluated_sheet};
+
+/// Exports `sheet` to a deterministic UTF-8 SVG document with `viewBox="0 0 {w} {h}"` in mm.
+pub fn to_svg(sheet: &EvaluatedSheet) -> Result<String, DrawError> {
+    validate_evaluated_sheet(sheet)?;
+
+    let w = Fmt4(sheet.width_mm);
+    let h = Fmt4(sheet.height_mm);
+    let mut out = String::with_capacity(sheet.primitives.len() * 96 + 512);
+
+    writeln!(out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>").map_err(export_err)?;
+    writeln!(
+        out,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}mm\" height=\"{h}mm\" viewBox=\"0 0 {w} {h}\">"
+    )
+    .map_err(export_err)?;
+    writeln!(
+        out,
+        "  <rect x=\"0\" y=\"0\" width=\"{w}\" height=\"{h}\" fill=\"#ffffff\"/>"
+    )
+    .map_err(export_err)?;
+
+    let to_svg_y = |y_mm: f64| -> f64 { sheet.height_mm - y_mm };
+
+    for (layer, items) in primitives_by_layer(&sheet.primitives) {
+        let style = layer.style();
+        let hex = HexRgb(style.rgb);
+        let lw = Fmt4(style.lineweight_mm);
+        let layer_id = XmlEscaped(style.name);
+
+        write!(
+            out,
+            "  <g id=\"layer-{layer_id}\" stroke=\"{hex}\" stroke-width=\"{lw}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" fill=\"none\""
+        )
+        .map_err(export_err)?;
+        if let Some(pattern) = style.linetype.svg_dasharray() {
+            write!(out, " stroke-dasharray=\"{pattern}\"").map_err(export_err)?;
+        }
+        writeln!(out, ">").map_err(export_err)?;
+
+        for prim in items {
+            match prim {
+                SheetPrimitive::Line { a, b, .. } => {
+                    writeln!(
+                        out,
+                        "    <line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"/>",
+                        Fmt4(a[0]),
+                        Fmt4(to_svg_y(a[1])),
+                        Fmt4(b[0]),
+                        Fmt4(to_svg_y(b[1]))
+                    )
+                    .map_err(export_err)?;
+                }
+                SheetPrimitive::Polygon { rings, fill, .. } => {
+                    if !rings.iter().any(|r| r.len() >= 2) {
+                        continue;
+                    }
+                    write!(out, "    <path d=\"").map_err(export_err)?;
+                    let mut wrote_any_ring = false;
+                    for ring in rings {
+                        if ring.len() < 2 {
+                            continue;
+                        }
+                        if wrote_any_ring {
+                            out.push(' ');
+                        }
+                        wrote_any_ring = true;
+                        let mut first = true;
+                        for &[x, y] in ring {
+                            if first {
+                                write!(out, "M {} {}", Fmt4(x), Fmt4(to_svg_y(y)))
+                                    .map_err(export_err)?;
+                                first = false;
+                            } else {
+                                write!(out, " L {} {}", Fmt4(x), Fmt4(to_svg_y(y)))
+                                    .map_err(export_err)?;
+                            }
+                        }
+                        out.push_str(" Z");
+                    }
+                    if *fill {
+                        writeln!(
+                            out,
+                            "\" fill=\"{hex}\" fill-rule=\"evenodd\" stroke=\"none\"/>"
+                        )
+                        .map_err(export_err)?;
+                    } else {
+                        writeln!(out, "\" fill=\"none\" fill-rule=\"evenodd\"/>")
+                            .map_err(export_err)?;
+                    }
+                }
+                SheetPrimitive::Circle { center, radius, .. } => {
+                    writeln!(
+                        out,
+                        "    <circle cx=\"{}\" cy=\"{}\" r=\"{}\"/>",
+                        Fmt4(center[0]),
+                        Fmt4(to_svg_y(center[1])),
+                        Fmt4(*radius)
+                    )
+                    .map_err(export_err)?;
+                }
+                SheetPrimitive::Text {
+                    pos,
+                    height_mm,
+                    content,
+                    align,
+                    ..
+                } => {
+                    let anchor = match align {
+                        TextAlign::Left => "start",
+                        TextAlign::Center => "middle",
+                        TextAlign::Right => "end",
+                    };
+                    let escaped = XmlEscaped(content);
+                    writeln!(
+                        out,
+                        "    <text x=\"{}\" y=\"{}\" font-family=\"Helvetica, Arial, sans-serif\" font-size=\"{}\" text-anchor=\"{anchor}\" fill=\"{hex}\" stroke=\"none\">{escaped}</text>",
+                        Fmt4(pos[0]),
+                        Fmt4(to_svg_y(pos[1])),
+                        Fmt4(*height_mm),
+                    )
+                    .map_err(export_err)?;
+                }
+            }
+        }
+
+        writeln!(out, "  </g>").map_err(export_err)?;
+    }
+
+    writeln!(out, "</svg>").map_err(export_err)?;
+    Ok(out)
+}
+
+#[derive(Clone, Copy)]
+struct HexRgb([u8; 3]);
+
+impl fmt::Display for HexRgb {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#{:02x}{:02x}{:02x}", self.0[0], self.0[1], self.0[2])
+    }
+}
+
+struct XmlEscaped<'a>(&'a str);
+
+impl fmt::Display for XmlEscaped<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for ch in self.0.chars() {
+            match ch {
+                '&' => f.write_str("&amp;")?,
+                '<' => f.write_str("&lt;")?,
+                '>' => f.write_str("&gt;")?,
+                '"' => f.write_str("&quot;")?,
+                '\'' => f.write_str("&apos;")?,
+                c => f.write_char(c)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+fn export_err(err: fmt::Error) -> DrawError {
+    DrawError::Export(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use aecr_pig::RevisionId;
+
+    use super::to_svg;
+    use crate::error::DrawError;
+    use crate::layers::PbtLayer;
+    use crate::paper::{PaperOrientation, PaperSize, SheetPrimitive, TextAlign, TitleBlockSpec};
+    use crate::sheet::EvaluatedSheet;
+
+    #[test]
+    fn svg_export_produces_valid_grouped_xml_and_is_deterministic() -> Result<(), DrawError> {
+        let sheet = EvaluatedSheet {
+            paper: PaperSize::IsoA4,
+            orientation: PaperOrientation::Landscape,
+            width_mm: 297.0,
+            height_mm: 210.0,
+            title_block: TitleBlockSpec::default(),
+            primitives: vec![
+                SheetPrimitive::Polygon {
+                    rings: vec![
+                        vec![[10.0, 10.0], [100.0, 10.0], [100.0, 60.0], [10.0, 60.0]],
+                        vec![[30.0, 20.0], [30.0, 45.0], [70.0, 45.0], [70.0, 20.0]],
+                    ],
+                    layer: PbtLayer::Hatch,
+                    fill: true,
+                },
+                SheetPrimitive::Line {
+                    a: [10.0, 10.0],
+                    b: [100.0, 10.0],
+                    layer: PbtLayer::WallCut,
+                },
+                SheetPrimitive::Circle {
+                    center: [120.0, 80.0],
+                    radius: 4.0,
+                    layer: PbtLayer::Grid,
+                },
+                SheetPrimitive::Text {
+                    pos: [120.0, 80.0],
+                    height_mm: 3.0,
+                    content: "WALL & <WINDOW> \"A\" '1'".to_owned(),
+                    layer: PbtLayer::AnnoText,
+                    align: TextAlign::Center,
+                },
+            ],
+            revision: RevisionId::new(1),
+        };
+
+        let svg1 = to_svg(&sheet)?;
+        let svg2 = to_svg(&sheet)?;
+        assert_eq!(svg1, svg2);
+        assert!(svg1.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
+        assert!(svg1.contains("viewBox=\"0 0 297.0000 210.0000\""));
+        assert!(svg1.contains("id=\"layer-A-HATCH\""));
+        assert!(svg1.contains("id=\"layer-A-WALL-CUT\""));
+        assert!(svg1.contains("id=\"layer-A-GRID\""));
+        assert!(svg1.contains("id=\"layer-A-ANNO-TEXT\""));
+        assert!(svg1.contains("fill-rule=\"evenodd\""));
+        assert!(svg1.contains("<line "));
+        assert!(svg1.contains("<circle "));
+        assert!(svg1.contains("WALL &amp; &lt;WINDOW&gt; &quot;A&quot; &apos;1&apos;"));
+        assert_eq!(svg1.matches("<g ").count(), svg1.matches("</g>").count());
+        assert!(svg1.trim_end().ends_with("</svg>"));
+        Ok(())
+    }
+}

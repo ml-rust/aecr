@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 aecr-pig = { workspace = true }
 cadr = { workspace = true }
+serde = { workspace = true }
 thiserror = { workspace = true }
 
 [lints]

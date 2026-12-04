@@ -1,0 +1,706 @@
+//! Associative 2D drawing sheet compilation over `cadr::hlr` and `aecr-pig`.
+
+use std::collections::BTreeMap;
+
+use aecr_pig::{PigGraph, RevisionId};
+use cadr::brep::{BrepModel, SolidId};
+use cadr::hlr::{
+    Aabb2, EdgeOrigin, HlrConfig, SectionVolume, SegmentVisibility, ViewProjection, compute_hlr,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::dimension::{DimensionChain, project_dimension_chain, project_grid_axes};
+use crate::error::DrawError;
+use crate::export_dxf::{DxfVersion, to_dxf};
+use crate::export_pdf::to_pdf;
+use crate::export_svg::to_svg;
+use crate::hatch::{HatchPattern, hatch_cut_loops};
+use crate::layers::{PbtLayer, classify_segment_layer};
+use crate::paper::{
+    DrawingScale, PaperOrientation, PaperSize, SheetPrimitive, TextAlign, TitleBlockSpec,
+    generate_scale_bar, generate_title_block, world_2d_to_sheet_mm,
+};
+
+/// Supported 2D drawing sheet vector export formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SheetFormat {
+    /// Deterministic Scalable Vector Graphics (SVG) output.
+    Svg,
+    /// Pure-Rust vector PDF 1.4 binary document.
+    Pdf14,
+    /// Pure-ASCII AutoCAD DXF Release 12 (`AC1009`).
+    DxfR12,
+    /// Pure-ASCII AutoCAD DXF Release 2000 (`AC1015`).
+    DxfR2000,
+}
+
+/// Configured projection viewport embedded onto a [`DrawingSheet`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SheetViewport {
+    /// Stable viewport identifier used to bind dimension chains.
+    pub id: String,
+    /// Optional human-readable viewport subtitle placed beneath the drawing view.
+    pub title: String,
+    /// Camera projection (`Plan`, `Section`, `Elevation`, `Axonometric`, or `Perspective`).
+    pub view: ViewProjection,
+    /// Optional section plane or finite slab clipping volume.
+    pub section: Option<SectionVolume>,
+    /// Analytic HLR tessellation, silhouette, and collinear merging parameters.
+    pub hlr_config: HlrConfig,
+    /// Viewport metric drawing scale (`1:D`).
+    pub scale: DrawingScale,
+    /// Sheet origin `[x_mm, y_mm]` corresponding to projected `(0.0, 0.0)` meters.
+    pub sheet_origin_mm: [f64; 2],
+    /// Default hatch pattern applied to cut loops unless overridden in `hatch_by_solid`.
+    pub default_hatch: HatchPattern,
+    /// Per-solid hatch pattern overrides keyed by `SolidId::index()`.
+    pub hatch_by_solid: BTreeMap<u32, HatchPattern>,
+    /// Per-solid PBT layer overrides keyed by `SolidId::index()`.
+    pub layer_by_solid: BTreeMap<u32, PbtLayer>,
+}
+
+/// Dimension chain associated with a named [`SheetViewport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SheetDimension {
+    /// Target [`SheetViewport::id`] whose view projection and scale map the dimension ticks.
+    pub viewport_id: String,
+    /// Dimension chain geometry and styling definition.
+    pub chain: DimensionChain,
+}
+
+/// Evaluated 2D drawing sheet containing resolved vector primitives in sheet millimeters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvaluatedSheet {
+    /// ISO paper size used for border and MediaBox sizing.
+    pub paper: PaperSize,
+    /// Paper orientation (`Landscape` or `Portrait`).
+    pub orientation: PaperOrientation,
+    /// Sheet width in millimeters.
+    pub width_mm: f64,
+    /// Sheet height in millimeters.
+    pub height_mm: f64,
+    /// Malaysian PBT / OSC 3.0 title block metadata.
+    pub title_block: TitleBlockSpec,
+    /// Evaluated 2D vector primitives in sheet millimeters (`+X` right, `+Y` up).
+    pub primitives: Vec<SheetPrimitive>,
+    /// Source `PigGraph` revision at evaluation time (or [`RevisionId::ZERO`] when absent).
+    pub revision: RevisionId,
+}
+
+/// Live associative 2D drawing sheet builder over `cadr::brep` solids and `aecr_pig::PigGraph`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawingSheet {
+    /// Target ISO paper size.
+    pub paper: PaperSize,
+    /// Sheet orientation.
+    pub orientation: PaperOrientation,
+    /// Primary sheet scale displayed in title block and graphic scale bar.
+    pub scale: DrawingScale,
+    /// Malaysian PBT submission title block metadata.
+    pub title_block: TitleBlockSpec,
+    /// Ordered viewports rendered onto this sheet.
+    pub viewports: Vec<SheetViewport>,
+    /// Associative dimension chains bound to viewports by `viewport_id`.
+    pub dimensions: Vec<SheetDimension>,
+    /// Optional explicit origin for the graphic scale bar (`None` omits scale bar).
+    pub scale_bar_origin_mm: Option<[f64; 2]>,
+    last_revision: Option<RevisionId>,
+}
+
+impl DrawingSheet {
+    /// Constructs a new [`DrawingSheet`] with a default non-overlapping scale bar origin.
+    #[must_use]
+    pub fn new(
+        paper: PaperSize,
+        orientation: PaperOrientation,
+        scale: DrawingScale,
+        title_block: TitleBlockSpec,
+    ) -> Self {
+        let (w, _) = paper.dimensions_mm(orientation);
+        let inner_w = w - 30.0;
+        let tb_w = inner_w.min(180.0);
+        let scale_bar_y = if inner_w - tb_w < 110.0 { 78.0 } else { 22.0 };
+        Self {
+            paper,
+            orientation,
+            scale,
+            title_block,
+            viewports: Vec::new(),
+            dimensions: Vec::new(),
+            scale_bar_origin_mm: Some([28.0, scale_bar_y]),
+            last_revision: None,
+        }
+    }
+
+    /// Appends a [`SheetViewport`] to this drawing sheet.
+    pub fn add_viewport(&mut self, viewport: SheetViewport) {
+        self.viewports.push(viewport);
+    }
+
+    /// Appends a [`DimensionChain`] bound to `viewport_id`.
+    pub fn add_dimension(&mut self, viewport_id: impl Into<String>, chain: DimensionChain) {
+        self.dimensions.push(SheetDimension {
+            viewport_id: viewport_id.into(),
+            chain,
+        });
+    }
+
+    /// Returns the `PigGraph` revision recorded on the most recent successful [`rebuild`](Self::rebuild).
+    #[must_use]
+    pub const fn last_revision(&self) -> Option<RevisionId> {
+        self.last_revision
+    }
+
+    /// Rebuilds the associative 2D sheet from live `brep` solids and optional `pig` graph datums.
+    pub fn rebuild(
+        &mut self,
+        brep: &BrepModel,
+        solids: &[SolidId],
+        pig: Option<&PigGraph>,
+    ) -> Result<EvaluatedSheet, DrawError> {
+        if self.viewports.is_empty() || solids.is_empty() {
+            return Err(DrawError::EmptyDrawing);
+        }
+
+        let (width_mm, height_mm) = self.paper.dimensions_mm(self.orientation);
+        if !width_mm.is_finite() || !height_mm.is_finite() || width_mm <= 30.0 || height_mm <= 20.0
+        {
+            return Err(DrawError::InvalidSheet(format!(
+                "invalid paper dimensions {width_mm}x{height_mm} mm"
+            )));
+        }
+
+        // Validate every dimension binding references a known viewport ID.
+        for dim in &self.dimensions {
+            if !self.viewports.iter().any(|vp| vp.id == dim.viewport_id) {
+                return Err(DrawError::InvalidDimension(format!(
+                    "dimension '{}' references unknown viewport '{}'",
+                    dim.chain.id, dim.viewport_id
+                )));
+            }
+        }
+
+        let drawable_bounds = Aabb2 {
+            min: [22.0, 12.0],
+            max: [width_mm - 12.0, height_mm - 12.0],
+        };
+
+        let mut primitives = Vec::new();
+        let mut total_hlr_items = 0_usize;
+
+        for vp in &self.viewports {
+            if !vp.sheet_origin_mm[0].is_finite() || !vp.sheet_origin_mm[1].is_finite() {
+                return Err(DrawError::InvalidSheet(format!(
+                    "viewport '{}' has non-finite sheet_origin_mm",
+                    vp.id
+                )));
+            }
+
+            let drawing = compute_hlr(brep, solids, &vp.view, vp.section.as_ref(), &vp.hlr_config)?;
+            total_hlr_items += drawing.segments.len() + drawing.cut_loops.len();
+
+            // 1. Project structural grid axes from PigGraph when supplied.
+            if let Some(graph) = pig {
+                let grid_prims = project_grid_axes(
+                    graph,
+                    &vp.view,
+                    vp.scale,
+                    vp.sheet_origin_mm,
+                    drawable_bounds,
+                )?;
+                primitives.extend(grid_prims);
+            }
+
+            // 2. Generate clipped cut-loop hatching grouped by solid to preserve outer + hole pairing.
+            if !drawing.cut_loops.is_empty() {
+                let mut grouped_loops: BTreeMap<u32, Vec<cadr::hlr::CutLoop>> = BTreeMap::new();
+                for cut_loop in drawing.cut_loops {
+                    grouped_loops
+                        .entry(cut_loop.solid.index())
+                        .or_default()
+                        .push(cut_loop);
+                }
+                for (solid_idx, solid_loops) in grouped_loops {
+                    let pattern = vp
+                        .hatch_by_solid
+                        .get(&solid_idx)
+                        .copied()
+                        .unwrap_or(vp.default_hatch);
+                    let hatch_prims = hatch_cut_loops(
+                        &solid_loops,
+                        &vp.view,
+                        vp.scale,
+                        vp.sheet_origin_mm,
+                        pattern,
+                    )?;
+                    primitives.extend(hatch_prims);
+                }
+            }
+
+            // 3. Emit classified HLR vector line segments in sheet mm.
+            let mut vp_min_y = f64::INFINITY;
+            let mut vp_min_x = f64::INFINITY;
+            let mut vp_max_x = f64::NEG_INFINITY;
+            for seg in &drawing.segments {
+                let a_mm = world_2d_to_sheet_mm(seg.a, vp.scale, vp.sheet_origin_mm);
+                let b_mm = world_2d_to_sheet_mm(seg.b, vp.scale, vp.sheet_origin_mm);
+                vp_min_x = vp_min_x.min(a_mm[0]).min(b_mm[0]);
+                vp_max_x = vp_max_x.max(a_mm[0]).max(b_mm[0]);
+                vp_min_y = vp_min_y.min(a_mm[1]).min(b_mm[1]);
+                let layer = resolve_segment_layer(brep, seg, &vp.layer_by_solid);
+                primitives.push(SheetPrimitive::Line {
+                    a: a_mm,
+                    b: b_mm,
+                    layer,
+                });
+            }
+
+            // 4. Emit associative dimension chains bound to this viewport.
+            for dim in &self.dimensions {
+                if dim.viewport_id == vp.id {
+                    let dim_prims = project_dimension_chain(
+                        &dim.chain,
+                        &vp.view,
+                        vp.scale,
+                        vp.sheet_origin_mm,
+                    )?;
+                    primitives.extend(dim_prims);
+                }
+            }
+
+            // 5. Optional viewport caption placed cleanly beneath the projected model bounds.
+            if !vp.title.trim().is_empty() && vp_min_x.is_finite() && vp_max_x.is_finite() {
+                let title_y = (vp_min_y - 12.0).max(14.0);
+                let title_x = 0.5 * (vp_min_x + vp_max_x);
+                primitives.push(SheetPrimitive::Text {
+                    pos: [title_x, title_y],
+                    height_mm: 3.0,
+                    content: format!("{} ({})", vp.title, vp.scale.label()),
+                    layer: PbtLayer::AnnoText,
+                    align: TextAlign::Center,
+                });
+            }
+        }
+
+        if total_hlr_items == 0 {
+            return Err(DrawError::EmptyDrawing);
+        }
+
+        // 6. Add ISO border, Malaysian PBT title block, and optional metric scale bar.
+        primitives.extend(generate_title_block(
+            self.paper,
+            self.orientation,
+            self.scale,
+            &self.title_block,
+        ));
+        if let Some(bar_origin) = self.scale_bar_origin_mm {
+            if !bar_origin[0].is_finite() || !bar_origin[1].is_finite() {
+                return Err(DrawError::InvalidSheet(
+                    "scale_bar_origin_mm must be finite".to_owned(),
+                ));
+            }
+            primitives.extend(generate_scale_bar(bar_origin, self.scale));
+        }
+
+        let revision = pig.map_or(RevisionId::ZERO, PigGraph::revision);
+        let evaluated = EvaluatedSheet {
+            paper: self.paper,
+            orientation: self.orientation,
+            width_mm,
+            height_mm,
+            title_block: self.title_block.clone(),
+            primitives,
+            revision,
+        };
+        validate_evaluated_sheet(&evaluated)?;
+        self.last_revision = Some(revision);
+        Ok(evaluated)
+    }
+
+    /// Exports an [`EvaluatedSheet`] into deterministic vector bytes in the requested [`SheetFormat`].
+    pub fn export(
+        &self,
+        evaluated: &EvaluatedSheet,
+        format: SheetFormat,
+    ) -> Result<Vec<u8>, DrawError> {
+        match format {
+            SheetFormat::Svg => to_svg(evaluated).map(String::into_bytes),
+            SheetFormat::Pdf14 => to_pdf(evaluated),
+            SheetFormat::DxfR12 => to_dxf(evaluated, DxfVersion::R12).map(String::into_bytes),
+            SheetFormat::DxfR2000 => to_dxf(evaluated, DxfVersion::R2000).map(String::into_bytes),
+        }
+    }
+}
+
+fn resolve_segment_layer(
+    brep: &BrepModel,
+    seg: &cadr::hlr::ProjectedSegment,
+    solid_layers: &BTreeMap<u32, PbtLayer>,
+) -> PbtLayer {
+    let base = classify_segment_layer(seg, solid_layers);
+    if seg.visibility != SegmentVisibility::Visible || solid_layers.is_empty() {
+        return base;
+    }
+
+    let solid_id = match seg.origin {
+        EdgeOrigin::SectionCut(sid) => Some(sid),
+        EdgeOrigin::Silhouette(fid) => solid_for_face(brep, fid),
+        EdgeOrigin::BrepEdge(eid) => solid_for_edge(brep, eid),
+    };
+    if let Some(sid) = solid_id
+        && let Some(&override_layer) = solid_layers.get(&sid.index())
+    {
+        return match override_layer {
+            PbtLayer::WallCut | PbtLayer::WallHidn => PbtLayer::WallElev,
+            other => other,
+        };
+    }
+    base
+}
+
+fn solid_for_face(brep: &BrepModel, face_id: cadr::brep::FaceId) -> Option<SolidId> {
+    let face = brep.faces.get(face_id)?;
+    let shell = brep.shells.get(face.shell)?;
+    Some(shell.solid)
+}
+
+fn solid_for_edge(brep: &BrepModel, edge_id: cadr::brep::EdgeId) -> Option<SolidId> {
+    let coedges = brep.edge_coedges(edge_id).ok()?;
+    let ce_id = *coedges.first()?;
+    let ce = brep.coedges.get(ce_id)?;
+    let loop_obj = brep.loops.get(ce.face_loop)?;
+    solid_for_face(brep, loop_obj.face)
+}
+
+pub(crate) fn validate_evaluated_sheet(sheet: &EvaluatedSheet) -> Result<(), DrawError> {
+    if !sheet.width_mm.is_finite()
+        || !sheet.height_mm.is_finite()
+        || sheet.width_mm <= 0.0
+        || sheet.height_mm <= 0.0
+    {
+        return Err(DrawError::InvalidSheet(format!(
+            "sheet dimensions must be finite and positive, got {}x{} mm",
+            sheet.width_mm, sheet.height_mm
+        )));
+    }
+    if sheet.primitives.is_empty() {
+        return Err(DrawError::EmptyDrawing);
+    }
+    for prim in &sheet.primitives {
+        match prim {
+            SheetPrimitive::Line { a, b, .. } => {
+                if !is_finite2(*a) || !is_finite2(*b) {
+                    return Err(DrawError::Export(
+                        "line primitive contains non-finite coordinates".to_owned(),
+                    ));
+                }
+            }
+            SheetPrimitive::Polygon { rings, .. } => {
+                for ring in rings {
+                    for &pt in ring {
+                        if !is_finite2(pt) {
+                            return Err(DrawError::Export(
+                                "polygon primitive contains non-finite vertex".to_owned(),
+                            ));
+                        }
+                    }
+                }
+            }
+            SheetPrimitive::Circle { center, radius, .. } => {
+                if !is_finite2(*center) || !radius.is_finite() || *radius <= 0.0 {
+                    return Err(DrawError::Export(format!(
+                        "circle primitive has invalid center or radius {radius}"
+                    )));
+                }
+            }
+            SheetPrimitive::Text { pos, height_mm, .. } => {
+                if !is_finite2(*pos) || !height_mm.is_finite() || *height_mm <= 0.0 {
+                    return Err(DrawError::Export(format!(
+                        "text primitive has invalid position or height {height_mm}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn is_finite2(p: [f64; 2]) -> bool {
+    p[0].is_finite() && p[1].is_finite()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Fmt4(pub(crate) f64);
+
+impl std::fmt::Display for Fmt4 {
+    #[inline]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let clean = if self.0.abs() < 5e-5 { 0.0 } else { self.0 };
+        write!(f, "{clean:.4}")
+    }
+}
+
+pub(crate) fn primitives_by_layer(
+    primitives: &[SheetPrimitive],
+) -> Vec<(PbtLayer, Vec<&SheetPrimitive>)> {
+    let mut grouped: BTreeMap<PbtLayer, Vec<&SheetPrimitive>> = BTreeMap::new();
+    for prim in primitives {
+        grouped.entry(prim.layer()).or_default().push(prim);
+    }
+    let mut ordered = Vec::with_capacity(grouped.len());
+    for &layer in PbtLayer::all() {
+        if let Some(items) = grouped.remove(&layer) {
+            ordered.push((layer, items));
+        }
+    }
+    ordered
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use aecr_pig::{ContentHash, ElementGuid, NodeId, NodeKind, NodePayload, PigGraph, PigNode};
+    use cadr::brep::{BooleanOp, BrepModel, boolean_solids};
+    use cadr::hlr::{HlrConfig, SectionPlane, SectionVolume, ViewProjection};
+
+    use super::{DrawingSheet, SheetFormat, SheetViewport};
+    use crate::dimension::{DimensionChain, DimensionTick};
+    use crate::error::DrawError;
+    use crate::hatch::HatchPattern;
+    use crate::layers::PbtLayer;
+    use crate::paper::{DrawingScale, PaperOrientation, PaperSize, SheetPrimitive, TitleBlockSpec};
+
+    #[test]
+    fn end_to_end_sheet_rebuild_assigns_pbt_layers_skips_hole_and_exports_all_formats()
+    -> Result<(), DrawError> {
+        // 1. Construct a wall enclosure solid with an interior courtyard/window shaft via boolean difference,
+        //    plus a wider lower plinth (visible elevation lines) and an occluded footing beam (hidden lines).
+        let mut wall_model = BrepModel::new();
+        let outer_wall = wall_model
+            .make_box([0.0, 0.0, 0.0], [6.0, 4.0, 3.0])
+            .map_err(cadr::hlr::HlrError::from)?;
+        let mut void_model = BrepModel::new();
+        let inner_void = void_model
+            .make_box([1.5, 1.0, -0.5], [3.0, 2.0, 4.0])
+            .map_err(cadr::hlr::HlrError::from)?;
+
+        let (mut brep, _) = boolean_solids(
+            &wall_model,
+            outer_wall,
+            &void_model,
+            inner_void,
+            BooleanOp::Difference,
+        )
+        .map_err(cadr::hlr::HlrError::from)?;
+        let wall_solid = brep
+            .solids
+            .iter()
+            .next()
+            .ok_or_else(|| DrawError::InvalidSheet("missing boolean wall solid".to_owned()))?
+            .0;
+
+        // Wider plinth below z = 0 (edges outside [0,6]x[0,4] remain visible in plan).
+        let plinth_solid = brep
+            .make_box([-0.5, -0.5, -0.5], [7.0, 5.0, 0.4])
+            .map_err(cadr::hlr::HlrError::from)?;
+        // Buried beam strictly underneath the cut wall solid (z in [0.1, 0.4] inside [0.5, 5.5] x [0.2, 0.8]).
+        let buried_beam = brep
+            .make_box([0.5, 0.2, 0.1], [5.0, 0.6, 0.3])
+            .map_err(cadr::hlr::HlrError::from)?;
+
+        // 2. Build a PIG graph with structural grid axes A and 1.
+        let mut pig = PigGraph::new();
+        pig.insert_node(PigNode {
+            id: NodeId(1),
+            guid: ElementGuid::from_seed(b"grid-a"),
+            name: "Grid A".to_owned(),
+            kind: NodeKind::Datum,
+            inputs: vec![],
+            anchors: vec![],
+            payload: NodePayload::GridAxis {
+                start: [-1.0, 0.0],
+                end: [7.0, 0.0],
+                label: "A".to_owned(),
+            },
+            content_hash: ContentHash::ZERO,
+        })?;
+        pig.insert_node(PigNode {
+            id: NodeId(2),
+            guid: ElementGuid::from_seed(b"grid-1"),
+            name: "Grid 1".to_owned(),
+            kind: NodeKind::Datum,
+            inputs: vec![],
+            anchors: vec![],
+            payload: NodePayload::GridAxis {
+                start: [0.0, -1.0],
+                end: [0.0, 5.0],
+                label: "1".to_owned(),
+            },
+            content_hash: ContentHash::ZERO,
+        })?;
+
+        // 3. Configure an ISO A3 Landscape sheet at 1:100 with a horizontal section cut at z = 1.5 m.
+        let mut sheet = DrawingSheet::new(
+            PaperSize::IsoA3,
+            PaperOrientation::Landscape,
+            DrawingScale::scale_1_100(),
+            TitleBlockSpec {
+                project_title: "PROJEK KOMUNITI".to_owned(),
+                drawing_title: "GROUND FLOOR PLAN".to_owned(),
+                drawing_no: "A-101".to_owned(),
+                revision: "P1".to_owned(),
+                pbt_authority: "MBPJ".to_owned(),
+                psp_name: "AR. SITI NUR".to_owned(),
+                psp_reg_no: "LAM/A/5678".to_owned(),
+                date_iso: "2026-12-04".to_owned(),
+                client_name: "MAJU JAYA SDN BHD".to_owned(),
+                sheet_index: "1 OF 2".to_owned(),
+            },
+        );
+
+        let origin_mm = [140.0, 120.0];
+        let mut hatch_by_solid = BTreeMap::new();
+        hatch_by_solid.insert(
+            wall_solid.index(),
+            HatchPattern::Diagonal45 { spacing_mm: 3.0 },
+        );
+
+        sheet.add_viewport(SheetViewport {
+            id: "plan-main".to_owned(),
+            title: "FLOOR PLAN CUT AT +1.50M".to_owned(),
+            view: ViewProjection::plan([0.0, 0.0, 0.0], 25.0)?,
+            section: Some(SectionVolume::half_space(SectionPlane::horizontal(1.5)?)),
+            hlr_config: HlrConfig::default(),
+            scale: DrawingScale::scale_1_100(),
+            sheet_origin_mm: origin_mm,
+            default_hatch: HatchPattern::Diagonal45 { spacing_mm: 3.0 },
+            hatch_by_solid,
+            layer_by_solid: BTreeMap::new(),
+        });
+
+        sheet.add_dimension(
+            "plan-main",
+            DimensionChain {
+                id: "overall-x".to_owned(),
+                ticks: vec![
+                    DimensionTick {
+                        label: None,
+                        world_point: [0.0, 0.0, 0.0],
+                        anchor: None,
+                    },
+                    DimensionTick {
+                        label: None,
+                        world_point: [6.0, 0.0, 0.0],
+                        anchor: None,
+                    },
+                ],
+                offset_mm: -12.0,
+                layer: PbtLayer::Dim,
+            },
+        );
+
+        let evaluated =
+            sheet.rebuild(&brep, &[wall_solid, plinth_solid, buried_beam], Some(&pig))?;
+        assert_eq!(evaluated.revision, pig.revision());
+        assert_eq!(sheet.last_revision(), Some(pig.revision()));
+
+        // Verify all key Malaysian PBT layers are populated.
+        let present_layers: BTreeSet<&'static str> = evaluated
+            .primitives
+            .iter()
+            .map(|p| p.layer().name())
+            .collect();
+        for required in [
+            "A-WALL-CUT",
+            "A-WALL-ELEV",
+            "A-WALL-HIDN",
+            "A-HATCH",
+            "A-DIM",
+            "A-GRID",
+            "A-TITLE-BLK",
+            "A-BORDER",
+            "A-ANNO-TEXT",
+        ] {
+            assert!(
+                present_layers.contains(required),
+                "missing expected layer {required} in {present_layers:?}"
+            );
+        }
+
+        // Verify hatch lines skip the interior hole [1.5..4.5] x [1.0..3.0] m -> [155..185] x [130..150] mm.
+        let hatch_lines: Vec<_> = evaluated
+            .primitives
+            .iter()
+            .filter_map(|p| match p {
+                SheetPrimitive::Line {
+                    a,
+                    b,
+                    layer: PbtLayer::Hatch,
+                } => Some((*a, *b)),
+                _ => None,
+            })
+            .collect();
+        assert!(!hatch_lines.is_empty());
+        for (a, b) in hatch_lines {
+            for k in 1..10 {
+                let t = k as f64 / 10.0;
+                let px = a[0] + (b[0] - a[0]) * t;
+                let py = a[1] + (b[1] - a[1]) * t;
+                let in_hole = px > 155.0 + 1e-4
+                    && px < 185.0 - 1e-4
+                    && py > 130.0 + 1e-4
+                    && py < 150.0 - 1e-4;
+                assert!(!in_hole, "hatch segment leaked into hole at ({px}, {py})");
+            }
+        }
+
+        // Verify grid bubbles from PigGraph.
+        let grid_bubbles = evaluated
+            .primitives
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p,
+                    SheetPrimitive::Circle {
+                        layer: PbtLayer::Grid,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(grid_bubbles, 2);
+
+        // Verify all 4 export formats succeed and produce deterministic outputs.
+        let svg_a = sheet.export(&evaluated, SheetFormat::Svg)?;
+        let svg_b = sheet.export(&evaluated, SheetFormat::Svg)?;
+        assert_eq!(svg_a, svg_b);
+        assert!(std::str::from_utf8(&svg_a).is_ok_and(|s| s.contains("<svg")));
+
+        let pdf_a = sheet.export(&evaluated, SheetFormat::Pdf14)?;
+        let pdf_b = sheet.export(&evaluated, SheetFormat::Pdf14)?;
+        assert_eq!(pdf_a, pdf_b);
+        assert!(pdf_a.starts_with(b"%PDF-1.4\n"));
+
+        let dxf12 = sheet.export(&evaluated, SheetFormat::DxfR12)?;
+        assert!(std::str::from_utf8(&dxf12).is_ok_and(|s| s.contains("AC1009")));
+
+        let dxf2000 = sheet.export(&evaluated, SheetFormat::DxfR2000)?;
+        assert!(std::str::from_utf8(&dxf2000).is_ok_and(|s| s.contains("AC1015")));
+        Ok(())
+    }
+
+    #[test]
+    fn empty_sheet_or_solids_returns_empty_drawing_error() {
+        let mut sheet = DrawingSheet::new(
+            PaperSize::IsoA4,
+            PaperOrientation::Portrait,
+            DrawingScale::scale_1_100(),
+            TitleBlockSpec::default(),
+        );
+        let model = BrepModel::new();
+        let err = sheet.rebuild(&model, &[], None);
+        assert!(matches!(err, Err(DrawError::EmptyDrawing)));
+    }
+}
