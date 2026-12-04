@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use aecr_cost::{
-    BoqCompiler, CostError, ElementInput, MalaysianState, MeasureUnit, MeasurementStandard,
-    RateBook, WorkSection, from_pig_box_node,
+    BoqCompiler, CostError, CurrencyCode, ElementInput, MeasureUnit, MeasurementStandard, RateBook,
+    RegionCode, WorkSection, from_pig_box_node,
 };
 use aecr_pig::{
     ActorId, Command, CommandBus, CommandRecord, ContentHash, NodeId, NodePayload, PigNode,
@@ -41,8 +41,10 @@ pub struct StagedDiffGroup {
     pub modified_nodes: Vec<NodeId>,
     /// Sorted identifiers of existing nodes removed by this group.
     pub removed_nodes: Vec<NodeId>,
-    /// Optional signed integer-sen BOQ cost delta across affected `BoxSolid` nodes.
-    pub estimated_cost_delta_sen: Option<i64>,
+    /// Optional signed integer minor-unit BOQ cost delta across affected `BoxSolid` nodes.
+    pub estimated_cost_delta_minor: Option<i64>,
+    /// ISO 4217 currency code for `estimated_cost_delta_minor`, when computed.
+    pub currency: Option<CurrencyCode>,
     /// Exact SHA-256 graph root hash resulting from applying this group cleanly.
     pub preview_root_hash: ContentHash,
 }
@@ -72,15 +74,15 @@ impl SpatialDiffSession {
     /// Validates `commands` on a cloned preview [`CommandBus`] without mutating `bus`.
     ///
     /// Computes exact added, modified, and removed node lists, the resulting `preview_root_hash`,
-    /// and an optional integer-sen cost delta for `BoxSolid` nodes when `rate_book` and `state`
-    /// are provided.
+    /// and an optional integer minor-unit cost delta (with currency) for `BoxSolid` nodes when
+    /// `rate_book` and `region` are provided.
     pub fn stage_commands(
         &mut self,
         label: String,
         commands: Vec<Command>,
         bus: &CommandBus,
         rate_book: Option<&RateBook>,
-        state: Option<MalaysianState>,
+        region: Option<&RegionCode>,
     ) -> Result<&StagedDiffGroup, AiError> {
         let mut preview_bus = bus.clone();
         let _preview_record =
@@ -90,14 +92,14 @@ impl SpatialDiffSession {
         let post_nodes = preview_bus.graph().nodes();
         let (added_nodes, modified_nodes, removed_nodes) = diff_node_sets(pre_nodes, post_nodes);
 
-        let estimated_cost_delta_sen = estimate_box_cost_delta_sen(
+        let (estimated_cost_delta_minor, currency) = estimate_box_cost_delta_minor(
             pre_nodes,
             post_nodes,
             &added_nodes,
             &modified_nodes,
             &removed_nodes,
             rate_book,
-            state,
+            region,
         )?;
 
         let id = self.next_group_id;
@@ -111,7 +113,8 @@ impl SpatialDiffSession {
             added_nodes,
             modified_nodes,
             removed_nodes,
-            estimated_cost_delta_sen,
+            estimated_cost_delta_minor,
+            currency,
             preview_root_hash: preview_bus.graph().root_hash(),
         };
         self.groups.push(group);
@@ -199,25 +202,25 @@ fn diff_node_sets(
     (added, modified, removed)
 }
 
-fn estimate_box_cost_delta_sen(
+fn estimate_box_cost_delta_minor(
     pre_nodes: &BTreeMap<NodeId, PigNode>,
     post_nodes: &BTreeMap<NodeId, PigNode>,
     added_nodes: &[NodeId],
     modified_nodes: &[NodeId],
     removed_nodes: &[NodeId],
     rate_book: Option<&RateBook>,
-    state: Option<MalaysianState>,
-) -> Result<Option<i64>, AiError> {
-    let (Some(book), Some(target_state)) = (rate_book, state) else {
-        return Ok(None);
+    region: Option<&RegionCode>,
+) -> Result<(Option<i64>, Option<CurrencyCode>), AiError> {
+    let (Some(book), Some(target_region)) = (rate_book, region) else {
+        return Ok((None, None));
     };
     let Some((rate_code, work_section)) = select_box_rate(book) else {
-        return Ok(None);
+        return Ok((None, None));
     };
 
-    let compiler = BoqCompiler::new(book.clone(), target_state);
+    let compiler = BoqCompiler::new(book.clone(), target_region.clone());
     let mut has_box_solid = false;
-    let mut total_delta_sen = 0_i64;
+    let mut total_delta_minor = 0_i64;
 
     for &id in added_nodes
         .iter()
@@ -236,33 +239,49 @@ fn estimate_box_cost_delta_sen(
             continue;
         }
         has_box_solid = true;
-        let delta = compiler.estimate_delta_sen(pre_el.as_ref(), post_el.as_ref())?;
-        total_delta_sen =
-            total_delta_sen
+        let delta = compiler.estimate_delta_minor(pre_el.as_ref(), post_el.as_ref())?;
+        total_delta_minor =
+            total_delta_minor
                 .checked_add(delta)
                 .ok_or_else(|| CostError::InvalidGeometry {
                     element_id: format!("node-{id}"),
-                    reason: "staged cost delta overflows signed 64-bit sen".to_owned(),
+                    reason: "staged cost delta overflows signed 64-bit minor units".to_owned(),
                 })?;
     }
 
-    Ok(has_box_solid.then_some(total_delta_sen))
+    if has_box_solid {
+        Ok((Some(total_delta_minor), Some(book.currency.clone())))
+    } else {
+        Ok((None, None))
+    }
+}
+
+fn is_building_or_custom(standard: &MeasurementStandard) -> bool {
+    matches!(
+        standard,
+        MeasurementStandard::Building | MeasurementStandard::Custom(_)
+    )
 }
 
 fn select_box_rate(book: &RateBook) -> Option<(&str, WorkSection)> {
-    if book.get("JKR-CONC-G25").is_some() {
-        return Some(("JKR-CONC-G25", WorkSection::ConcreteWork));
+    for preferred in ["ISO-CONC-C25", "JKR-CONC-G25"] {
+        if let Some(item) = book
+            .get(preferred)
+            .filter(|item| item.unit == MeasureUnit::M3 && is_building_or_custom(&item.standard))
+        {
+            return Some((item.code.as_str(), WorkSection::ConcreteWork));
+        }
     }
     if let Some(item) = book
         .items
         .values()
-        .find(|item| item.standard == MeasurementStandard::Smm2 && item.unit == MeasureUnit::M3)
+        .find(|item| is_building_or_custom(&item.standard) && item.unit == MeasureUnit::M3)
     {
-        return Some((&item.code, WorkSection::ConcreteWork));
+        return Some((item.code.as_str(), WorkSection::ConcreteWork));
     }
     book.items
         .values()
-        .find(|item| item.standard == MeasurementStandard::Smm2 && item.unit == MeasureUnit::M2)
+        .find(|item| is_building_or_custom(&item.standard) && item.unit == MeasureUnit::M2)
         .map(|item| (item.code.as_str(), WorkSection::BrickworkAndBlockwork))
 }
 
@@ -282,7 +301,7 @@ fn box_to_element_input(
 
 #[cfg(test)]
 mod tests {
-    use aecr_cost::{MalaysianState, RateBook};
+    use aecr_cost::{CurrencyCode, RateBook, RegionCode};
     use aecr_pig::{
         ActorId, Command, CommandBus, ContentHash, ElementGuid, NodeId, NodeKind, NodePayload,
         PigNode,
@@ -321,10 +340,11 @@ mod tests {
         let live_root_before = bus.graph().root_hash();
         let live_rev_before = bus.graph().revision();
 
-        let rate_book = RateBook::default_jkr_building_pack()?;
+        let rate_book = RateBook::builtin_pack("iso/generic")?;
+        let region = RegionCode::default();
         let mut session = SpatialDiffSession::new();
 
-        // Group 1: stretch slab-1 from 4.0 m3 to 4.8 m3 (+0.8 m3 * 34_500 sen = +27_600 sen).
+        // Group 1: stretch slab-1 from 4.0 m3 to 4.8 m3 (+0.8 m3 * 14_500 = +11_600 minor USD).
         let (group1_id, group1_hash) = {
             let group1 = session.stage_commands(
                 "stretch-slab-1".to_owned(),
@@ -337,18 +357,19 @@ mod tests {
                 }],
                 &bus,
                 Some(&rate_book),
-                Some(MalaysianState::Selangor),
+                Some(&region),
             )?;
             assert_eq!(group1.status, DiffReviewStatus::Pending);
             assert_eq!(group1.modified_nodes, vec![NodeId(1)]);
             assert!(group1.added_nodes.is_empty());
             assert!(group1.removed_nodes.is_empty());
-            assert_eq!(group1.estimated_cost_delta_sen, Some(27_600));
+            assert_eq!(group1.estimated_cost_delta_minor, Some(11_600));
+            assert_eq!(group1.currency, Some(CurrencyCode::usd()));
             assert_ne!(group1.preview_root_hash, live_root_before);
             (group1.id, group1.preview_root_hash)
         };
 
-        // Group 2: add slab-2 (5.0 * 4.0 * 0.2 = 4.0 m3 -> +138_000 sen).
+        // Group 2: add slab-2 (5.0 * 4.0 * 0.2 = 4.0 m3 -> +58_000 minor USD).
         let group2_id = {
             let group2 = session.stage_commands(
                 "add-slab-2".to_owned(),
@@ -357,10 +378,11 @@ mod tests {
                 }],
                 &bus,
                 Some(&rate_book),
-                Some(MalaysianState::Selangor),
+                Some(&region),
             )?;
             assert_eq!(group2.added_nodes, vec![NodeId(2)]);
-            assert_eq!(group2.estimated_cost_delta_sen, Some(138_000));
+            assert_eq!(group2.estimated_cost_delta_minor, Some(58_000));
+            assert_eq!(group2.currency, Some(CurrencyCode::usd()));
             group2.id
         };
 
@@ -408,6 +430,63 @@ mod tests {
                 .commit_accepted(&mut bus, ActorId::new("reviewer"), 300)?
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn dry_run_staging_supports_regional_pack_and_non_box_deltas() -> Result<(), AiError> {
+        let mut bus = CommandBus::new();
+        let _ = bus.apply(
+            ActorId::new("human-eng"),
+            100,
+            Command::UpsertNode {
+                node: sample_box(1, [5.0, 4.0, 0.2]),
+            },
+        )?;
+
+        let my_book = RateBook::builtin_pack("my/jkr-building")?;
+        let my13 = RegionCode::new("MY-13")?;
+        let mut session = SpatialDiffSession::new();
+
+        // +0.8 m3 * (34_500 * 1.2 = 41_400) = +33_120 minor MYR.
+        let group_my = session.stage_commands(
+            "stretch-slab-sarawak".to_owned(),
+            vec![Command::SetPayload {
+                id: NodeId(1),
+                payload: NodePayload::BoxSolid {
+                    origin: [0.0, 0.0, 0.0],
+                    size: [6.0, 4.0, 0.2],
+                },
+            }],
+            &bus,
+            Some(&my_book),
+            Some(&my13),
+        )?;
+        assert_eq!(group_my.estimated_cost_delta_minor, Some(33_120));
+        assert_eq!(group_my.currency, Some(CurrencyCode::new("MYR")?));
+
+        let datum_node = PigNode {
+            id: NodeId(10),
+            guid: ElementGuid::from_seed(b"datum-10"),
+            name: "level-01".to_owned(),
+            kind: NodeKind::Datum,
+            inputs: Vec::new(),
+            anchors: Vec::new(),
+            payload: NodePayload::Level {
+                elevation_m: 3.5,
+                name: "L01".to_owned(),
+            },
+            content_hash: ContentHash::ZERO,
+        };
+        let group_datum = session.stage_commands(
+            "add-level-datum".to_owned(),
+            vec![Command::UpsertNode { node: datum_node }],
+            &bus,
+            Some(&my_book),
+            Some(&my13),
+        )?;
+        assert_eq!(group_datum.estimated_cost_delta_minor, None);
+        assert_eq!(group_datum.currency, None);
         Ok(())
     }
 }

@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use aecr_codes::{CodeError, JurisdictionTrack, PurposeGroup, StatutoryRulePack};
-use aecr_cost::{CostError, MalaysianState, RateBook, format_myr_from_sen};
+use aecr_codes::{CodeError, JurisdictionId, PurposeGroup, StatutoryRulePack};
+use aecr_cost::{CostError, RateBook, RegionCode, format_minor_units};
 use aecr_pig::{
     Command, CommandBus, NodePayload, PigNode, VerificationPipeline, VerificationState,
     VerificationTier,
@@ -21,10 +21,10 @@ pub struct McpContext<'a> {
     pub bus: &'a CommandBus,
     /// Three-tier deterministic verification pipeline tracking check state and diagnostics.
     pub pipeline: &'a VerificationPipeline,
-    /// Versioned Malaysian rate book used for cost queries and staged diff estimates.
+    /// Versioned rate book used for cost queries and staged diff estimates.
     pub rate_book: &'a RateBook,
-    /// Active Malaysian state or Federal Territory for regional rate scaling.
-    pub state: MalaysianState,
+    /// Active region code for regional rate scaling.
+    pub region: &'a RegionCode,
 }
 
 impl<'a> McpContext<'a> {
@@ -33,13 +33,13 @@ impl<'a> McpContext<'a> {
         bus: &'a CommandBus,
         pipeline: &'a VerificationPipeline,
         rate_book: &'a RateBook,
-        state: MalaysianState,
+        region: &'a RegionCode,
     ) -> Self {
         Self {
             bus,
             pipeline,
             rate_book,
-            state,
+            region,
         }
     }
 }
@@ -106,13 +106,13 @@ impl McpRouter {
             AiToolCall::GetFailingVerifications { tier } => {
                 handle_failing_verifications(*tier, ctx.pipeline)
             }
-            AiToolCall::QueryCostRate { rate_code, state } => {
-                handle_query_cost_rate(rate_code, *state, ctx.rate_book)
+            AiToolCall::QueryCostRate { rate_code, region } => {
+                handle_query_cost_rate(rate_code, region, ctx.rate_book)
             }
             AiToolCall::QueryCodeThresholds {
                 jurisdiction,
                 purpose_group,
-            } => handle_query_code_thresholds(*jurisdiction, *purpose_group),
+            } => handle_query_code_thresholds(jurisdiction, *purpose_group),
             AiToolCall::ProposeCommands { .. }
             | AiToolCall::ProposeRehostOrphan { .. }
             | AiToolCall::ProposeConflictResolution { .. } => Err(
@@ -174,7 +174,7 @@ impl McpRouter {
             commands,
             ctx.bus,
             Some(ctx.rate_book),
-            Some(ctx.state),
+            Some(ctx.region),
         )?;
         Ok(group.id)
     }
@@ -217,7 +217,7 @@ fn handle_failing_verifications(
 
 fn handle_query_cost_rate(
     rate_code: &str,
-    state: MalaysianState,
+    region: &RegionCode,
     rate_book: &RateBook,
 ) -> Result<Value, AiError> {
     if rate_code.trim().is_empty() {
@@ -230,25 +230,26 @@ fn handle_query_cost_rate(
         .ok_or_else(|| CostError::UnknownRateCode {
             code: rate_code.to_owned(),
         })?;
-    let adjusted_rate_sen = rate_book.rate_sen_for(rate_code, state)?;
-    let factor_bps = rate_book.state_factors_bps.get(&state).copied();
+    let normalized_region = RegionCode::new(region.as_str())?;
+    let factor_bps = rate_book.region_factor_bps(&normalized_region)?;
+    let rate_minor = rate_book.rate_minor_for(rate_code, &normalized_region)?;
+    let formatted = format_minor_units(rate_minor, &rate_book.currency);
 
     Ok(json!({
         "tool": "query_cost_rate",
         "pack_id": rate_book.pack_id,
         "edition": rate_book.edition,
         "currency": rate_book.currency,
-        "state": state,
-        "state_name": state.as_str(),
-        "state_factor_bps": factor_bps,
+        "region": normalized_region,
+        "region_factor_bps": factor_bps,
         "rate_code": item.code,
         "standard": item.standard,
         "section": item.section,
         "description": item.description,
         "unit": item.unit,
-        "base_rate_sen": item.base_rate_sen,
-        "adjusted_rate_sen": adjusted_rate_sen,
-        "adjusted_rate_myr": format_myr_from_sen(adjusted_rate_sen),
+        "base_rate_minor": item.base_rate_minor,
+        "rate_minor": rate_minor,
+        "formatted": formatted,
         "citation": item.citation,
     }))
 }
@@ -257,20 +258,21 @@ fn lookup_purpose_rule<'a, T>(
     rules: &'a BTreeMap<PurposeGroup, T>,
     rule_name: &str,
     purpose_group: PurposeGroup,
-    jurisdiction: JurisdictionTrack,
+    jurisdiction: &JurisdictionId,
 ) -> Result<&'a T, CodeError> {
     rules.get(&purpose_group).ok_or_else(|| {
         CodeError::RuleEvalError(format!(
-            "missing {rule_name} rule for {purpose_group:?} in {jurisdiction:?}"
+            "missing {rule_name} rule for {purpose_group:?} in {jurisdiction}"
         ))
     })
 }
 
 fn handle_query_code_thresholds(
-    jurisdiction: JurisdictionTrack,
+    jurisdiction: &JurisdictionId,
     purpose_group: PurposeGroup,
 ) -> Result<Value, AiError> {
-    let pack = StatutoryRulePack::for_jurisdiction(jurisdiction)?;
+    jurisdiction.validate()?;
+    let pack = StatutoryRulePack::builtin(jurisdiction.as_str())?;
     let travel_distance = lookup_purpose_rule(
         &pack.fire_safety.travel_distances,
         "travel distance",
@@ -490,8 +492,8 @@ fn plane_intersects_bbox(
 
 #[cfg(test)]
 mod tests {
-    use aecr_codes::{JurisdictionTrack, PurposeGroup};
-    use aecr_cost::{CostError, MalaysianState, RateBook};
+    use aecr_codes::{CodeError, JurisdictionId, PurposeGroup};
+    use aecr_cost::{CostError, CurrencyCode, RateBook, RegionCode};
     use aecr_pig::{
         ActorId, CheckKind, Command, CommandBus, ConflictResolution, ContentHash, DatumAnchor,
         Diagnostic, DiagnosticSeverity, ElementGuid, NodeId, NodeKind, NodePayload, PigNode,
@@ -628,8 +630,9 @@ mod tests {
         let _ = bus.apply_batch(ActorId::new("setup"), 10, commands)?;
 
         let pipeline = VerificationPipeline::new();
-        let rate_book = RateBook::default_jkr_building_pack()?;
-        let ctx = McpContext::new(&bus, &pipeline, &rate_book, MalaysianState::Selangor);
+        let rate_book = RateBook::builtin_pack("iso/generic")?;
+        let region = RegionCode::default();
+        let ctx = McpContext::new(&bus, &pipeline, &rate_book, &region);
         let router = McpRouter::new();
 
         // Requesting limit 200 over 80 matching boxes must cap at MAX_QUERY_LIMIT (50).
@@ -689,84 +692,167 @@ mod tests {
     }
 
     #[test]
-    fn queries_cost_rates_and_divergent_malaysian_code_thresholds() -> Result<(), AiError> {
+    fn queries_cost_rates_and_divergent_code_thresholds() -> Result<(), AiError> {
         let bus = CommandBus::new();
         let pipeline = VerificationPipeline::new();
-        let rate_book = RateBook::default_jkr_building_pack()?;
-        let ctx = McpContext::new(&bus, &pipeline, &rate_book, MalaysianState::Selangor);
+        let iso_book = RateBook::builtin_pack("iso/generic")?;
+        let default_region = RegionCode::default();
+        let iso_ctx = McpContext::new(&bus, &pipeline, &iso_book, &default_region);
         let router = McpRouter::new();
+
+        let iso_rate = router.dispatch_read(
+            &AiToolCall::QueryCostRate {
+                rate_code: "ISO-CONC-C25".to_owned(),
+                region: RegionCode::default(),
+            },
+            &iso_ctx,
+        )?;
+        assert_eq!(
+            iso_rate.get("rate_minor").and_then(|v| v.as_i64()),
+            Some(14_500)
+        );
+        assert_eq!(
+            iso_rate.get("formatted").and_then(|v| v.as_str()),
+            Some("145.00")
+        );
+        assert_eq!(
+            iso_rate.get("currency").and_then(|v| v.as_str()),
+            Some("USD")
+        );
+        assert_eq!(
+            iso_rate.get("region").and_then(|v| v.as_str()),
+            Some("DEFAULT")
+        );
+
+        let missing_iso = router.dispatch_read(
+            &AiToolCall::QueryCostRate {
+                rate_code: "ISO-NON-EXISTENT".to_owned(),
+                region: RegionCode::default(),
+            },
+            &iso_ctx,
+        );
+        assert!(matches!(
+            missing_iso,
+            Err(AiError::Cost(CostError::UnknownRateCode { .. }))
+        ));
+
+        let my_book = RateBook::builtin_pack("my/jkr-building")?;
+        let my_default_region = RegionCode::new("MY-10")?;
+        let my_ctx = McpContext::new(&bus, &pipeline, &my_book, &my_default_region);
 
         let sel = router.dispatch_read(
             &AiToolCall::QueryCostRate {
                 rate_code: "JKR-CONC-G25".to_owned(),
-                state: MalaysianState::Selangor,
+                region: RegionCode::new("my-10")?,
             },
-            &ctx,
+            &my_ctx,
         )?;
+        assert_eq!(sel.get("rate_minor").and_then(|v| v.as_i64()), Some(34_500));
         assert_eq!(
-            sel.get("adjusted_rate_sen").and_then(|v| v.as_i64()),
-            Some(34_500)
+            sel.get("formatted").and_then(|v| v.as_str()),
+            Some("345.00")
         );
+        assert_eq!(sel.get("currency").and_then(|v| v.as_str()), Some("MYR"));
+        assert_eq!(sel.get("region").and_then(|v| v.as_str()), Some("MY-10"));
 
         let swk = router.dispatch_read(
             &AiToolCall::QueryCostRate {
                 rate_code: "JKR-CONC-G25".to_owned(),
-                state: MalaysianState::Sarawak,
+                region: RegionCode::new("MY-13")?,
             },
-            &ctx,
+            &my_ctx,
         )?;
+        assert_eq!(swk.get("rate_minor").and_then(|v| v.as_i64()), Some(41_400));
         assert_eq!(
-            swk.get("adjusted_rate_sen").and_then(|v| v.as_i64()),
-            Some(41_400)
+            swk.get("formatted").and_then(|v| v.as_str()),
+            Some("414.00")
         );
+        assert_eq!(swk.get("currency").and_then(|v| v.as_str()), Some("MYR"));
+        assert_eq!(swk.get("region").and_then(|v| v.as_str()), Some("MY-13"));
 
-        let missing = router.dispatch_read(
+        let unknown_region = router.dispatch_read(
             &AiToolCall::QueryCostRate {
-                rate_code: "JKR-NON-EXISTENT".to_owned(),
-                state: MalaysianState::Selangor,
+                rate_code: "JKR-CONC-G25".to_owned(),
+                region: RegionCode::new("ZZ-99")?,
             },
-            &ctx,
+            &my_ctx,
         );
         assert!(matches!(
-            missing,
-            Err(AiError::Cost(CostError::UnknownRateCode { .. }))
+            unknown_region,
+            Err(AiError::Cost(CostError::InvalidRatePack { .. }))
         ));
 
-        let pen = router.dispatch_read(
+        let iso_code = router.dispatch_read(
             &AiToolCall::QueryCodeThresholds {
-                jurisdiction: JurisdictionTrack::PeninsularUbbl,
+                jurisdiction: JurisdictionId::iso_baseline(),
                 purpose_group: PurposeGroup::Office,
             },
-            &ctx,
+            &iso_ctx,
         )?;
-        let sbo = router.dispatch_read(
+        let sbo_code = router.dispatch_read(
             &AiToolCall::QueryCodeThresholds {
-                jurisdiction: JurisdictionTrack::SarawakSbo,
+                jurisdiction: JurisdictionId::new("my-sarawak-sbo")?,
                 purpose_group: PurposeGroup::Office,
             },
-            &ctx,
+            &iso_ctx,
         )?;
 
         assert_eq!(
-            pen.pointer("/fire_safety/compartment/max_floor_area_m2")
+            iso_code.get("jurisdiction").and_then(|v| v.as_str()),
+            Some("iso-baseline")
+        );
+        assert_eq!(
+            sbo_code.get("jurisdiction").and_then(|v| v.as_str()),
+            Some("my-sarawak-sbo")
+        );
+        assert_eq!(
+            iso_code
+                .pointer("/fire_safety/compartment/max_floor_area_m2")
                 .and_then(|v| v.as_f64()),
             Some(4000.0)
         );
         assert_eq!(
-            sbo.pointer("/fire_safety/compartment/max_floor_area_m2")
+            sbo_code
+                .pointer("/fire_safety/compartment/max_floor_area_m2")
                 .and_then(|v| v.as_f64()),
             Some(3500.0)
         );
         assert_eq!(
-            pen.pointer("/habitable/min_ceiling_height_mm")
+            iso_code
+                .pointer("/fire_safety/staircase/min_clear_width_mm")
+                .and_then(|v| v.as_f64()),
+            Some(1100.0)
+        );
+        assert_eq!(
+            sbo_code
+                .pointer("/fire_safety/staircase/min_clear_width_mm")
+                .and_then(|v| v.as_f64()),
+            Some(1050.0)
+        );
+        assert_eq!(
+            iso_code
+                .pointer("/habitable/min_ceiling_height_mm")
                 .and_then(|v| v.as_f64()),
             Some(2500.0)
         );
         assert_eq!(
-            sbo.pointer("/habitable/min_ceiling_height_mm")
+            sbo_code
+                .pointer("/habitable/min_ceiling_height_mm")
                 .and_then(|v| v.as_f64()),
             Some(2750.0)
         );
+
+        let unknown_code = router.dispatch_read(
+            &AiToolCall::QueryCodeThresholds {
+                jurisdiction: JurisdictionId::new("unknown-pack")?,
+                purpose_group: PurposeGroup::Office,
+            },
+            &iso_ctx,
+        );
+        assert!(matches!(
+            unknown_code,
+            Err(AiError::Code(CodeError::UnsupportedJurisdiction(_)))
+        ));
         Ok(())
     }
 
@@ -810,8 +896,9 @@ mod tests {
         ));
         assert!(pipeline.record_result(CheckKind::CoarseAabbClash, rev, rev, Vec::new()));
 
-        let rate_book = RateBook::default_jkr_building_pack()?;
-        let ctx = McpContext::new(&bus, &pipeline, &rate_book, MalaysianState::Selangor);
+        let rate_book = RateBook::builtin_pack("iso/generic")?;
+        let region = RegionCode::default();
+        let ctx = McpContext::new(&bus, &pipeline, &rate_book, &region);
         let router = McpRouter::new();
 
         let failing = router.dispatch_read(
@@ -876,6 +963,8 @@ mod tests {
         assert_eq!(gid, 1);
         assert_eq!(bus.graph().root_hash(), root_before);
         assert_eq!(session.groups().len(), 1);
+        assert_eq!(session.groups()[0].estimated_cost_delta_minor, Some(0));
+        assert_eq!(session.groups()[0].currency, Some(CurrencyCode::usd()));
         Ok(())
     }
 }

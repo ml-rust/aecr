@@ -1,7 +1,7 @@
 //! Bounded MCP tool call schema, JSON Schema draft-2020-12 export, and GBNF grammar.
 
-use aecr_codes::{JurisdictionTrack, PurposeGroup};
-use aecr_cost::MalaysianState;
+use aecr_codes::{JurisdictionId, PurposeGroup};
+use aecr_cost::RegionCode;
 use aecr_pig::{Command, ConflictResolution, DatumAnchor, NodeId, NodeKind, VerificationTier};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -36,18 +36,18 @@ pub enum AiToolCall {
         /// Optional latency tier filter; `None` returns failing checks across all tiers.
         tier: Option<VerificationTier>,
     },
-    /// Look up a Malaysian JKR / MyCESMM2 unit rate scaled to a target state.
+    /// Look up a schedule unit rate scaled to a target region.
     QueryCostRate {
-        /// Schedule rate code (for example, `"JKR-CONC-G25"`).
+        /// Schedule rate code (for example, `"ISO-CONC-C25"` or `"JKR-CONC-G25"`).
         rate_code: String,
-        /// Target Malaysian state or Federal Territory for regional scaling.
-        state: MalaysianState,
+        /// Target region code for regional rate scaling (for example, `"DEFAULT"` or `"MY-10"`).
+        region: RegionCode,
     },
     /// Look up statutory building code thresholds for a jurisdiction and purpose group.
     QueryCodeThresholds {
-        /// Governing Malaysian statutory jurisdiction track.
-        jurisdiction: JurisdictionTrack,
-        /// Building occupancy purpose group per Fifth Schedule.
+        /// Governing statutory or building-code jurisdiction identifier (for example, `"iso-baseline"`).
+        jurisdiction: JurisdictionId,
+        /// Building occupancy purpose group (`SmallResidential` through `StorageAndGeneral`).
         purpose_group: PurposeGroup,
     },
     /// Propose a labeled batch of [`Command`] mutations for dry-run Spatial Diff Staging.
@@ -134,14 +134,19 @@ pub(crate) fn validate_bbox(min: [f64; 3], max: [f64; 3]) -> Result<(), AiError>
 fn validate_tool_call(call: &AiToolCall) -> Result<(), AiError> {
     match call {
         AiToolCall::QueryByBbox { min, max, .. } => validate_bbox(*min, *max),
-        AiToolCall::QueryCostRate { rate_code, .. } => {
+        AiToolCall::QueryCostRate { rate_code, region } => {
             if rate_code.trim().is_empty() {
                 return Err(AiError::InvalidToolCall(
                     "rate_code must not be empty".to_owned(),
                 ));
             }
+            RegionCode::new(region.as_str())
+                .map_err(|err| AiError::InvalidToolCall(err.to_string()))?;
             Ok(())
         }
+        AiToolCall::QueryCodeThresholds { jurisdiction, .. } => jurisdiction
+            .validate()
+            .map_err(|err| AiError::InvalidToolCall(err.to_string())),
         AiToolCall::ProposeCommands { group_label, .. } => {
             if group_label.trim().is_empty() {
                 return Err(AiError::InvalidToolCall(
@@ -152,7 +157,6 @@ fn validate_tool_call(call: &AiToolCall) -> Result<(), AiError> {
         }
         AiToolCall::QueryByKind { .. }
         | AiToolCall::GetFailingVerifications { .. }
-        | AiToolCall::QueryCodeThresholds { .. }
         | AiToolCall::ProposeRehostOrphan { .. }
         | AiToolCall::ProposeConflictResolution { .. } => Ok(()),
     }
@@ -207,14 +211,14 @@ pub fn tool_json_schema() -> Value {
         ),
         tool_variant_schema(
             "query_cost_rate",
-            "Look up a Malaysian JKR or MyCESMM2 schedule rate scaled to a state.",
+            "Look up a schedule unit rate scaled to a target region.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["rate_code", "state"],
+                "required": ["rate_code", "region"],
                 "properties": {
                     "rate_code": { "type": "string", "minLength": 1 },
-                    "state": { "$ref": "#/$defs/MalaysianState" }
+                    "region": { "type": "string", "minLength": 2, "maxLength": 32 }
                 }
             }),
         ),
@@ -226,7 +230,7 @@ pub fn tool_json_schema() -> Value {
                 "additionalProperties": false,
                 "required": ["jurisdiction", "purpose_group"],
                 "properties": {
-                    "jurisdiction": { "$ref": "#/$defs/JurisdictionTrack" },
+                    "jurisdiction": { "type": "string", "minLength": 1, "maxLength": 128 },
                     "purpose_group": { "$ref": "#/$defs/PurposeGroup" }
                 }
             }),
@@ -349,31 +353,6 @@ fn schema_defs() -> Value {
         "VerificationTier": {
             "type": "string",
             "enum": ["Tier0Sync", "Tier1Commit", "Tier2Background"]
-        },
-        "MalaysianState": {
-            "type": "string",
-            "enum": [
-                "johor",
-                "kedah",
-                "kelantan",
-                "melaka",
-                "negeri_sembilan",
-                "pahang",
-                "perak",
-                "perlis",
-                "pulau_pinang",
-                "sabah",
-                "sarawak",
-                "selangor",
-                "terengganu",
-                "wp_kuala_lumpur",
-                "wp_labuan",
-                "wp_putrajaya"
-            ]
-        },
-        "JurisdictionTrack": {
-            "type": "string",
-            "enum": ["PeninsularUbbl", "SarawakSbo", "SabahByLaws"]
         },
         "PurposeGroup": {
             "type": "string",
@@ -653,9 +632,9 @@ query-by-kind ::= "{" ws "\"tool\"" ws ":" ws "\"query_by_kind\"" ws "," ws "\"a
 
 get-failing-verifications ::= "{" ws "\"tool\"" ws ":" ws "\"get_failing_verifications\"" ws "," ws "\"args\"" ws ":" ws "{" ws "\"tier\"" ws ":" ws opt-verification-tier ws "}" ws "}"
 
-query-cost-rate ::= "{" ws "\"tool\"" ws ":" ws "\"query_cost_rate\"" ws "," ws "\"args\"" ws ":" ws "{" ws "\"rate_code\"" ws ":" ws string ws "," ws "\"state\"" ws ":" ws malaysian-state ws "}" ws "}"
+query-cost-rate ::= "{" ws "\"tool\"" ws ":" ws "\"query_cost_rate\"" ws "," ws "\"args\"" ws ":" ws "{" ws "\"rate_code\"" ws ":" ws string ws "," ws "\"region\"" ws ":" ws string ws "}" ws "}"
 
-query-code-thresholds ::= "{" ws "\"tool\"" ws ":" ws "\"query_code_thresholds\"" ws "," ws "\"args\"" ws ":" ws "{" ws "\"jurisdiction\"" ws ":" ws jurisdiction-track ws "," ws "\"purpose_group\"" ws ":" ws purpose-group ws "}" ws "}"
+query-code-thresholds ::= "{" ws "\"tool\"" ws ":" ws "\"query_code_thresholds\"" ws "," ws "\"args\"" ws ":" ws "{" ws "\"jurisdiction\"" ws ":" ws string ws "," ws "\"purpose_group\"" ws ":" ws purpose-group ws "}" ws "}"
 
 propose-commands ::= "{" ws "\"tool\"" ws ":" ws "\"propose_commands\"" ws "," ws "\"args\"" ws ":" ws "{" ws "\"group_label\"" ws ":" ws string ws "," ws "\"commands\"" ws ":" ws command-list ws "}" ws "}"
 
@@ -668,10 +647,6 @@ node-kind ::= "\"Datum\"" | "\"Parameter\"" | "\"SketchConstraint\"" | "\"SolidF
 opt-verification-tier ::= verification-tier | "null"
 
 verification-tier ::= "\"Tier0Sync\"" | "\"Tier1Commit\"" | "\"Tier2Background\""
-
-malaysian-state ::= "\"johor\"" | "\"kedah\"" | "\"kelantan\"" | "\"melaka\"" | "\"negeri_sembilan\"" | "\"pahang\"" | "\"perak\"" | "\"perlis\"" | "\"pulau_pinang\"" | "\"sabah\"" | "\"sarawak\"" | "\"selangor\"" | "\"terengganu\"" | "\"wp_kuala_lumpur\"" | "\"wp_labuan\"" | "\"wp_putrajaya\""
-
-jurisdiction-track ::= "\"PeninsularUbbl\"" | "\"SarawakSbo\"" | "\"SabahByLaws\""
 
 purpose-group ::= "\"SmallResidential\"" | "\"Institutional\"" | "\"OtherResidential\"" | "\"Office\"" | "\"Shop\"" | "\"Factory\"" | "\"PlaceOfAssembly\"" | "\"StorageAndGeneral\""
 
@@ -791,8 +766,8 @@ pub const fn tool_gbnf_grammar() -> &'static str {
 mod tests {
     use std::collections::BTreeSet;
 
-    use aecr_codes::{JurisdictionTrack, PurposeGroup};
-    use aecr_cost::MalaysianState;
+    use aecr_codes::{JurisdictionId, PurposeGroup};
+    use aecr_cost::RegionCode;
     use aecr_pig::{
         Command, ConflictResolution, ContentHash, DatumAnchor, ElementGuid, NodeId, NodeKind,
         NodePayload, PigNode, VerificationTier,
@@ -860,14 +835,28 @@ mod tests {
             (AiToolCall::GetFailingVerifications { tier: None }, true),
             (
                 AiToolCall::QueryCostRate {
+                    rate_code: "ISO-CONC-C25".to_owned(),
+                    region: RegionCode::default(),
+                },
+                true,
+            ),
+            (
+                AiToolCall::QueryCostRate {
                     rate_code: "JKR-CONC-G25".to_owned(),
-                    state: MalaysianState::Selangor,
+                    region: RegionCode::new("my-10")?,
                 },
                 true,
             ),
             (
                 AiToolCall::QueryCodeThresholds {
-                    jurisdiction: JurisdictionTrack::PeninsularUbbl,
+                    jurisdiction: JurisdictionId::iso_baseline(),
+                    purpose_group: PurposeGroup::Office,
+                },
+                true,
+            ),
+            (
+                AiToolCall::QueryCodeThresholds {
+                    jurisdiction: JurisdictionId::new("my-sarawak-sbo")?,
                     purpose_group: PurposeGroup::Office,
                 },
                 true,
@@ -925,6 +914,14 @@ mod tests {
             parse_tool_call_json(&inverted),
             Err(AiError::InvalidToolCall(_))
         ));
+        let bad_jurisdiction = r#"{"tool":"query_code_thresholds","args":{"jurisdiction":"Bad/Id","purpose_group":"Office"}}"#;
+        assert!(matches!(
+            parse_tool_call_json(bad_jurisdiction),
+            Err(AiError::InvalidToolCall(_))
+        ));
+        let bad_region =
+            r#"{"tool":"query_cost_rate","args":{"rate_code":"ISO-CONC-C25","region":"X"}}"#;
+        assert!(parse_tool_call_json(bad_region).is_err());
         Ok(())
     }
 
@@ -945,6 +942,35 @@ mod tests {
         for name in ALL_TOOL_NAMES {
             assert!(serialized.contains(name), "missing tool name {name}");
         }
+        assert!(serialized.contains("\"region\""));
+        assert!(serialized.contains("\"jurisdiction\""));
+        assert!(!serialized.contains("MalaysianState"));
+        assert!(!serialized.contains("JurisdictionTrack"));
+        assert!(!serialized.contains("PeninsularUbbl"));
+        assert!(!serialized.contains("wp_kuala_lumpur"));
+
+        let cost_schema = one_of
+            .iter()
+            .find(|v| v.get("title").and_then(|t| t.as_str()) == Some("query_cost_rate"))
+            .ok_or_else(|| AiError::InvalidToolCall("missing query_cost_rate schema".to_owned()))?;
+        assert_eq!(
+            cost_schema
+                .pointer("/properties/args/properties/region/type")
+                .and_then(|v| v.as_str()),
+            Some("string")
+        );
+        let code_schema = one_of
+            .iter()
+            .find(|v| v.get("title").and_then(|t| t.as_str()) == Some("query_code_thresholds"))
+            .ok_or_else(|| {
+                AiError::InvalidToolCall("missing query_code_thresholds schema".to_owned())
+            })?;
+        assert_eq!(
+            code_schema
+                .pointer("/properties/args/properties/jurisdiction/type")
+                .and_then(|v| v.as_str()),
+            Some("string")
+        );
         assert_eq!(MAX_QUERY_LIMIT, 50);
         Ok(())
     }
@@ -957,6 +983,10 @@ mod tests {
         for name in ALL_TOOL_NAMES {
             assert!(gbnf.contains(name), "missing GBNF tool name {name}");
         }
+        assert!(gbnf.contains("\\\"region\\\""));
+        assert!(gbnf.contains("\\\"jurisdiction\\\""));
+        assert!(!gbnf.contains("malaysian-state"));
+        assert!(!gbnf.contains("jurisdiction-track"));
 
         let mut defined = BTreeSet::new();
         for line in gbnf.lines() {
