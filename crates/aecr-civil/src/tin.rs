@@ -23,9 +23,9 @@ pub enum CivilDomain {
     Terrain,
     /// Horizontal and vertical road corridor alignments.
     Alignment,
-    /// Cut-and-fill earthworks takeoff and MyCESMM2 Class E measurement.
+    /// Cut-and-fill earthworks takeoff and Civil Class E measurement.
     Earthworks,
-    /// MSMA 2nd Edition IDF storms and `hydr` OSD detention routing.
+    /// Regional polynomial IDF storms and `hydr` detention pond routing.
     Stormwater,
 }
 
@@ -1109,7 +1109,7 @@ mod tests {
 
     #[test]
     fn delaunay_tin_interpolates_sloped_plane_and_builds_dem_grid() -> Result<(), CivilError> {
-        // Plane z = 10.0 + 0.04 * x + 0.03 * y shifted by large RSO-like coordinates.
+        // Plane z = 10.0 + 0.04 * x + 0.03 * y shifted by large projected grid coordinates.
         let x0 = 425_000.0;
         let y0 = 340_000.0;
         let plane = |dx: f64, dy: f64| [x0 + dx, y0 + dy, 10.0 + 0.04 * dx + 0.03 * dy];

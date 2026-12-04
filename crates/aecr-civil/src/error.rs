@@ -1,4 +1,4 @@
-//! Error types for terrain TIN, alignments, earthworks, and MSMA stormwater evaluation.
+//! Error types for terrain TIN, alignments, earthworks, and stormwater detention evaluation.
 
 use thiserror::Error;
 
@@ -57,7 +57,7 @@ mod tests {
         assert!(solvr.to_string().contains("collinear points"));
 
         let cost: CivilError = CostError::UnknownRateCode {
-            code: "MYC-E-CUT".to_owned(),
+            code: "ISO-CIV-E-CUT".to_owned(),
         }
         .into();
         assert!(matches!(cost, CivilError::Cost(_)));

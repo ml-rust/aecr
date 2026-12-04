@@ -1,4 +1,4 @@
-//! Exact TIN-to-TIN cut-and-fill earthworks integration and MyCESMM2 Class E takeoff.
+//! Exact TIN-to-TIN cut-and-fill earthworks integration and Civil Class E takeoff.
 
 use aecr_cost::{EarthworkTakeoff, ElementInput, ElementKind};
 use aecr_pig::{ElementGuid, NodeId};
@@ -99,7 +99,7 @@ pub fn compute_cut_fill_tin(
     })
 }
 
-/// Converts positive cut and fill volumes from [`EarthworkSummary`] into MyCESMM2 Class E
+/// Converts positive cut and fill volumes from [`EarthworkSummary`] into Civil Class E
 /// [`aecr_cost::ElementInput`] items for Bill of Quantities compilation.
 pub fn earthwork_to_cost_inputs(
     summary: &EarthworkSummary,
@@ -370,7 +370,7 @@ fn accumulate_signed(vol_signed: f64, cut_m3: &mut f64, fill_m3: &mut f64) {
 
 #[cfg(test)]
 mod tests {
-    use aecr_cost::{BoqCompiler, CivilClass, MalaysianState, RateBook, measure_mycesmm2};
+    use aecr_cost::{BoqCompiler, CivilClass, RateBook, RegionCode, measure_civil};
     use aecr_pig::{ElementGuid, NodeId};
 
     use super::{compute_cut_fill_tin, earthwork_to_cost_inputs};
@@ -436,31 +436,27 @@ mod tests {
         assert!((unbal.fill_m3 - 16.0).abs() < 1e-9);
         assert!((unbal.net_m3 - 20.0).abs() < 1e-9);
 
-        // Feed into MyCESMM2 Class E BOQ compilation.
+        // Feed into Civil Class E BOQ compilation.
         let inputs = earthwork_to_cost_inputs(
             &unbal,
             "site-earthworks",
-            "MYC-E-CUT",
-            "MYC-E-FILL",
+            "ISO-CIV-E-CUT",
+            "ISO-CIV-E-FILL",
             Some(NodeId(12)),
             Some(ElementGuid::from_seed(b"site-earthworks")),
         );
         assert_eq!(inputs.len(), 2);
-        assert_eq!(
-            measure_mycesmm2(&inputs[0])?.civil_class,
-            CivilClass::ClassE
-        );
-        assert_eq!(
-            measure_mycesmm2(&inputs[1])?.civil_class,
-            CivilClass::ClassE
-        );
+        assert_eq!(measure_civil(&inputs[0])?.civil_class, CivilClass::ClassE);
+        assert_eq!(measure_civil(&inputs[1])?.civil_class, CivilClass::ClassE);
 
-        let book = RateBook::default_malaysia_combined()?;
-        let boq =
-            BoqCompiler::new(book, MalaysianState::Selangor).compile("Earthworks Pkg", &inputs)?;
+        let book = RateBook::builtin_pack("iso/generic")?;
+        let boq = BoqCompiler::new(book, RegionCode::default_region())
+            .compile("Earthworks Pkg", &inputs)?;
         assert_eq!(boq.lines.len(), 2);
-        // Cut: 36 * 1850 sen = 66_600 sen; Fill: 16 * 3200 sen = 51_200 sen; total = 117_800 sen.
-        assert_eq!(boq.total_sen, 117_800);
+        // Cut: 36 * 1200 minor = 43_200; Fill: 16 * 1950 minor = 31_200; total = 74_400.
+        assert_eq!(boq.lines[0].amount_minor, 43_200);
+        assert_eq!(boq.lines[1].amount_minor, 31_200);
+        assert_eq!(boq.total_minor, 74_400);
         Ok(())
     }
 }

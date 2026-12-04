@@ -1,4 +1,4 @@
-//! MSMA 2nd Edition IDF storm curves, alternating-block hyetographs, and `hydr` OSD routing.
+//! Regional polynomial IDF storm curves, alternating-block hyetographs, and `hydr` detention routing.
 
 use std::f64::consts::PI;
 
@@ -31,12 +31,12 @@ use crate::error::CivilError;
 const ORIFICE_CD: f64 = 0.62;
 const WEIR_CW: f64 = 1.70;
 const GRAVITY_M_PER_S2: f64 = 9.81;
-const COMMON_DATUM_LABEL: &str = "MSMA OSD local invert datum";
+const COMMON_DATUM_LABEL: &str = "Detention pond local invert datum";
 const MAX_HYDR_STEP_S: f64 = 15.0;
 const MIN_HYDR_STEP_S: f64 = 1e-4;
 const MAX_SUBSTEPS_PER_BLOCK: usize = 50_000;
 
-/// MSMA 2nd Edition polynomial Intensity-Duration-Frequency (IDF) storm curve.
+/// Regional polynomial Intensity-Duration-Frequency (IDF) storm curve.
 ///
 /// Computes design rainfall intensity `i` in `mm/hr` from storm duration `t` in minutes:
 /// `ln(i) = a + b * ln(t) + c * (ln(t))^2 + d * (ln(t))^3`.
@@ -95,43 +95,32 @@ pub struct OsdPondSpec {
     pub emergency_weir_crest_m: f64,
 }
 
-/// Coupled MSMA 2nd Edition runoff and OSD detention routing verification result.
+/// Coupled runoff and stormwater detention pond routing verification result.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct OsdEvaluationResult {
     /// Peak pre-development catchment discharge in cubic meters per second (`m3/s`).
     pub q_pre_peak_m3s: f64,
     /// Peak undetained post-development catchment discharge in cubic meters per second (`m3/s`).
     pub q_post_undetained_peak_m3s: f64,
-    /// Peak attenuated discharge leaving the OSD pond outlet in cubic meters per second (`m3/s`).
+    /// Peak attenuated discharge leaving the detention pond outlet in cubic meters per second (`m3/s`).
     pub q_post_detained_peak_m3s: f64,
-    /// Maximum water depth reached above the OSD pond invert (`stage_area[0].0`) in meters (`m`).
+    /// Maximum water depth reached above the detention pond invert (`stage_area[0].0`) in meters (`m`).
     pub max_pond_depth_m: f64,
-    /// Peak live stormwater storage detained above the OSD pond invert in cubic meters (`m3`).
+    /// Peak live stormwater storage detained above the detention pond invert in cubic meters (`m3`).
     pub peak_storage_m3: f64,
-    /// `true` when `q_post_detained_peak_m3s <= q_pre_peak_m3s` per MSMA 2nd Edition control criteria.
+    /// `true` when `q_post_detained_peak_m3s <= q_pre_peak_m3s` under pre-development peak attenuation criteria.
     pub compliant: bool,
 }
 
 impl IdfCurve {
-    /// Representative Kuala Lumpur 10-year ARI MSMA polynomial IDF parameters.
-    pub const fn msma_kuala_lumpur_10yr() -> Self {
+    /// Constructs a regional polynomial [`IdfCurve`] from coefficients `(a, b, c, d)` and `ari_years`.
+    pub const fn new(a: f64, b: f64, c: f64, d: f64, ari_years: f64) -> Self {
         Self {
-            a: 5.1462,
-            b: 0.0644,
-            c: -0.0887,
-            d: 0.0044,
-            ari_years: 10.0,
-        }
-    }
-
-    /// Representative Kuala Lumpur 100-year ARI MSMA polynomial IDF parameters.
-    pub const fn msma_kuala_lumpur_100yr() -> Self {
-        Self {
-            a: 5.4210,
-            b: 0.0720,
-            c: -0.0860,
-            d: 0.0042,
-            ari_years: 100.0,
+            a,
+            b,
+            c,
+            d,
+            ari_years,
         }
     }
 
@@ -347,15 +336,15 @@ impl OsdPondSpec {
 }
 
 impl OsdEvaluationResult {
-    /// Emits `aecr-pig` verification diagnostics for MSMA 2nd Edition OSD peak attenuation compliance.
+    /// Emits `aecr-pig` verification diagnostics for detention pond peak attenuation compliance.
     pub fn to_verification_diagnostics(&self, node_id: Option<NodeId>) -> Vec<Diagnostic> {
         let mut diagnostics = Vec::new();
         if self.compliant {
             diagnostics.push(Diagnostic {
                 node: node_id,
-                code: "MSMA_OSD_COMPLIANT".to_owned(),
+                code: "DETENTION_PEAK_COMPLIANT".to_owned(),
                 message: format!(
-                    "OSD detained peak {:.4} m3/s <= pre-development peak {:.4} m3/s \
+                    "Detention pond peak {:.4} m3/s <= pre-development peak {:.4} m3/s \
                      (undetained {:.4} m3/s, max depth {:.3} m, peak storage {:.2} m3)",
                     self.q_post_detained_peak_m3s,
                     self.q_pre_peak_m3s,
@@ -368,9 +357,9 @@ impl OsdEvaluationResult {
         } else {
             diagnostics.push(Diagnostic {
                 node: node_id,
-                code: "MSMA_OSD_PEAK_EXCEEDED".to_owned(),
+                code: "DETENTION_PEAK_EXCEEDED".to_owned(),
                 message: format!(
-                    "OSD detained peak {:.4} m3/s exceeds pre-development peak {:.4} m3/s \
+                    "Detention pond peak {:.4} m3/s exceeds pre-development peak {:.4} m3/s \
                      (max depth {:.3} m, peak storage {:.2} m3)",
                     self.q_post_detained_peak_m3s,
                     self.q_pre_peak_m3s,
@@ -386,9 +375,9 @@ impl OsdEvaluationResult {
         {
             diagnostics.push(Diagnostic {
                 node: node_id,
-                code: "MSMA_OSD_NO_ATTENUATION".to_owned(),
+                code: "DETENTION_NO_ATTENUATION".to_owned(),
                 message: format!(
-                    "OSD outflow {:.4} m3/s did not attenuate undetained peak {:.4} m3/s",
+                    "Detention pond outflow {:.4} m3/s did not attenuate undetained peak {:.4} m3/s",
                     self.q_post_detained_peak_m3s, self.q_post_undetained_peak_m3s
                 ),
                 severity: DiagnosticSeverity::Warning,
@@ -398,13 +387,13 @@ impl OsdEvaluationResult {
     }
 }
 
-/// Evaluates pre-development vs post-development runoff and OSD detention routing via `hydr`.
+/// Evaluates pre-development vs post-development runoff and detention pond routing via `hydr`.
 ///
 /// Builds and advances `SubcatchmentBatch` models for pre-development and undetained
 /// post-development runoff, and a coupled `RunoffPoolBatch` routing post-development runoff
-/// through a level-pool OSD basin fitted with a primary invert orifice (`Cd = 0.62`,
+/// through a level-pool detention basin fitted with a primary invert orifice (`Cd = 0.62`,
 /// area-equivalent aperture) and emergency suppressed rectangular spillway weir (`Cw = 1.70`).
-pub fn evaluate_msma_osd(
+pub fn evaluate_detention_pond(
     pre: &CatchmentSpec,
     post: &CatchmentSpec,
     pond: &OsdPondSpec,
@@ -613,7 +602,7 @@ fn build_osd_outlet_structures(
                 ORIFICE_CD,
                 GRAVITY_M_PER_S2,
                 GateApplicability {
-                    coefficient_provenance: "MSMA 2nd Ed. sharp-edged orifice Cd = 0.62".to_owned(),
+                    coefficient_provenance: "Standard sharp-edged orifice Cd = 0.62".to_owned(),
                     hydrostatic_quiescent_pool_assertion:
                         "Quiescent OSD detention basin discharges to lower receiving drain"
                             .to_owned(),
@@ -643,7 +632,7 @@ fn build_osd_outlet_structures(
                 rel_weir_crest_m,
                 WEIR_CW,
                 WeirApplicability {
-                    coefficient_provenance: "MSMA 2nd Ed. rectangular spillway weir Cw = 1.70"
+                    coefficient_provenance: "Standard rectangular spillway weir Cw = 1.70"
                         .to_owned(),
                     free_nappe_and_approach_assertion:
                         "Emergency spillway crest discharges cleanly over OSD perimeter".to_owned(),
@@ -731,7 +720,8 @@ fn build_coupled_osd_setup(
             LevelPoolElement {
                 id: "osd".to_owned(),
                 curve: osd_curve,
-                connected_pool_assertion: "Level-pool MSMA OSD detention storage basin".to_owned(),
+                connected_pool_assertion: "Level-pool stormwater detention storage basin"
+                    .to_owned(),
                 storage_support_identity: "osd-pond-storage".to_owned(),
             },
             LevelPoolElement {
@@ -924,12 +914,12 @@ fn run_coupled_osd_loop(
 mod tests {
     use aecr_pig::{DiagnosticSeverity, NodeId};
 
-    use super::{CatchmentSpec, GreenAmptSoilSpec, IdfCurve, OsdPondSpec, evaluate_msma_osd};
+    use super::{CatchmentSpec, GreenAmptSoilSpec, IdfCurve, OsdPondSpec, evaluate_detention_pond};
     use crate::error::CivilError;
 
     #[test]
-    fn msma_idf_and_alternating_block_hyetograph_conserve_storm_depth() -> Result<(), CivilError> {
-        let idf = IdfCurve::msma_kuala_lumpur_10yr();
+    fn idf_and_alternating_block_hyetograph_conserve_storm_depth() -> Result<(), CivilError> {
+        let idf = IdfCurve::new(5.1462, 0.0644, -0.0887, 0.0044, 10.0);
         let i5 = idf.intensity_mm_per_hr(5.0)?;
         let i60 = idf.intensity_mm_per_hr(60.0)?;
         let i180 = idf.intensity_mm_per_hr(180.0)?;
@@ -957,7 +947,7 @@ mod tests {
     }
 
     #[test]
-    fn hydr_msma_osd_attenuates_post_development_peak_and_emits_diagnostics()
+    fn hydr_detention_pond_attenuates_post_development_peak_and_emits_diagnostics()
     -> Result<(), CivilError> {
         let sandy_clay = GreenAmptSoilSpec {
             suction_m: 0.11,
@@ -986,9 +976,9 @@ mod tests {
             emergency_weir_width_m: 2.0,
             emergency_weir_crest_m: 126.5,
         };
-        let idf = IdfCurve::msma_kuala_lumpur_10yr();
+        let idf = IdfCurve::new(5.1462, 0.0644, -0.0887, 0.0044, 10.0);
 
-        let res = evaluate_msma_osd(&pre, &post, &pond, &idf, 30.0, 120.0)?;
+        let res = evaluate_detention_pond(&pre, &post, &pond, &idf, 30.0, 120.0)?;
         assert!(res.q_pre_peak_m3s > 0.0);
         assert!(res.q_post_undetained_peak_m3s > res.q_pre_peak_m3s);
         assert!(
@@ -1005,7 +995,7 @@ mod tests {
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].node, Some(NodeId(99)));
         assert_eq!(diags[0].severity, DiagnosticSeverity::Info);
-        assert_eq!(diags[0].code, "MSMA_OSD_COMPLIANT");
+        assert_eq!(diags[0].code, "DETENTION_PEAK_COMPLIANT");
 
         // Verify undersized pond / huge orifice fails compliance with Error diagnostic.
         let oversized_orifice = OsdPondSpec {
@@ -1014,11 +1004,11 @@ mod tests {
             emergency_weir_width_m: 3.0,
             emergency_weir_crest_m: 0.8,
         };
-        let fail_res = evaluate_msma_osd(&pre, &post, &oversized_orifice, &idf, 30.0, 120.0)?;
+        let fail_res = evaluate_detention_pond(&pre, &post, &oversized_orifice, &idf, 30.0, 120.0)?;
         assert!(!fail_res.compliant);
         let fail_diags = fail_res.to_verification_diagnostics(Some(NodeId(100)));
         assert_eq!(fail_diags[0].severity, DiagnosticSeverity::Error);
-        assert_eq!(fail_diags[0].code, "MSMA_OSD_PEAK_EXCEEDED");
+        assert_eq!(fail_diags[0].code, "DETENTION_PEAK_EXCEEDED");
         Ok(())
     }
 }

@@ -543,7 +543,7 @@ impl Alignment3D {
         })
     }
 
-    /// Builds an [`aecr_cost::ElementInput`] (`ElementKind::RoadCorridor`) for MyCESMM2 Class R BOQ compilation.
+    /// Builds an [`aecr_cost::ElementInput`] (`ElementKind::RoadCorridor`) for Civil Class R BOQ compilation.
     #[allow(clippy::too_many_arguments)]
     pub fn to_road_corridor_cost_input(
         &self,
@@ -599,7 +599,7 @@ impl Alignment3D {
             }
             other => {
                 return Err(CivilError::InvalidAlignment(format!(
-                    "road corridor MyCESMM2 Class R unit must be m, m2, or m3 (got {other})"
+                    "road corridor Civil Class R unit must be m, m2, or m3 (got {other})"
                 )));
             }
         }
@@ -748,7 +748,7 @@ fn validate_vertical_profile(
 mod tests {
     use std::f64::consts::FRAC_PI_2;
 
-    use aecr_cost::{BoqCompiler, MalaysianState, MeasureUnit, RateBook, measure_mycesmm2};
+    use aecr_cost::{BoqCompiler, MeasureUnit, RateBook, RegionCode, measure_civil};
     use aecr_pig::{ElementGuid, NodeId};
 
     use super::{Alignment3D, HorizontalElement, TurnSign, VerticalElement, angular_diff_rad};
@@ -894,24 +894,26 @@ mod tests {
         assert!(angular_diff_rad(s_end.azimuth_rad, 0.80) < 1e-10);
         assert!(s_end.azimuth_rad < FRAC_PI_2);
 
-        // Feed RoadCorridorTakeoff into MyCESMM2 Class R BOQ compiler.
+        // Feed RoadCorridorTakeoff into Civil Class R BOQ compiler.
         let input = align.to_road_corridor_cost_input(
             "road-main-acwc",
-            "MYC-R-ACWC",
+            "ISO-CIV-R-ACWC",
             MeasureUnit::M2,
             7.3,
             0.05,
             Some(NodeId(42)),
             Some(ElementGuid::from_seed(b"road-main-acwc")),
         )?;
-        let measured = measure_mycesmm2(&input)?;
+        let measured = measure_civil(&input)?;
         assert!((measured.qty - 400.0 * 7.3).abs() < 1e-6);
 
-        let book = RateBook::default_malaysia_combined()?;
-        let boq =
-            BoqCompiler::new(book, MalaysianState::Selangor).compile("Highway Pkg", &[input])?;
+        let book = RateBook::builtin_pack("iso/generic")?;
+        let boq = BoqCompiler::new(book, RegionCode::default_region())
+            .compile("Highway Pkg", &[input])?;
         assert_eq!(boq.lines.len(), 1);
-        assert_eq!(boq.lines[0].rate_code, "MYC-R-ACWC");
+        assert_eq!(boq.lines[0].rate_code, "ISO-CIV-R-ACWC");
+        assert_eq!(boq.lines[0].amount_minor, 7_592_000);
+        assert_eq!(boq.total_minor, 7_592_000);
         Ok(())
     }
 }
