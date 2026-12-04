@@ -1,0 +1,263 @@
+{
+  "pack_id": "iso-generic-si-sample",
+  "edition": "ISO Generic SI Sample Building & Civil Rate Pack",
+  "citation": "ISO 12006-2 / ICMS 3 Global Cost Classification; Generic SI Baseline Sample Rates",
+  "currency": "USD",
+  "region_factors_bps": {
+    "DEFAULT": 10000
+  },
+  "items": [
+    {
+      "code": "ISO-EXC-TRENCH",
+      "standard": "building",
+      "section": "excavation_and_earthwork",
+      "description": "Excavate foundation trench in ordinary earth not exceeding 1.50m deep",
+      "unit": "m3",
+      "base_rate_minor": 1800,
+      "citation": "ICMS 3 / Building Earthworks — Trench Excavation"
+    },
+    {
+      "code": "ISO-CONC-LEAN",
+      "standard": "building",
+      "section": "concrete_work",
+      "description": "Grade C15/20 lean concrete blinding 50mm thick under foundations and ground slabs",
+      "unit": "m3",
+      "base_rate_minor": 11500,
+      "citation": "ISO 12006-2 / Building Concrete Work — Lean Blinding"
+    },
+    {
+      "code": "ISO-CONC-C25",
+      "standard": "building",
+      "section": "concrete_work",
+      "description": "Grade C25/30 ready-mixed vibrated reinforced concrete in slabs, beams, and columns",
+      "unit": "m3",
+      "base_rate_minor": 14500,
+      "citation": "ISO 12006-2 / Building Concrete Work — Structural C25/30"
+    },
+    {
+      "code": "ISO-CONC-C30",
+      "standard": "building",
+      "section": "concrete_work",
+      "description": "Grade C30/37 ready-mixed vibrated reinforced concrete in structural frame",
+      "unit": "m3",
+      "base_rate_minor": 15800,
+      "citation": "ISO 12006-2 / Building Concrete Work — Structural C30/37"
+    },
+    {
+      "code": "ISO-FORM-SOFFIT",
+      "standard": "building",
+      "section": "formwork",
+      "description": "Timber and plywood formwork to horizontal soffits and edges of suspended slabs",
+      "unit": "m2",
+      "base_rate_minor": 2800,
+      "citation": "ISO 12006-2 / Building Formwork — Slab Soffits"
+    },
+    {
+      "code": "ISO-FORM-EDGE",
+      "standard": "building",
+      "section": "formwork",
+      "description": "Formwork to vertical edges of slabs, ground beams, and retaining walls",
+      "unit": "m2",
+      "base_rate_minor": 2400,
+      "citation": "ISO 12006-2 / Building Formwork — Vertical Edges"
+    },
+    {
+      "code": "ISO-FORM-COL",
+      "standard": "building",
+      "section": "formwork",
+      "description": "Wrot formwork to rectangular reinforced concrete columns and piers",
+      "unit": "m2",
+      "base_rate_minor": 3100,
+      "citation": "ISO 12006-2 / Building Formwork — Columns and Piers"
+    },
+    {
+      "code": "ISO-REBAR-HY",
+      "standard": "building",
+      "section": "reinforcement",
+      "description": "High yield deformed steel bar reinforcement (ISO 6935-2 Grade B500B), cut, bent, and fixed",
+      "unit": "tonne",
+      "base_rate_minor": 135000,
+      "citation": "ISO 6935-2 / Building Reinforcement — High Yield Deformed Bar"
+    },
+    {
+      "code": "ISO-BRK-115",
+      "standard": "building",
+      "section": "brickwork_and_blockwork",
+      "description": "Half-brick (115mm) clay masonry wall in 1:3 cement mortar with bed reinforcement",
+      "unit": "m2",
+      "base_rate_minor": 3200,
+      "citation": "ISO 12006-2 / Building Masonry — 115mm Brickwork"
+    },
+    {
+      "code": "ISO-BLK-100",
+      "standard": "building",
+      "section": "brickwork_and_blockwork",
+      "description": "100mm autoclaved aerated concrete (AAC) blockwork wall in thin-bed adhesive",
+      "unit": "m2",
+      "base_rate_minor": 3800,
+      "citation": "ISO 12006-2 / Building Masonry — 100mm AAC Blockwork"
+    },
+    {
+      "code": "ISO-PLST-20",
+      "standard": "building",
+      "section": "plastering_and_finishes",
+      "description": "20mm thick cement and sand (1:6) plain internal wall plastering trowelled smooth",
+      "unit": "m2",
+      "base_rate_minor": 1600,
+      "citation": "ISO 12006-2 / Building Finishes — Internal Plaster"
+    },
+    {
+      "code": "ISO-TRIM-SKIRT",
+      "standard": "building",
+      "section": "plastering_and_finishes",
+      "description": "100mm high cement and sand coved floor skirting along internal walls",
+      "unit": "m",
+      "base_rate_minor": 1100,
+      "citation": "ISO 12006-2 / Building Finishes — Skirting"
+    },
+    {
+      "code": "ISO-DOOR-TIMBER",
+      "standard": "building",
+      "section": "carpentry_and_joinery",
+      "description": "Single-leaf solid-core timber flush door 900mm x 2100mm with frame and ironmongery",
+      "unit": "nr",
+      "base_rate_minor": 45000,
+      "citation": "ISO 12006-2 / Building Joinery — Internal Timber Door Set"
+    },
+    {
+      "code": "ISO-WIN-ALUM",
+      "standard": "building",
+      "section": "glazing",
+      "description": "Powder-coated aluminium casement window 1200mm x 1200mm with double clear glazing",
+      "unit": "nr",
+      "base_rate_minor": 38000,
+      "citation": "ISO 12006-2 / Building Glazing — Aluminium Casement Window"
+    },
+    {
+      "code": "ISO-PAINT-EMUL",
+      "standard": "building",
+      "section": "painting",
+      "description": "One coat primer and two coats interior acrylic emulsion paint on plastered walls",
+      "unit": "m2",
+      "base_rate_minor": 950,
+      "citation": "ISO 12006-2 / Building Painting — Interior Emulsion"
+    },
+    {
+      "code": "ISO-CIV-E-CUT",
+      "standard": "civil",
+      "section": "class_e",
+      "description": "Excavate general material (cut) to formation level and dispose or stockpile",
+      "unit": "m3",
+      "base_rate_minor": 1200,
+      "citation": "ICMS 3 / Civil Earthworks Class E — General Excavation"
+    },
+    {
+      "code": "ISO-CIV-E-ROCK",
+      "standard": "civil",
+      "section": "class_e",
+      "description": "Excavate rock material (cut) by ripping or hydraulic breaker",
+      "unit": "m3",
+      "base_rate_minor": 4800,
+      "citation": "ICMS 3 / Civil Earthworks Class E — Rock Excavation"
+    },
+    {
+      "code": "ISO-CIV-E-FILL",
+      "standard": "civil",
+      "section": "class_e",
+      "description": "Imported approved earth filling compacted in 300mm layers to 95% MDD",
+      "unit": "m3",
+      "base_rate_minor": 1950,
+      "citation": "ICMS 3 / Civil Earthworks Class E — Imported Filling"
+    },
+    {
+      "code": "ISO-CIV-I-DN150-D1",
+      "standard": "civil",
+      "section": "class_i",
+      "description": "Supply and lay DN150 HDPE/DI pipe in trench, depth not exceeding 1.5m",
+      "unit": "m",
+      "base_rate_minor": 8200,
+      "citation": "ICMS 3 / Civil Pipework Class I — DN150 (0-1.5m)"
+    },
+    {
+      "code": "ISO-CIV-I-DN150-D2",
+      "standard": "civil",
+      "section": "class_i",
+      "description": "Supply and lay DN150 HDPE/DI pipe in trench, depth 1.5m to 3.0m",
+      "unit": "m",
+      "base_rate_minor": 11500,
+      "citation": "ICMS 3 / Civil Pipework Class I — DN150 (1.5-3.0m)"
+    },
+    {
+      "code": "ISO-CIV-I-DN300-D2",
+      "standard": "civil",
+      "section": "class_i",
+      "description": "Supply and lay DN300 reinforced concrete/DI pipe in trench, depth 1.5m to 3.0m",
+      "unit": "m",
+      "base_rate_minor": 18500,
+      "citation": "ICMS 3 / Civil Pipework Class I — DN300 (1.5-3.0m)"
+    },
+    {
+      "code": "ISO-CIV-R-SUBBASE",
+      "standard": "civil",
+      "section": "class_r",
+      "description": "Granular crushed aggregate sub-base 150mm compacted thickness",
+      "unit": "m2",
+      "base_rate_minor": 1400,
+      "citation": "ICMS 3 / Civil Roads Class R — Aggregate Sub-Base"
+    },
+    {
+      "code": "ISO-CIV-R-ACWC",
+      "standard": "civil",
+      "section": "class_r",
+      "description": "Asphaltic concrete wearing course 50mm thick including tack coat",
+      "unit": "m2",
+      "base_rate_minor": 2600,
+      "citation": "ICMS 3 / Civil Roads Class R — Asphalt Wearing Course"
+    },
+    {
+      "code": "ISO-CIV-R-PREMIX-M3",
+      "standard": "civil",
+      "section": "class_r",
+      "description": "Hot-mix asphaltic concrete premix laid and compacted in road pavement",
+      "unit": "m3",
+      "base_rate_minor": 36000,
+      "citation": "ICMS 3 / Civil Roads Class R — Asphalt Premix Volume"
+    },
+    {
+      "code": "ISO-CIV-R-KERB",
+      "standard": "civil",
+      "section": "class_r",
+      "description": "Precast concrete road kerb 150mm x 300mm on lean concrete haunching",
+      "unit": "m",
+      "base_rate_minor": 3400,
+      "citation": "ICMS 3 / Civil Roads Class R — Precast Concrete Kerb"
+    },
+    {
+      "code": "ISO-CIV-K-DRAIN-600",
+      "standard": "civil",
+      "section": "class_k",
+      "description": "Precast concrete U-drain 600mm x 600mm on concrete bedding",
+      "unit": "m",
+      "base_rate_minor": 12500,
+      "citation": "ICMS 3 / Civil Drainage Class K — 600mm U-Drain"
+    },
+    {
+      "code": "ISO-CIV-K-SUMP",
+      "standard": "civil",
+      "section": "class_k",
+      "description": "Masonry and reinforced concrete stormwater inspection sump 600mm x 600mm up to 1.5m deep",
+      "unit": "nr",
+      "base_rate_minor": 64000,
+      "citation": "ICMS 3 / Civil Drainage Class K — Inspection Sump"
+    },
+    {
+      "code": "ISO-CIV-X-DETENTION",
+      "standard": "civil",
+      "section": "class_x",
+      "description": "Stormwater detention concrete storage chamber",
+      "unit": "m3",
+      "base_rate_minor": 31000,
+      "citation": "ICMS 3 / Civil Miscellaneous Class X — Stormwater Detention Chamber"
+    }
+  ]
+}

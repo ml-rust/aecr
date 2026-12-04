@@ -1,0 +1,207 @@
+{
+  "pack_id": "jkr-sor-building-sample",
+  "edition": "JKR Jadual Kadar Harga Kerja Bangunan (Sample Baseline Pack)",
+  "citation": "Jabatan Kerja Raya Malaysia (JKR) Jadual Kadar Harga; RISM Standard Method of Measurement of Building Works (SMM2)",
+  "currency": "MYR",
+  "region_factors_bps": {
+    "DEFAULT": 10000,
+    "MY-01": 10200,
+    "MY-02": 10400,
+    "MY-03": 10800,
+    "MY-04": 10200,
+    "MY-05": 10100,
+    "MY-06": 10600,
+    "MY-07": 10300,
+    "MY-08": 10300,
+    "MY-09": 10500,
+    "MY-10": 10000,
+    "MY-11": 10700,
+    "MY-12": 11800,
+    "MY-13": 12000,
+    "MY-14": 10000,
+    "MY-15": 12200,
+    "MY-16": 10000
+  },
+  "items": [
+    {
+      "code": "JKR-EXC-TRENCH",
+      "standard": "building",
+      "section": "excavation_and_earthwork",
+      "description": "Excavate foundation trench in ordinary earth not exceeding 1.50m deep",
+      "unit": "m3",
+      "base_rate_minor": 3500,
+      "citation": "SMM2 Section D (Excavation and Earthwork); JKR Jadual Kadar Harga"
+    },
+    {
+      "code": "JKR-CONC-LEAN",
+      "standard": "building",
+      "section": "concrete_work",
+      "description": "Grade C15/20 lean concrete blinding 50mm thick under foundations and ground slabs",
+      "unit": "m3",
+      "base_rate_minor": 29500,
+      "citation": "SMM2 Section F (Concrete Work); JKR Jadual Kadar Harga"
+    },
+    {
+      "code": "JKR-CONC-G25",
+      "standard": "building",
+      "section": "concrete_work",
+      "description": "Grade C25/30 ready-mixed vibrated reinforced concrete in slabs, beams, and columns",
+      "unit": "m3",
+      "base_rate_minor": 34500,
+      "citation": "SMM2 Section F (Concrete Work); JKR Jadual Kadar Harga"
+    },
+    {
+      "code": "JKR-CONC-G30",
+      "standard": "building",
+      "section": "concrete_work",
+      "description": "Grade C30/37 ready-mixed vibrated reinforced concrete in structural frame",
+      "unit": "m3",
+      "base_rate_minor": 36500,
+      "citation": "SMM2 Section F (Concrete Work); JKR Jadual Kadar Harga"
+    },
+    {
+      "code": "JKR-FORM-SOFFIT",
+      "standard": "building",
+      "section": "formwork",
+      "description": "Sawn timber and plywood formwork to horizontal soffits and edges of suspended slabs",
+      "unit": "m2",
+      "base_rate_minor": 5800,
+      "citation": "SMM2 Section F (Formwork); JKR Jadual Kadar Harga"
+    },
+    {
+      "code": "JKR-FORM-EDGE",
+      "standard": "building",
+      "section": "formwork",
+      "description": "Formwork to vertical edges of slabs, ground beams, and retaining walls",
+      "unit": "m2",
+      "base_rate_minor": 5200,
+      "citation": "SMM2 Section F (Formwork); JKR Jadual Kadar Harga"
+    },
+    {
+      "code": "JKR-FORM-COL",
+      "standard": "building",
+      "section": "formwork",
+      "description": "Wrot formwork to rectangular reinforced concrete columns and piers",
+      "unit": "m2",
+      "base_rate_minor": 6400,
+      "citation": "SMM2 Section F (Formwork); JKR Jadual Kadar Harga"
+    },
+    {
+      "code": "JKR-REBAR-HY",
+      "standard": "building",
+      "section": "reinforcement",
+      "description": "High yield deformed steel bar reinforcement (MS 146 Grade B500B), cut, bent, and fixed",
+      "unit": "tonne",
+      "base_rate_minor": 410000,
+      "citation": "SMM2 Section F (Reinforcement); MS 146 / BS 4449; JKR Jadual Kadar Harga"
+    },
+    {
+      "code": "JKR-REBAR-MS",
+      "standard": "building",
+      "section": "reinforcement",
+      "description": "Mild steel round bar reinforcement (MS 146 Grade R250), cut, bent, and fixed",
+      "unit": "tonne",
+      "base_rate_minor": 385000,
+      "citation": "SMM2 Section F (Reinforcement); MS 146; JKR Jadual Kadar Harga"
+    },
+    {
+      "code": "JKR-BRK-115",
+      "standard": "building",
+      "section": "brickwork_and_blockwork",
+      "description": "Half-brick (115mm) common clay brickwork in 1:3 cement mortar with Exmet every 4th course",
+      "unit": "m2",
+      "base_rate_minor": 7200,
+      "citation": "SMM2 Section G (Brickwork and Blockwork); JKR Jadual Kadar Harga"
+    },
+    {
+      "code": "JKR-BRK-230",
+      "standard": "building",
+      "section": "brickwork_and_blockwork",
+      "description": "One-brick (230mm) common clay brickwork in 1:3 cement mortar",
+      "unit": "m2",
+      "base_rate_minor": 13800,
+      "citation": "SMM2 Section G (Brickwork and Blockwork); JKR Jadual Kadar Harga"
+    },
+    {
+      "code": "JKR-BLK-100",
+      "standard": "building",
+      "section": "brickwork_and_blockwork",
+      "description": "100mm lightweight autoclaved aerated concrete (AAC) blockwork wall in thin-bed adhesive",
+      "unit": "m2",
+      "base_rate_minor": 8500,
+      "citation": "SMM2 Section G (Brickwork and Blockwork); JKR Jadual Kadar Harga"
+    },
+    {
+      "code": "JKR-PLST-20",
+      "standard": "building",
+      "section": "plastering_and_finishes",
+      "description": "20mm thick cement and sand (1:6) plain internal wall plastering trowelled smooth",
+      "unit": "m2",
+      "base_rate_minor": 3200,
+      "citation": "SMM2 Section N (Plasterwork and Other Finishes); JKR Jadual Kadar Harga"
+    },
+    {
+      "code": "JKR-PLST-EXT",
+      "standard": "building",
+      "section": "plastering_and_finishes",
+      "description": "20mm thick weather-resistant cement and sand (1:4) external wall rendering",
+      "unit": "m2",
+      "base_rate_minor": 3600,
+      "citation": "SMM2 Section N (Plasterwork and Other Finishes); JKR Jadual Kadar Harga"
+    },
+    {
+      "code": "JKR-TRIM-SKIRT",
+      "standard": "building",
+      "section": "plastering_and_finishes",
+      "description": "100mm high cement and sand coved floor skirting along internal walls",
+      "unit": "m",
+      "base_rate_minor": 2200,
+      "citation": "SMM2 Section N (Plasterwork and Other Finishes); JKR Jadual Kadar Harga"
+    },
+    {
+      "code": "JKR-DOOR-TIMBER",
+      "standard": "building",
+      "section": "carpentry_and_joinery",
+      "description": "Single-leaf solid-core timber flush door 900mm x 2100mm with hardwood frame and ironmongery",
+      "unit": "nr",
+      "base_rate_minor": 95000,
+      "citation": "SMM2 Section K / L (Joinery and Ironmongery); JKR Jadual Kadar Harga"
+    },
+    {
+      "code": "JKR-DOOR-FIRE",
+      "standard": "building",
+      "section": "carpentry_and_joinery",
+      "description": "1-hour fire-rated timber door set 900mm x 2100mm (MS 1073) with intumescent seal and closer",
+      "unit": "nr",
+      "base_rate_minor": 185000,
+      "citation": "SMM2 Section K / L (Joinery); UBBL By-Law 163 / MS 1073; JKR Jadual Kadar Harga"
+    },
+    {
+      "code": "JKR-WIN-ALUM",
+      "standard": "building",
+      "section": "glazing",
+      "description": "Powder-coated aluminium casement window 1200mm x 1200mm glazed with 6mm clear float glass",
+      "unit": "nr",
+      "base_rate_minor": 78000,
+      "citation": "SMM2 Section M / P (Metalwork and Glazing); JKR Jadual Kadar Harga"
+    },
+    {
+      "code": "JKR-PAINT-EMUL",
+      "standard": "building",
+      "section": "painting",
+      "description": "One coat alkali-resisting primer and two coats interior acrylic emulsion paint on plastered walls",
+      "unit": "m2",
+      "base_rate_minor": 1600,
+      "citation": "SMM2 Section Q (Painting and Decorating); JKR Jadual Kadar Harga"
+    },
+    {
+      "code": "JKR-PAINT-WEAT",
+      "standard": "building",
+      "section": "painting",
+      "description": "One coat exterior sealer and two coats weather-shield acrylic paint on external rendered walls",
+      "unit": "m2",
+      "base_rate_minor": 2100,
+      "citation": "SMM2 Section Q (Painting and Decorating); JKR Jadual Kadar Harga"
+    }
+  ]
+}

@@ -1,0 +1,308 @@
+{
+  "jurisdiction": "my-peninsular-ubbl",
+  "pack_name": "Peninsular Malaysia Statutory Pack (UBBL 1984 / 2021 Amendment, BOMBA, MS 1184:2014)",
+  "supported_authorities": [
+    "default",
+    "dbkl",
+    "mbsa",
+    "ppj"
+  ],
+  "fire_safety": {
+    "travel_distance_citation": {
+      "statute": "Uniform Building By-Laws 1984 (2021 Amendment)",
+      "clause": "By-Law 165 & Seventh Schedule",
+      "edition": "P.U.(A) 425/2021"
+    },
+    "travel_distances": {
+      "SmallResidential": {
+        "dead_end_unsprinklered_m": 15.0,
+        "dead_end_sprinklered_m": 20.0,
+        "two_way_unsprinklered_m": 30.0,
+        "two_way_sprinklered_m": 45.0
+      },
+      "Institutional": {
+        "dead_end_unsprinklered_m": 15.0,
+        "dead_end_sprinklered_m": 20.0,
+        "two_way_unsprinklered_m": 30.0,
+        "two_way_sprinklered_m": 45.0
+      },
+      "OtherResidential": {
+        "dead_end_unsprinklered_m": 15.0,
+        "dead_end_sprinklered_m": 20.0,
+        "two_way_unsprinklered_m": 30.0,
+        "two_way_sprinklered_m": 45.0
+      },
+      "Office": {
+        "dead_end_unsprinklered_m": 15.0,
+        "dead_end_sprinklered_m": 20.0,
+        "two_way_unsprinklered_m": 45.0,
+        "two_way_sprinklered_m": 60.0
+      },
+      "Shop": {
+        "dead_end_unsprinklered_m": 15.0,
+        "dead_end_sprinklered_m": 20.0,
+        "two_way_unsprinklered_m": 45.0,
+        "two_way_sprinklered_m": 60.0
+      },
+      "Factory": {
+        "dead_end_unsprinklered_m": 15.0,
+        "dead_end_sprinklered_m": 20.0,
+        "two_way_unsprinklered_m": 30.0,
+        "two_way_sprinklered_m": 45.0
+      },
+      "PlaceOfAssembly": {
+        "dead_end_unsprinklered_m": 15.0,
+        "dead_end_sprinklered_m": 20.0,
+        "two_way_unsprinklered_m": 45.0,
+        "two_way_sprinklered_m": 60.0
+      },
+      "StorageAndGeneral": {
+        "dead_end_unsprinklered_m": 15.0,
+        "dead_end_sprinklered_m": 20.0,
+        "two_way_unsprinklered_m": 30.0,
+        "two_way_sprinklered_m": 45.0
+      }
+    },
+    "compartment_citation": {
+      "statute": "Uniform Building By-Laws 1984 (2021 Amendment)",
+      "clause": "By-Law 136, Fifth Schedule & Ninth Schedule",
+      "edition": "P.U.(A) 425/2021"
+    },
+    "compartments": {
+      "SmallResidential": {
+        "max_floor_area_m2": 2000.0,
+        "min_fire_resistance_hours": 0.5
+      },
+      "Institutional": {
+        "max_floor_area_m2": 2000.0,
+        "min_fire_resistance_hours": 1.0
+      },
+      "OtherResidential": {
+        "max_floor_area_m2": 2000.0,
+        "min_fire_resistance_hours": 1.0
+      },
+      "Office": {
+        "max_floor_area_m2": 4000.0,
+        "min_fire_resistance_hours": 1.0
+      },
+      "Shop": {
+        "max_floor_area_m2": 2000.0,
+        "min_fire_resistance_hours": 2.0
+      },
+      "Factory": {
+        "max_floor_area_m2": 2000.0,
+        "min_fire_resistance_hours": 2.0
+      },
+      "PlaceOfAssembly": {
+        "max_floor_area_m2": 2000.0,
+        "min_fire_resistance_hours": 1.5
+      },
+      "StorageAndGeneral": {
+        "max_floor_area_m2": 1000.0,
+        "min_fire_resistance_hours": 2.0
+      }
+    },
+    "staircase_citation": {
+      "statute": "Uniform Building By-Laws 1984 (2021 Amendment)",
+      "clause": "By-Laws 166, 168 & Seventh Schedule",
+      "edition": "P.U.(A) 425/2021"
+    },
+    "staircases": {
+      "SmallResidential": {
+        "min_clear_width_mm": 900.0,
+        "min_exit_count": 1
+      },
+      "Institutional": {
+        "min_clear_width_mm": 1200.0,
+        "min_exit_count": 2
+      },
+      "OtherResidential": {
+        "min_clear_width_mm": 1100.0,
+        "min_exit_count": 2
+      },
+      "Office": {
+        "min_clear_width_mm": 1100.0,
+        "min_exit_count": 2
+      },
+      "Shop": {
+        "min_clear_width_mm": 1100.0,
+        "min_exit_count": 2
+      },
+      "Factory": {
+        "min_clear_width_mm": 1100.0,
+        "min_exit_count": 2
+      },
+      "PlaceOfAssembly": {
+        "min_clear_width_mm": 1200.0,
+        "min_exit_count": 2
+      },
+      "StorageAndGeneral": {
+        "min_clear_width_mm": 1100.0,
+        "min_exit_count": 2
+      }
+    },
+    "fire_lift": {
+      "citation": {
+        "statute": "Uniform Building By-Laws 1984 (2021 Amendment)",
+        "clause": "By-Law 243",
+        "edition": "P.U.(A) 425/2021"
+      },
+      "min_topmost_floor_m": 18.0
+    },
+    "dry_riser": {
+      "citation": {
+        "statute": "Uniform Building By-Laws 1984 (2021 Amendment)",
+        "clause": "By-Law 229",
+        "edition": "P.U.(A) 425/2021"
+      },
+      "min_topmost_floor_exclusive_m": 18.0,
+      "max_topmost_floor_inclusive_m": 30.0
+    },
+    "wet_riser": {
+      "citation": {
+        "statute": "Uniform Building By-Laws 1984 (2021 Amendment)",
+        "clause": "By-Law 230",
+        "edition": "P.U.(A) 425/2021"
+      },
+      "min_topmost_floor_m": 30.0
+    }
+  },
+  "accessibility": {
+    "ramp_citation": {
+      "statute": "Uniform Building By-Laws 1984 (2021 Amendment) / MS 1184:2014",
+      "clause": "By-Law 34A & MS 1184 Clause 7.2",
+      "edition": "P.U.(A) 425/2021 / MS 1184:2014"
+    },
+    "max_ramp_gradient_denominator": 12.0,
+    "door_citation": {
+      "statute": "Uniform Building By-Laws 1984 (2021 Amendment) / MS 1184:2014",
+      "clause": "By-Law 34A & MS 1184 Clause 8.2",
+      "edition": "P.U.(A) 425/2021 / MS 1184:2014"
+    },
+    "min_internal_door_clear_width_mm": 850.0,
+    "min_main_entrance_door_clear_width_mm": 900.0,
+    "corridor_citation": {
+      "statute": "Uniform Building By-Laws 1984 (2021 Amendment) / MS 1184:2014",
+      "clause": "By-Law 34A & MS 1184 Clause 6.1",
+      "edition": "P.U.(A) 425/2021 / MS 1184:2014"
+    },
+    "min_corridor_clear_width_mm": 1200.0,
+    "toilet_citation": {
+      "statute": "Uniform Building By-Laws 1984 (2021 Amendment) / MS 1184:2014",
+      "clause": "By-Law 34A & MS 1184 Clause 14.3",
+      "edition": "P.U.(A) 425/2021 / MS 1184:2014"
+    },
+    "min_accessible_toilet_turning_diameter_mm": 1500.0
+  },
+  "statutory_habitable": {
+    "lighting_citation": {
+      "statute": "Uniform Building By-Laws 1984 (2021 Amendment)",
+      "clause": "By-Law 39(1)",
+      "edition": "P.U.(A) 425/2021"
+    },
+    "min_natural_lighting_percent": 10.0,
+    "ventilation_citation": {
+      "statute": "Uniform Building By-Laws 1984 (2021 Amendment)",
+      "clause": "By-Law 39(1)",
+      "edition": "P.U.(A) 425/2021"
+    },
+    "min_natural_ventilation_percent": 5.0,
+    "ceiling_height_citation": {
+      "statute": "Uniform Building By-Laws 1984 (2021 Amendment)",
+      "clause": "By-Law 44",
+      "edition": "P.U.(A) 425/2021"
+    },
+    "min_ceiling_height_mm_by_purpose": {
+      "SmallResidential": 2500.0,
+      "Institutional": 3000.0,
+      "OtherResidential": 2500.0,
+      "Office": 2500.0,
+      "Shop": 3000.0,
+      "Factory": 3000.0,
+      "PlaceOfAssembly": 3000.0,
+      "StorageAndGeneral": 2500.0
+    }
+  },
+  "local_authority_overlays": {
+    "default": {
+      "authority_name": "Peninsular Local Authority (General UBBL)",
+      "manual_review_clauses": [
+        {
+          "rule_id": "PSP_UBBL_34A_ACCESSIBILITY",
+          "citation": {
+            "statute": "Uniform Building By-Laws 1984 (2021 Amendment) / MS 1184:2014",
+            "clause": "By-Law 34A(2)",
+            "edition": "P.U.(A) 425/2021"
+          },
+          "min_topmost_floor_m": null,
+          "purpose_groups": [],
+          "required": "PSP universal design & MS 1184:2014 site compliance sign-off",
+          "message": "Discretionary PBT review required for tactile ground surface indicators, accessible parking bays, and any By-Law 34A(2) exemption claims."
+        },
+        {
+          "rule_id": "PSP_BOMBA_FIRE_PLAN",
+          "citation": {
+            "statute": "Uniform Building By-Laws 1984 (2021 Amendment) / Fire Services Act 1988",
+            "clause": "By-Law 249 & Tenth Schedule",
+            "edition": "P.U.(A) 425/2021"
+          },
+          "min_topmost_floor_m": 18.0,
+          "purpose_groups": [],
+          "required": "BOMBA fire appliance accessway & active system endorsement",
+          "message": "Buildings exceeding 18.0 m require Jabatan Bomba dan Penyelamat Malaysia (BOMBA) review of fire appliance accessways, smoke control, and fire command centre layout."
+        }
+      ]
+    },
+    "dbkl": {
+      "authority_name": "Dewan Bandaraya Kuala Lumpur (DBKL)",
+      "manual_review_clauses": [
+        {
+          "rule_id": "PSP_DBKL_OSC_SETBACK",
+          "citation": {
+            "statute": "Federal Territory (Planning) Act 1982 / UBBL 1984 (WPKL)",
+            "clause": "DBKL OSC Building Plan Control & Plot Ratio Directive",
+            "edition": "WPKL Edition"
+          },
+          "min_topmost_floor_m": null,
+          "purpose_groups": [],
+          "required": "DBKL OSC setback, plinth area, and urban greening verification",
+          "message": "DBKL One Stop Centre (OSC) requires PSP verification of building line setbacks, plinth coverage, and pedestrian covered walkway continuity."
+        }
+      ]
+    },
+    "mbsa": {
+      "authority_name": "Majlis Bandaraya Shah Alam (MBSA)",
+      "manual_review_clauses": [
+        {
+          "rule_id": "PSP_MBSA_SPAH_GREEN",
+          "citation": {
+            "statute": "Uniform Building By-Laws (Selangor) (Amendment) 2012",
+            "clause": "By-Law 2 & 115 (SPAH Rainwater Harvesting)",
+            "edition": "Sel. P.U. 142/2012"
+          },
+          "min_topmost_floor_m": null,
+          "purpose_groups": [],
+          "required": "Selangor SPAH rainwater harvesting & green building checklist",
+          "message": "MBSA requires PSP confirmation of Rainwater Harvesting System (SPAH) sizing and MSMA 2nd Edition detention integration."
+        }
+      ]
+    },
+    "ppj": {
+      "authority_name": "Perbadanan Putrajaya (PPj)",
+      "manual_review_clauses": [
+        {
+          "rule_id": "PSP_PPJ_PUDG_CONTROL",
+          "citation": {
+            "statute": "Perbadanan Putrajaya Act 1995 / Putrajaya Urban Design Guidelines",
+            "clause": "PUDG Precinct Envelope & Architectural Control",
+            "edition": "PPj Edition"
+          },
+          "min_topmost_floor_m": null,
+          "purpose_groups": [],
+          "required": "PPj urban design & boundary transparency endorsement",
+          "message": "PPj requires PSP manual submission against Precinct Urban Design Guidelines for roofscape, boundary wall openness, and precinct facade harmony."
+        }
+      ]
+    }
+  }
+}

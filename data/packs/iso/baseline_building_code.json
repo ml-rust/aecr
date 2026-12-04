@@ -1,0 +1,254 @@
+{
+  "jurisdiction": "iso-baseline",
+  "pack_name": "ISO-Aligned Baseline Building Code Pack (ISO 21542 Accessibility, ISO 23932-1 Fire Safety, ISO 17772-1 Indoor Environment)",
+  "supported_authorities": [
+    "default"
+  ],
+  "fire_safety": {
+    "travel_distance_citation": {
+      "statute": "ISO 23932-1:2018 / International Fire Egress Baseline",
+      "clause": "Clause 7 (Means of Escape & Travel Distance Limits)",
+      "edition": "ISO 23932-1:2018"
+    },
+    "travel_distances": {
+      "SmallResidential": {
+        "dead_end_unsprinklered_m": 15.0,
+        "dead_end_sprinklered_m": 20.0,
+        "two_way_unsprinklered_m": 30.0,
+        "two_way_sprinklered_m": 45.0
+      },
+      "Institutional": {
+        "dead_end_unsprinklered_m": 15.0,
+        "dead_end_sprinklered_m": 20.0,
+        "two_way_unsprinklered_m": 30.0,
+        "two_way_sprinklered_m": 45.0
+      },
+      "OtherResidential": {
+        "dead_end_unsprinklered_m": 15.0,
+        "dead_end_sprinklered_m": 20.0,
+        "two_way_unsprinklered_m": 30.0,
+        "two_way_sprinklered_m": 45.0
+      },
+      "Office": {
+        "dead_end_unsprinklered_m": 15.0,
+        "dead_end_sprinklered_m": 20.0,
+        "two_way_unsprinklered_m": 45.0,
+        "two_way_sprinklered_m": 60.0
+      },
+      "Shop": {
+        "dead_end_unsprinklered_m": 15.0,
+        "dead_end_sprinklered_m": 20.0,
+        "two_way_unsprinklered_m": 45.0,
+        "two_way_sprinklered_m": 60.0
+      },
+      "Factory": {
+        "dead_end_unsprinklered_m": 15.0,
+        "dead_end_sprinklered_m": 20.0,
+        "two_way_unsprinklered_m": 30.0,
+        "two_way_sprinklered_m": 45.0
+      },
+      "PlaceOfAssembly": {
+        "dead_end_unsprinklered_m": 15.0,
+        "dead_end_sprinklered_m": 20.0,
+        "two_way_unsprinklered_m": 45.0,
+        "two_way_sprinklered_m": 60.0
+      },
+      "StorageAndGeneral": {
+        "dead_end_unsprinklered_m": 15.0,
+        "dead_end_sprinklered_m": 20.0,
+        "two_way_unsprinklered_m": 30.0,
+        "two_way_sprinklered_m": 45.0
+      }
+    },
+    "compartment_citation": {
+      "statute": "ISO 23932-1:2018 / International Fire Compartmentation Baseline",
+      "clause": "Clause 8 (Fire Compartmentation & Fire Resistance)",
+      "edition": "ISO 23932-1:2018"
+    },
+    "compartments": {
+      "SmallResidential": {
+        "max_floor_area_m2": 2000.0,
+        "min_fire_resistance_hours": 0.5
+      },
+      "Institutional": {
+        "max_floor_area_m2": 2000.0,
+        "min_fire_resistance_hours": 1.0
+      },
+      "OtherResidential": {
+        "max_floor_area_m2": 2000.0,
+        "min_fire_resistance_hours": 1.0
+      },
+      "Office": {
+        "max_floor_area_m2": 4000.0,
+        "min_fire_resistance_hours": 1.0
+      },
+      "Shop": {
+        "max_floor_area_m2": 2000.0,
+        "min_fire_resistance_hours": 2.0
+      },
+      "Factory": {
+        "max_floor_area_m2": 2000.0,
+        "min_fire_resistance_hours": 2.0
+      },
+      "PlaceOfAssembly": {
+        "max_floor_area_m2": 2000.0,
+        "min_fire_resistance_hours": 1.5
+      },
+      "StorageAndGeneral": {
+        "max_floor_area_m2": 1000.0,
+        "min_fire_resistance_hours": 2.0
+      }
+    },
+    "staircase_citation": {
+      "statute": "ISO 23932-1:2018 / International Exit Staircase Baseline",
+      "clause": "Clause 7.4 (Exit Staircase Width & Minimum Exits)",
+      "edition": "ISO 23932-1:2018"
+    },
+    "staircases": {
+      "SmallResidential": {
+        "min_clear_width_mm": 900.0,
+        "min_exit_count": 1
+      },
+      "Institutional": {
+        "min_clear_width_mm": 1200.0,
+        "min_exit_count": 2
+      },
+      "OtherResidential": {
+        "min_clear_width_mm": 1100.0,
+        "min_exit_count": 2
+      },
+      "Office": {
+        "min_clear_width_mm": 1100.0,
+        "min_exit_count": 2
+      },
+      "Shop": {
+        "min_clear_width_mm": 1100.0,
+        "min_exit_count": 2
+      },
+      "Factory": {
+        "min_clear_width_mm": 1100.0,
+        "min_exit_count": 2
+      },
+      "PlaceOfAssembly": {
+        "min_clear_width_mm": 1200.0,
+        "min_exit_count": 2
+      },
+      "StorageAndGeneral": {
+        "min_clear_width_mm": 1100.0,
+        "min_exit_count": 2
+      }
+    },
+    "fire_lift": {
+      "citation": {
+        "statute": "ISO 8100-1 / Fire Service Lift Baseline",
+        "clause": "Clause 5 (Firefighters Lift Height Trigger)",
+        "edition": "ISO 8100-1:2019"
+      },
+      "min_topmost_floor_m": 18.0
+    },
+    "dry_riser": {
+      "citation": {
+        "statute": "ISO 23932-1:2018 / Fire Service Rising Mains Baseline",
+        "clause": "Clause 9.2 (Dry Rising Main Height Band)",
+        "edition": "ISO 23932-1:2018"
+      },
+      "min_topmost_floor_exclusive_m": 18.0,
+      "max_topmost_floor_inclusive_m": 30.0
+    },
+    "wet_riser": {
+      "citation": {
+        "statute": "ISO 23932-1:2018 / Fire Service Rising Mains Baseline",
+        "clause": "Clause 9.3 (Wet Rising Main Height Trigger)",
+        "edition": "ISO 23932-1:2018"
+      },
+      "min_topmost_floor_m": 30.0
+    }
+  },
+  "accessibility": {
+    "ramp_citation": {
+      "statute": "ISO 21542:2021 (Accessibility and Usability of the Built Environment)",
+      "clause": "Clause 8.2 (Ramp Gradient)",
+      "edition": "ISO 21542:2021"
+    },
+    "max_ramp_gradient_denominator": 12.0,
+    "door_citation": {
+      "statute": "ISO 21542:2021 (Accessibility and Usability of the Built Environment)",
+      "clause": "Clause 18.1 (Clear Door Opening Width)",
+      "edition": "ISO 21542:2021"
+    },
+    "min_internal_door_clear_width_mm": 850.0,
+    "min_main_entrance_door_clear_width_mm": 900.0,
+    "corridor_citation": {
+      "statute": "ISO 21542:2021 (Accessibility and Usability of the Built Environment)",
+      "clause": "Clause 10.1 (Unobstructed Circulation Width)",
+      "edition": "ISO 21542:2021"
+    },
+    "min_corridor_clear_width_mm": 1200.0,
+    "toilet_citation": {
+      "statute": "ISO 21542:2021 (Accessibility and Usability of the Built Environment)",
+      "clause": "Clause 26.5 (Accessible Sanitary Turning Space)",
+      "edition": "ISO 21542:2021"
+    },
+    "min_accessible_toilet_turning_diameter_mm": 1500.0
+  },
+  "statutory_habitable": {
+    "lighting_citation": {
+      "statute": "ISO 17772-1:2017 (Indoor Environmental Quality)",
+      "clause": "Clause 6.4 (Natural Daylighting Proportion)",
+      "edition": "ISO 17772-1:2017"
+    },
+    "min_natural_lighting_percent": 10.0,
+    "ventilation_citation": {
+      "statute": "ISO 17772-1:2017 (Indoor Environmental Quality)",
+      "clause": "Clause 6.3 (Natural Ventilation Opening Area)",
+      "edition": "ISO 17772-1:2017"
+    },
+    "min_natural_ventilation_percent": 5.0,
+    "ceiling_height_citation": {
+      "statute": "ISO 17772-1:2017 / Habitable Ceiling Height Baseline",
+      "clause": "Clause 5 (Minimum Clear Room Height)",
+      "edition": "ISO 17772-1:2017"
+    },
+    "min_ceiling_height_mm_by_purpose": {
+      "SmallResidential": 2500.0,
+      "Institutional": 3000.0,
+      "OtherResidential": 2500.0,
+      "Office": 2500.0,
+      "Shop": 3000.0,
+      "Factory": 3000.0,
+      "PlaceOfAssembly": 3000.0,
+      "StorageAndGeneral": 2500.0
+    }
+  },
+  "local_authority_overlays": {
+    "default": {
+      "authority_name": "Default Authority (ISO Baseline)",
+      "manual_review_clauses": [
+        {
+          "rule_id": "REVIEW_ISO21542_SITE_ACCESS",
+          "citation": {
+            "statute": "ISO 21542:2021 (Accessibility and Usability of the Built Environment)",
+            "clause": "Clauses 5-26 (Site Access, Tactile Indicators & Signage)",
+            "edition": "ISO 21542:2021"
+          },
+          "min_topmost_floor_m": null,
+          "purpose_groups": [],
+          "required": "Authority review of accessible routes, tactile indicators, and accessible parking",
+          "message": "Confirm site-level accessible pathways, tactile ground surface indicators, and accessible parking bays against local adoption of ISO 21542:2021."
+        },
+        {
+          "rule_id": "REVIEW_FIRE_AUTHORITY_HIGH_RISE",
+          "citation": {
+            "statute": "ISO 23932-1:2018 (Fire Safety Engineering)",
+            "clause": "Clause 9 (Fire Service Intervention & Active Protection)",
+            "edition": "ISO 23932-1:2018"
+          },
+          "min_topmost_floor_m": 18.0,
+          "purpose_groups": [],
+          "required": "Fire authority endorsement for appliance accessways and active life-safety systems",
+          "message": "Buildings exceeding 18.0 m require local fire authority review of appliance accessways, smoke control, and fire command centre layout."
+        }
+      ]
+    }
+  }
+}
