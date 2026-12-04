@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 
-use aecr_codes::JurisdictionTrack;
-use aecr_cost::MalaysianState;
+use aecr_codes::JurisdictionId;
+use aecr_cost::RegionCode;
 use aecr_draw::SheetFormat;
 
 use crate::commands::{
@@ -11,6 +11,7 @@ use crate::commands::{
     cmd_validate,
 };
 use crate::error::CliError;
+use crate::project::DEFAULT_RATE_PACK;
 
 const DEFAULT_CONTAINER_CODE: &str = "PRJ1-ARC-ZZ-01-M3-A-0001";
 const DEFAULT_ACTOR: &str = "aecr-cli";
@@ -26,10 +27,12 @@ pub enum CliCommand {
         name: String,
         /// ISO 19650-2 7-field container identifier string.
         container_code: String,
-        /// Malaysian state or Federal Territory for rate scaling.
-        state: MalaysianState,
-        /// Malaysian statutory jurisdiction track.
-        jurisdiction: JurisdictionTrack,
+        /// Regional pricing code for rate scaling.
+        region: RegionCode,
+        /// Built-in rate pack identifier or JSON file path recorded on the project.
+        rate_pack: String,
+        /// Governing statutory jurisdiction identifier.
+        jurisdiction: JurisdictionId,
     },
     /// Inspect an `.ifc` STEP file or `.aecr` project file.
     Info {
@@ -47,23 +50,27 @@ pub enum CliCommand {
         /// Emit machine-readable JSON output when `true`.
         json: bool,
     },
-    /// Compile a deterministic Malaysian SMM2 / MyCESMM2 Bill of Quantities.
+    /// Compile a deterministic Bill of Quantities.
     Boq {
         /// Input `.aecr` project or `ElementInput` JSON array path.
         input_path: PathBuf,
-        /// Optional Malaysian state override for regional rate scaling.
-        state: Option<MalaysianState>,
+        /// Optional region code override for regional rate scaling.
+        region: Option<RegionCode>,
+        /// Optional built-in rate pack identifier or path to a JSON rate pack file.
+        rate_pack: Option<String>,
         /// Emit CSV when `true`, or JSON when `false`.
         format_csv: bool,
         /// Optional baseline `.aecr`, element JSON, or `BoqDocument` path for VO diffing.
         baseline_path: Option<PathBuf>,
     },
-    /// Evaluate Malaysian statutory compliance and optional ISO 19650 Shared promotion gate.
+    /// Evaluate statutory building-code compliance and optional ISO 19650 Shared promotion gate.
     Check {
         /// Input `BuildingComplianceInput` JSON file path.
         input_path: PathBuf,
-        /// Optional statutory jurisdiction track override.
-        jurisdiction_override: Option<JurisdictionTrack>,
+        /// Optional statutory jurisdiction identifier override.
+        jurisdiction_override: Option<JurisdictionId>,
+        /// Optional built-in rule pack identifier or path to a JSON rule pack file.
+        rule_pack: Option<String>,
         /// Evaluate ISO 19650 WIP-to-Shared promotion gate when `true`.
         promote_shared: bool,
     },
@@ -105,17 +112,20 @@ Usage:
   aecr <COMMAND> [OPTIONS]
 
 Commands:
-  init <OUT.aecr> [--name <NAME>] [--container <CODE>] [--state <STATE>] [--jurisdiction <TRACK>]
+  init <OUT.aecr> [--name <NAME>] [--container <CODE>] [--region <CODE>] [--rate-pack <ID>] [--jurisdiction <ID>]
   info <FILE.ifc|FILE.aecr> [--json]
   validate <MODEL.ifc> <SPEC.ids> [--json]
-  boq <PROJECT.aecr|ELEMENTS.json> [--state <STATE>] [--format csv|json] [--baseline <FILE>]
-  check <COMPLIANCE.json> [--jurisdiction <TRACK>] [--promote-shared]
+  boq <PROJECT.aecr|ELEMENTS.json> [--region <CODE>] [--rate-pack <ID|JSON>] [--format csv|json] [--baseline <FILE>]
+  check <COMPLIANCE.json> [--jurisdiction <ID>] [--rule-pack <ID|JSON>] [--promote-shared]
   draw <PROJECT.aecr> [--format svg|pdf|dxf-r12|dxf-r2000] --out <OUT_FILE>
   apply <PROJECT.aecr> (--commands <CMDS.json> | --ai-tool <CALL.json>) [--commit] [--actor <ID>]
 
 Options:
   -h, --help       Show help text
   -V, --version    Show version
+
+Defaults:
+  init --region DEFAULT --rate-pack iso/generic --jurisdiction iso-baseline
 "
 }
 
@@ -167,9 +177,17 @@ pub fn run_command(cmd: CliCommand) -> Result<CommandOutput, CliError> {
             out_path,
             name,
             container_code,
-            state,
+            region,
+            rate_pack,
             jurisdiction,
-        } => cmd_init(&out_path, &name, &container_code, state, jurisdiction),
+        } => cmd_init(
+            &out_path,
+            &name,
+            &container_code,
+            region,
+            &rate_pack,
+            jurisdiction,
+        ),
         CliCommand::Info { path, json } => cmd_info(&path, json),
         CliCommand::Validate {
             ifc_path,
@@ -178,15 +196,28 @@ pub fn run_command(cmd: CliCommand) -> Result<CommandOutput, CliError> {
         } => cmd_validate(&ifc_path, &ids_path, json),
         CliCommand::Boq {
             input_path,
-            state,
+            region,
+            rate_pack,
             format_csv,
             baseline_path,
-        } => cmd_boq(&input_path, state, format_csv, baseline_path.as_deref()),
+        } => cmd_boq(
+            &input_path,
+            region,
+            rate_pack.as_deref(),
+            format_csv,
+            baseline_path.as_deref(),
+        ),
         CliCommand::Check {
             input_path,
             jurisdiction_override,
+            rule_pack,
             promote_shared,
-        } => cmd_check(&input_path, jurisdiction_override, promote_shared),
+        } => cmd_check(
+            &input_path,
+            jurisdiction_override,
+            rule_pack.as_deref(),
+            promote_shared,
+        ),
         CliCommand::Draw {
             project_path,
             format,
@@ -220,8 +251,9 @@ fn parse_init(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, CliE
     let mut out_path: Option<PathBuf> = None;
     let mut name: Option<String> = None;
     let mut container_code = DEFAULT_CONTAINER_CODE.to_owned();
-    let mut state = MalaysianState::Selangor;
-    let mut jurisdiction = JurisdictionTrack::PeninsularUbbl;
+    let mut region = RegionCode::default_region();
+    let mut rate_pack = DEFAULT_RATE_PACK.to_owned();
+    let mut jurisdiction = JurisdictionId::iso_baseline();
     let mut positional_only = false;
 
     while let Some(arg) = iter.next() {
@@ -246,9 +278,13 @@ fn parse_init(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, CliE
                 "--container" => {
                     container_code = take_value(flag, inline, &mut iter)?;
                 }
-                "--state" => {
+                "--region" => {
                     let val = take_value(flag, inline, &mut iter)?;
-                    state = parse_malaysian_state(&val)?;
+                    region = parse_region(&val)?;
+                }
+                "--rate-pack" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    rate_pack = parse_pack_arg(flag, &val)?;
                 }
                 "--jurisdiction" => {
                     let val = take_value(flag, inline, &mut iter)?;
@@ -277,7 +313,8 @@ fn parse_init(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, CliE
         out_path,
         name,
         container_code,
-        state,
+        region,
+        rate_pack,
         jurisdiction,
     })
 }
@@ -375,7 +412,8 @@ fn parse_validate(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, 
 
 fn parse_boq(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
     let mut input_path: Option<PathBuf> = None;
-    let mut state: Option<MalaysianState> = None;
+    let mut region: Option<RegionCode> = None;
+    let mut rate_pack: Option<String> = None;
     let mut format_csv = false;
     let mut baseline_path: Option<PathBuf> = None;
     let mut positional_only = false;
@@ -391,9 +429,13 @@ fn parse_boq(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, CliEr
         if !positional_only && arg.starts_with('-') && arg != "-" {
             let (flag, inline) = split_flag(&arg);
             match flag {
-                "--state" => {
+                "--region" => {
                     let val = take_value(flag, inline, &mut iter)?;
-                    set_once(&mut state, parse_malaysian_state(&val)?, flag)?;
+                    set_once(&mut region, parse_region(&val)?, flag)?;
+                }
+                "--rate-pack" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    set_once(&mut rate_pack, parse_pack_arg(flag, &val)?, flag)?;
                 }
                 "--format" => {
                     let val = take_value(flag, inline, &mut iter)?;
@@ -415,7 +457,8 @@ fn parse_boq(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, CliEr
     })?;
     Ok(CliCommand::Boq {
         input_path,
-        state,
+        region,
+        rate_pack,
         format_csv,
         baseline_path,
     })
@@ -423,7 +466,8 @@ fn parse_boq(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, CliEr
 
 fn parse_check(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
     let mut input_path: Option<PathBuf> = None;
-    let mut jurisdiction_override: Option<JurisdictionTrack> = None;
+    let mut jurisdiction_override: Option<JurisdictionId> = None;
+    let mut rule_pack: Option<String> = None;
     let mut promote_shared = false;
     let mut positional_only = false;
 
@@ -442,6 +486,10 @@ fn parse_check(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, Cli
                     let val = take_value(flag, inline, &mut iter)?;
                     set_once(&mut jurisdiction_override, parse_jurisdiction(&val)?, flag)?;
                 }
+                "--rule-pack" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    set_once(&mut rule_pack, parse_pack_arg(flag, &val)?, flag)?;
+                }
                 "--promote-shared" => {
                     reject_inline_value(flag, inline)?;
                     promote_shared = true;
@@ -459,6 +507,7 @@ fn parse_check(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, Cli
     Ok(CliCommand::Check {
         input_path,
         jurisdiction_override,
+        rule_pack,
         promote_shared,
     })
 }
@@ -624,43 +673,20 @@ fn push_positional<T>(slot: &mut Option<T>, value: T, subcommand: &str) -> Resul
     Ok(())
 }
 
-fn parse_malaysian_state(raw: &str) -> Result<MalaysianState, CliError> {
-    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
-    match norm.as_str() {
-        "johor" => Ok(MalaysianState::Johor),
-        "kedah" => Ok(MalaysianState::Kedah),
-        "kelantan" => Ok(MalaysianState::Kelantan),
-        "melaka" | "malacca" => Ok(MalaysianState::Melaka),
-        "negeri_sembilan" => Ok(MalaysianState::NegeriSembilan),
-        "pahang" => Ok(MalaysianState::Pahang),
-        "perak" => Ok(MalaysianState::Perak),
-        "perlis" => Ok(MalaysianState::Perlis),
-        "pulau_pinang" | "penang" => Ok(MalaysianState::PulauPinang),
-        "sabah" => Ok(MalaysianState::Sabah),
-        "sarawak" => Ok(MalaysianState::Sarawak),
-        "selangor" => Ok(MalaysianState::Selangor),
-        "terengganu" => Ok(MalaysianState::Terengganu),
-        "wp_kuala_lumpur" | "kuala_lumpur" | "kl" => Ok(MalaysianState::WpKualaLumpur),
-        "wp_labuan" | "labuan" => Ok(MalaysianState::WpLabuan),
-        "wp_putrajaya" | "putrajaya" => Ok(MalaysianState::WpPutrajaya),
-        _ => Err(CliError::Usage(format!("unknown Malaysian state '{raw}'"))),
-    }
+fn parse_region(raw: &str) -> Result<RegionCode, CliError> {
+    Ok(RegionCode::new(raw)?)
 }
 
-fn parse_jurisdiction(raw: &str) -> Result<JurisdictionTrack, CliError> {
-    let norm = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
-    match norm.as_str() {
-        "peninsular_ubbl" | "peninsularubbl" | "peninsular" | "ubbl" => {
-            Ok(JurisdictionTrack::PeninsularUbbl)
-        }
-        "sarawak_sbo" | "sarawaksbo" | "sarawak" | "sbo" => Ok(JurisdictionTrack::SarawakSbo),
-        "sabah_by_laws" | "sabahbylaws" | "sabah_bylaws" | "sabah" => {
-            Ok(JurisdictionTrack::SabahByLaws)
-        }
-        _ => Err(CliError::Usage(format!(
-            "unknown jurisdiction track '{raw}'"
-        ))),
+fn parse_jurisdiction(raw: &str) -> Result<JurisdictionId, CliError> {
+    Ok(JurisdictionId::parse(raw.trim())?)
+}
+
+fn parse_pack_arg(flag: &str, raw: &str) -> Result<String, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::Usage(format!("flag '{flag}' must not be empty")));
     }
+    Ok(trimmed.to_owned())
 }
 
 fn parse_boq_format(raw: &str) -> Result<bool, CliError> {
@@ -693,17 +719,18 @@ mod tests {
 
     use aecr_ai::AiToolCall;
     use aecr_codes::{
-        BuildingComplianceInput, JurisdictionTrack, LocalAuthorityOverlay, PurposeGroup,
-        StaircaseInput,
+        AuthorityId, BuildingComplianceInput, ClauseCitation, JurisdictionId, LocalOverlayRule,
+        ManualReviewClause, PurposeGroup, StaircaseInput, StatutoryRulePack,
     };
-    use aecr_cost::MalaysianState;
+    use aecr_cost::{BoqDocument, CurrencyCode, RegionCode};
     use aecr_draw::SheetFormat;
     use aecr_pig::{Command, ContentHash, ElementGuid, NodeId, NodeKind, NodePayload, PigNode};
     use serde_json::Value;
 
-    use super::{CliCommand, parse_args, run_command};
+    use super::{CliCommand, help_text, parse_args, run_command};
     use crate::commands::ExitCode;
     use crate::error::CliError;
+    use crate::project::DEFAULT_RATE_PACK;
 
     static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -740,12 +767,73 @@ mod tests {
         parse_args(items.iter().map(|s| (*s).to_owned()))
     }
 
+    fn base_compliance_input(
+        project_name: &str,
+        jurisdiction: JurisdictionId,
+        local_authority: AuthorityId,
+        stair_width_mm: f64,
+    ) -> BuildingComplianceInput {
+        BuildingComplianceInput {
+            project_name: project_name.to_owned(),
+            jurisdiction,
+            local_authority,
+            purpose_group: PurposeGroup::Office,
+            topmost_occupied_floor_m: 12.0,
+            sprinklered: false,
+            has_fire_lift: false,
+            has_dry_riser: false,
+            has_wet_riser: false,
+            compartments: Vec::new(),
+            escape_routes: Vec::new(),
+            staircases: vec![
+                StaircaseInput {
+                    element_id: "ST-1".to_owned(),
+                    node_id: None,
+                    global_id: None,
+                    clear_width_mm: stair_width_mm,
+                },
+                StaircaseInput {
+                    element_id: "ST-2".to_owned(),
+                    node_id: None,
+                    global_id: None,
+                    clear_width_mm: stair_width_mm,
+                },
+            ],
+            doors: Vec::new(),
+            corridors: Vec::new(),
+            ramps: Vec::new(),
+            accessible_toilets: Vec::new(),
+            habitable_rooms: Vec::new(),
+        }
+    }
+
     #[test]
     fn parses_all_subcommands_help_version_and_rejects_invalid_flags() -> Result<(), CliError> {
+        let help = help_text();
+        assert!(help.contains("--region"));
+        assert!(help.contains("--rate-pack"));
+        assert!(help.contains("--rule-pack"));
+        assert!(help.contains("--jurisdiction"));
+        assert!(help.contains("DEFAULT"));
+        assert!(help.contains("iso/generic"));
+        assert!(help.contains("iso-baseline"));
+
         assert_eq!(parse(&["--help"])?, CliCommand::Help);
         assert_eq!(parse(&["-h"])?, CliCommand::Help);
         assert_eq!(parse(&["--version"])?, CliCommand::Version);
         assert_eq!(parse(&["-V"])?, CliCommand::Version);
+
+        assert_eq!(
+            parse(&["init", "default.aecr"])?,
+            CliCommand::Init {
+                out_path: PathBuf::from("default.aecr"),
+                name: "default".to_owned(),
+                container_code: "PRJ1-ARC-ZZ-01-M3-A-0001".to_owned(),
+                region: RegionCode::default_region(),
+                rate_pack: DEFAULT_RATE_PACK.to_owned(),
+                jurisdiction: JurisdictionId::iso_baseline(),
+            }
+        );
 
         assert_eq!(
             parse(&[
@@ -755,17 +843,20 @@ mod tests {
                 "Demo Tower",
                 "--container",
                 "PRJ1-ARC-ZZ-01-M3-A-0001",
-                "--state",
-                "sarawak",
+                "--region",
+                "my-13",
+                "--rate-pack",
+                "my/jkr-building",
                 "--jurisdiction",
-                "sarawak-sbo",
+                "my-sarawak-sbo",
             ])?,
             CliCommand::Init {
                 out_path: PathBuf::from("demo.aecr"),
                 name: "Demo Tower".to_owned(),
                 container_code: "PRJ1-ARC-ZZ-01-M3-A-0001".to_owned(),
-                state: MalaysianState::Sarawak,
-                jurisdiction: JurisdictionTrack::SarawakSbo,
+                region: RegionCode::new("MY-13")?,
+                rate_pack: "my/jkr-building".to_owned(),
+                jurisdiction: JurisdictionId::new("my-sarawak-sbo")?,
             }
         );
 
@@ -790,8 +881,10 @@ mod tests {
             parse(&[
                 "boq",
                 "demo.aecr",
-                "--state",
-                "wp-kuala-lumpur",
+                "--region",
+                "us-ca",
+                "--rate-pack",
+                "custom_rates.json",
                 "--format",
                 "csv",
                 "--baseline",
@@ -799,7 +892,8 @@ mod tests {
             ])?,
             CliCommand::Boq {
                 input_path: PathBuf::from("demo.aecr"),
-                state: Some(MalaysianState::WpKualaLumpur),
+                region: Some(RegionCode::new("US-CA")?),
+                rate_pack: Some("custom_rates.json".to_owned()),
                 format_csv: true,
                 baseline_path: Some(PathBuf::from("base.aecr")),
             }
@@ -810,12 +904,15 @@ mod tests {
                 "check",
                 "building.json",
                 "--jurisdiction",
-                "sabah",
+                "my-peninsular-ubbl",
+                "--rule-pack",
+                "custom_rules.json",
                 "--promote-shared",
             ])?,
             CliCommand::Check {
                 input_path: PathBuf::from("building.json"),
-                jurisdiction_override: Some(JurisdictionTrack::SabahByLaws),
+                jurisdiction_override: Some(JurisdictionId::new("my-peninsular-ubbl")?),
+                rule_pack: Some("custom_rules.json".to_owned()),
                 promote_shared: true,
             }
         );
@@ -862,11 +959,31 @@ mod tests {
             Err(CliError::Usage(_))
         ));
         assert!(matches!(
+            parse(&["init", "a.aecr", "--region", "x"]),
+            Err(CliError::Cost(_))
+        ));
+        assert!(matches!(
+            parse(&["init", "a.aecr", "--jurisdiction", "Bad-Upper"]),
+            Err(CliError::Code(_))
+        ));
+        assert!(matches!(
+            parse(&["init", "a.aecr", "--rate-pack", "   "]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
             parse(&["info", "a.aecr", "--json=yes"]),
             Err(CliError::Usage(_))
         ));
         assert!(matches!(
             parse(&["boq", "a.aecr", "--format", "xml"]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            parse(&["boq", "a.aecr", "--rate-pack", ""]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            parse(&["check", "b.json", "--rule-pack", ""]),
             Err(CliError::Usage(_))
         ));
         assert!(matches!(
@@ -896,6 +1013,7 @@ mod tests {
         let tmp = TempTestDir::create("e2e")?;
         let project_path = tmp.path().join("project.aecr");
         let tool_path = tmp.path().join("add_box_tool.json");
+        let query_tool_path = tmp.path().join("query_tool.json");
         let svg_path = tmp.path().join("plan.svg");
         let pdf_path = tmp.path().join("plan.pdf");
         let ifc_path = tmp.path().join("minimal.ifc");
@@ -903,12 +1021,13 @@ mod tests {
 
         let proj_str = project_path.to_string_lossy().into_owned();
         let tool_str = tool_path.to_string_lossy().into_owned();
+        let query_tool_str = query_tool_path.to_string_lossy().into_owned();
         let svg_str = svg_path.to_string_lossy().into_owned();
         let pdf_str = pdf_path.to_string_lossy().into_owned();
         let ifc_str = ifc_path.to_string_lossy().into_owned();
         let ids_str = ids_path.to_string_lossy().into_owned();
 
-        // 1. init creates .aecr project
+        // 1. init creates .aecr project with neutral global defaults (DEFAULT, iso/generic, iso-baseline)
         let init_out = run_command(parse(&[
             "init",
             &proj_str,
@@ -916,10 +1035,6 @@ mod tests {
             "CLI E2E Tower",
             "--container",
             "PRJ1-ARC-ZZ-01-M3-A-0001",
-            "--state",
-            "selangor",
-            "--jurisdiction",
-            "peninsular-ubbl",
         ])?)?;
         assert_eq!(init_out.exit_code, ExitCode::Success.as_u8());
         assert!(project_path.exists());
@@ -960,6 +1075,12 @@ mod tests {
                 .map(Vec::len),
             Some(1)
         );
+        assert_eq!(
+            dry_json
+                .pointer("/preview/estimated_cost_delta_minor")
+                .and_then(Value::as_i64),
+            Some(58_000)
+        );
         assert_eq!(std::fs::read(&project_path)?, initial_bytes);
 
         let commit_out = run_command(parse(&[
@@ -979,17 +1100,64 @@ mod tests {
         );
         assert_ne!(std::fs::read(&project_path)?, initial_bytes);
 
-        // 3. info reads back the updated .aecr file with node_count == 1
+        // Read-only AI tools query global iso/generic rates and iso-baseline code thresholds
+        let rate_query = AiToolCall::QueryCostRate {
+            rate_code: "ISO-CONC-C25".to_owned(),
+            region: RegionCode::default_region(),
+        };
+        std::fs::write(&query_tool_path, serde_json::to_string_pretty(&rate_query)?)?;
+        let rate_out = run_command(parse(&["apply", &proj_str, "--ai-tool", &query_tool_str])?)?;
+        assert_eq!(rate_out.exit_code, ExitCode::Success.as_u8());
+        let rate_json: Value = serde_json::from_str(&rate_out.stdout)?;
+        assert_eq!(
+            rate_json.get("tool").and_then(Value::as_str),
+            Some("query_cost_rate")
+        );
+
+        let code_query = AiToolCall::QueryCodeThresholds {
+            jurisdiction: JurisdictionId::iso_baseline(),
+            purpose_group: PurposeGroup::Office,
+        };
+        std::fs::write(&query_tool_path, serde_json::to_string_pretty(&code_query)?)?;
+        let code_out = run_command(parse(&["apply", &proj_str, "--ai-tool", &query_tool_str])?)?;
+        assert_eq!(code_out.exit_code, ExitCode::Success.as_u8());
+        let code_json: Value = serde_json::from_str(&code_out.stdout)?;
+        assert_eq!(
+            code_json.get("tool").and_then(Value::as_str),
+            Some("query_code_thresholds")
+        );
+
+        // 3. info reads back the updated .aecr file with global defaults and node_count == 1
         let info_out = run_command(parse(&["info", &proj_str, "--json"])?)?;
         assert_eq!(info_out.exit_code, ExitCode::Success.as_u8());
         let info_json: Value = serde_json::from_str(&info_out.stdout)?;
         assert_eq!(info_json.get("node_count").and_then(Value::as_u64), Some(1));
+        assert_eq!(
+            info_json.get("region").and_then(Value::as_str),
+            Some("DEFAULT")
+        );
+        assert_eq!(
+            info_json.get("rate_pack").and_then(Value::as_str),
+            Some("iso/generic")
+        );
+        assert_eq!(
+            info_json.get("jurisdiction").and_then(Value::as_str),
+            Some("iso-baseline")
+        );
 
-        // 4. boq --format csv compiles deterministic MYR BOQ from the .aecr project
-        let boq_out = run_command(parse(&["boq", &proj_str, "--format", "csv"])?)?;
-        assert_eq!(boq_out.exit_code, ExitCode::Success.as_u8());
-        assert!(boq_out.stdout.contains("JKR-CONC-G25"));
-        assert!(boq_out.stdout.contains("MYR 1380.00"));
+        // 4. boq compiles deterministic USD BOQ from the .aecr project
+        let boq_csv = run_command(parse(&["boq", &proj_str, "--format", "csv"])?)?;
+        assert_eq!(boq_csv.exit_code, ExitCode::Success.as_u8());
+        assert!(boq_csv.stdout.contains("ISO-CONC-C25"));
+        assert!(boq_csv.stdout.contains(",145.00,580.00,USD,"));
+
+        let boq_json = run_command(parse(&["boq", &proj_str, "--format", "json"])?)?;
+        assert_eq!(boq_json.exit_code, ExitCode::Success.as_u8());
+        let doc: BoqDocument = serde_json::from_str(&boq_json.stdout)?;
+        assert_eq!(doc.currency, CurrencyCode::usd());
+        assert_eq!(doc.region, RegionCode::default_region());
+        assert_eq!(doc.total_minor, 58_000);
+        assert_eq!(doc.total_formatted(), "580.00");
 
         // 5. draw --format svg and --format pdf write valid SVG and %PDF-1.4 files
         let svg_out = run_command(parse(&[
@@ -998,6 +1166,8 @@ mod tests {
         assert_eq!(svg_out.exit_code, ExitCode::Success.as_u8());
         let svg_text = std::fs::read_to_string(&svg_path)?;
         assert!(svg_text.contains("<svg"));
+        assert!(svg_text.contains("iso-baseline"));
+        assert!(svg_text.contains("DEFAULT"));
 
         let pdf_out = run_command(parse(&[
             "draw", &proj_str, "--format", "pdf", "--out", &pdf_str,
@@ -1103,7 +1273,8 @@ mod tests {
         ])?)?;
         assert_eq!(vo_out.exit_code, ExitCode::Success.as_u8());
         assert!(vo_out.stdout.contains("added"));
-        assert!(vo_out.stdout.contains("JKR-CONC-G25"));
+        assert!(vo_out.stdout.contains("ISO-CONC-C25"));
+        assert!(vo_out.stdout.contains(",145.00,USD"));
 
         let dxf_out = run_command(parse(&[
             "draw", &rev_str, "--format", "dxf-r12", "--out", &dxf_str,
@@ -1112,38 +1283,12 @@ mod tests {
         let dxf_text = std::fs::read_to_string(&dxf_path)?;
         assert!(dxf_text.contains("AC1009"));
 
-        let pass_input = BuildingComplianceInput {
-            project_name: "Check Tower".to_owned(),
-            jurisdiction: JurisdictionTrack::PeninsularUbbl,
-            local_authority: LocalAuthorityOverlay::Default,
-            purpose_group: PurposeGroup::Office,
-            topmost_occupied_floor_m: 12.0,
-            sprinklered: false,
-            has_fire_lift: false,
-            has_dry_riser: false,
-            has_wet_riser: false,
-            compartments: Vec::new(),
-            escape_routes: Vec::new(),
-            staircases: vec![
-                StaircaseInput {
-                    element_id: "ST-1".to_owned(),
-                    node_id: None,
-                    global_id: None,
-                    clear_width_mm: 1150.0,
-                },
-                StaircaseInput {
-                    element_id: "ST-2".to_owned(),
-                    node_id: None,
-                    global_id: None,
-                    clear_width_mm: 1150.0,
-                },
-            ],
-            doors: Vec::new(),
-            corridors: Vec::new(),
-            ramps: Vec::new(),
-            accessible_toilets: Vec::new(),
-            habitable_rooms: Vec::new(),
-        };
+        let pass_input = base_compliance_input(
+            "Check Tower",
+            JurisdictionId::iso_baseline(),
+            AuthorityId::default_authority(),
+            1150.0,
+        );
         std::fs::write(&compliance_path, serde_json::to_string_pretty(&pass_input)?)?;
 
         let pass_out = run_command(parse(&["check", &comp_str, "--promote-shared"])?)?;
@@ -1169,6 +1314,211 @@ mod tests {
                 .and_then(Value::as_bool),
             Some(false)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn regional_and_custom_json_packs_work_across_boq_and_check() -> Result<(), CliError> {
+        let tmp = TempTestDir::create("packs")?;
+        let proj_path = tmp.path().join("regional.aecr");
+        let cmds_path = tmp.path().join("cmds.json");
+        let custom_rates_path = tmp.path().join("custom_rates.json");
+        let regional_check_path = tmp.path().join("regional_check.json");
+        let custom_rules_path = tmp.path().join("custom_rules.json");
+        let custom_check_path = tmp.path().join("custom_check.json");
+
+        let proj_str = proj_path.to_string_lossy().into_owned();
+        let cmds_str = cmds_path.to_string_lossy().into_owned();
+        let custom_rates_str = custom_rates_path.to_string_lossy().into_owned();
+        let regional_check_str = regional_check_path.to_string_lossy().into_owned();
+        let custom_rules_str = custom_rules_path.to_string_lossy().into_owned();
+        let custom_check_str = custom_check_path.to_string_lossy().into_owned();
+
+        // 1. Regional project init + BOQ using built-in my/jkr-building and region overrides
+        let init_out = run_command(parse(&[
+            "init",
+            &proj_str,
+            "--name",
+            "Regional Tower",
+            "--region",
+            "MY-10",
+            "--rate-pack",
+            "my/jkr-building",
+            "--jurisdiction",
+            "my-peninsular-ubbl",
+        ])?)?;
+        assert_eq!(init_out.exit_code, ExitCode::Success.as_u8());
+
+        let commands = vec![Command::UpsertNode {
+            node: PigNode {
+                id: NodeId(1),
+                guid: ElementGuid::from_seed(b"reg-slab-1"),
+                name: "slab-1".to_owned(),
+                kind: NodeKind::SolidFeature,
+                inputs: Vec::new(),
+                anchors: Vec::new(),
+                payload: NodePayload::BoxSolid {
+                    origin: [0.0, 0.0, 0.0],
+                    size: [5.0, 4.0, 0.2],
+                },
+                content_hash: ContentHash::ZERO,
+            },
+        }];
+        std::fs::write(&cmds_path, serde_json::to_string_pretty(&commands)?)?;
+        let _ = run_command(parse(&["apply", &proj_str, "--commands", &cmds_str])?)?;
+
+        let my10_out = run_command(parse(&["boq", &proj_str, "--format", "json"])?)?;
+        assert_eq!(my10_out.exit_code, ExitCode::Success.as_u8());
+        let my10_doc: BoqDocument = serde_json::from_str(&my10_out.stdout)?;
+        assert_eq!(my10_doc.currency, CurrencyCode::new("MYR")?);
+        assert_eq!(my10_doc.region, RegionCode::new("MY-10")?);
+        assert_eq!(my10_doc.total_minor, 138_000);
+        assert_eq!(my10_doc.total_formatted(), "1380.00");
+
+        let my13_csv = run_command(parse(&[
+            "boq", &proj_str, "--region", "MY-13", "--format", "csv",
+        ])?)?;
+        assert_eq!(my13_csv.exit_code, ExitCode::Success.as_u8());
+        assert!(my13_csv.stdout.contains("JKR-CONC-G25"));
+        assert!(my13_csv.stdout.contains(",414.00,1656.00,MYR,"));
+
+        // 2. BOQ loading a custom JSON rate pack from disk with custom region factor
+        let custom_rates_json = r#"{
+            "pack_id": "csi-custom-test",
+            "edition": "CSI Custom Test Edition",
+            "citation": "CSI MasterFormat",
+            "currency": "USD",
+            "region_factors_bps": {
+                "DEFAULT": 10000,
+                "US-CA": 11000
+            },
+            "items": [
+                {
+                    "code": "CSI-03-CONC",
+                    "standard": "CSI",
+                    "section": "concrete_work",
+                    "description": "Cast-in-place structural concrete",
+                    "unit": "m3",
+                    "base_rate_minor": 20000,
+                    "citation": "CSI 03 30 00"
+                }
+            ]
+        }"#;
+        std::fs::write(&custom_rates_path, custom_rates_json)?;
+
+        let custom_boq_out = run_command(parse(&[
+            "boq",
+            &proj_str,
+            "--rate-pack",
+            &custom_rates_str,
+            "--region",
+            "US-CA",
+            "--format",
+            "json",
+        ])?)?;
+        assert_eq!(custom_boq_out.exit_code, ExitCode::Success.as_u8());
+        let custom_doc: BoqDocument = serde_json::from_str(&custom_boq_out.stdout)?;
+        assert_eq!(custom_doc.region, RegionCode::new("US-CA")?);
+        assert_eq!(custom_doc.total_minor, 88_000);
+        assert_eq!(custom_doc.total_formatted(), "880.00");
+        assert_eq!(custom_doc.lines[0].rate_code, "CSI-03-CONC");
+
+        // 3. Statutory compliance check loading built-in regional pack my-peninsular-ubbl
+        let ubbl_input = base_compliance_input(
+            "Regional UBBL Tower",
+            JurisdictionId::new("my-peninsular-ubbl")?,
+            AuthorityId::new("dbkl")?,
+            1150.0,
+        );
+        std::fs::write(
+            &regional_check_path,
+            serde_json::to_string_pretty(&ubbl_input)?,
+        )?;
+        let ubbl_out = run_command(parse(&[
+            "check",
+            &regional_check_str,
+            "--rule-pack",
+            "my-peninsular-ubbl",
+        ])?)?;
+        assert_eq!(ubbl_out.exit_code, ExitCode::Success.as_u8());
+        assert!(ubbl_out.stdout.contains("my-peninsular-ubbl"));
+        assert!(ubbl_out.stdout.contains("PSP_DBKL_OSC_SETBACK"));
+        assert!(
+            ubbl_out
+                .stdout
+                .contains("Uniform Building By-Laws 1984 (2021 Amendment)")
+        );
+
+        // 4. Statutory compliance check loading a custom JSON rule pack file
+        let mut eu_pack = StatutoryRulePack::builtin("iso-baseline")?;
+        eu_pack.jurisdiction = JurisdictionId::new("eu-sample")?;
+        eu_pack.pack_name = "EU Sample Rule Pack".to_owned();
+        eu_pack
+            .supported_authorities
+            .push(AuthorityId::new("de-berlin")?);
+        if let Some(office_stair) = eu_pack
+            .fire_safety
+            .staircases
+            .get_mut(&PurposeGroup::Office)
+        {
+            office_stair.min_clear_width_mm = 1250.0;
+        }
+        eu_pack.local_authority_overlays.insert(
+            "de-berlin".to_owned(),
+            LocalOverlayRule {
+                authority_name: "Berlin Bauaufsicht".to_owned(),
+                manual_review_clauses: vec![ManualReviewClause {
+                    rule_id: "EU_BERLIN_SOLAR_ROOF".to_owned(),
+                    citation: ClauseCitation::new(
+                        "Berlin Building Directive",
+                        "Article 12",
+                        "2025 Edition",
+                    ),
+                    min_topmost_floor_m: None,
+                    purpose_groups: Vec::new(),
+                    required: "Municipal solar PV endorsement".to_owned(),
+                    message: "Verify solar PV allocation with Berlin Bauaufsicht.".to_owned(),
+                }],
+            },
+        );
+        std::fs::write(&custom_rules_path, serde_json::to_string_pretty(&eu_pack)?)?;
+
+        let eu_fail_input = base_compliance_input(
+            "EU Sample Building",
+            JurisdictionId::new("eu-sample")?,
+            AuthorityId::new("de-berlin")?,
+            1150.0,
+        );
+        std::fs::write(
+            &custom_check_path,
+            serde_json::to_string_pretty(&eu_fail_input)?,
+        )?;
+        let eu_fail_out = run_command(parse(&[
+            "check",
+            &custom_check_str,
+            "--rule-pack",
+            &custom_rules_str,
+        ])?)?;
+        assert_eq!(eu_fail_out.exit_code, ExitCode::CheckFailed.as_u8());
+        assert!(eu_fail_out.stdout.contains("FIRE_STAIRCASE_WIDTH"));
+        assert!(eu_fail_out.stdout.contains("EU_BERLIN_SOLAR_ROOF"));
+
+        let mut eu_pass_input = eu_fail_input;
+        eu_pass_input.staircases[0].clear_width_mm = 1300.0;
+        eu_pass_input.staircases[1].clear_width_mm = 1300.0;
+        std::fs::write(
+            &custom_check_path,
+            serde_json::to_string_pretty(&eu_pass_input)?,
+        )?;
+        let eu_pass_out = run_command(parse(&[
+            "check",
+            &custom_check_str,
+            "--jurisdiction",
+            "eu-sample",
+            "--rule-pack",
+            &custom_rules_str,
+        ])?)?;
+        assert_eq!(eu_pass_out.exit_code, ExitCode::Success.as_u8());
         Ok(())
     }
 }

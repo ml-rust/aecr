@@ -8,14 +8,18 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aecr_ai::{McpContext, McpRouter, SpatialDiffSession, parse_tool_call_json};
-use aecr_codes::{BuildingComplianceInput, ComplianceEngine, JurisdictionTrack, Severity};
+use aecr_codes::{
+    BuildingComplianceInput, CodeError, ComplianceEngine, JurisdictionId, Severity,
+    StatutoryRulePack,
+};
 use aecr_cost::{
-    BoqChangeKind, BoqCompiler, BoqDiff, BoqDocument, ElementInput, MalaysianState, RateBook,
-    WorkSection, diff_boq, format_myr_from_sen, from_pig_box_node, round_qty, to_csv, to_json,
+    BoqChangeKind, BoqCompiler, BoqDiff, BoqDocument, CostError, CurrencyCode, ElementInput,
+    MeasureUnit, MeasurementStandard, RateBook, RegionCode, WorkSection, diff_boq,
+    format_minor_units, from_pig_box_node, round_qty, to_csv, to_json,
 };
 use aecr_draw::{
-    DrawingScale, DrawingSheet, HatchPattern, PaperOrientation, PaperSize, SheetFormat,
-    SheetViewport, TitleBlockSpec,
+    DrawingLayer, DrawingScale, DrawingSheet, HatchPattern, PaperOrientation, PaperSize,
+    SheetFormat, SheetViewport, TitleBlockSpec,
 };
 use aecr_pig::{
     ActorId, CheckKind, Command, ContentHash, Diagnostic, DiagnosticSeverity, NodePayload,
@@ -31,7 +35,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::error::CliError;
-use crate::project::{ProjectFile, ensure_parent_dir};
+use crate::project::{DEFAULT_RATE_PACK, ProjectFile, ensure_parent_dir};
 
 /// Process exit codes emitted by `aecr` CLI subcommands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -67,21 +71,26 @@ pub fn cmd_init(
     out_path: &Path,
     name: &str,
     container_code: &str,
-    state: MalaysianState,
-    jurisdiction: JurisdictionTrack,
+    region: RegionCode,
+    rate_pack: &str,
+    jurisdiction: JurisdictionId,
 ) -> Result<CommandOutput, CliError> {
     if name.trim().is_empty() {
         return Err(CliError::Usage("project name must not be empty".to_owned()));
     }
     let container_id = ContainerId::parse(container_code)?;
-    let project = ProjectFile::new_default(name, container_id, state, jurisdiction);
+    jurisdiction.validate()?;
+    let trimmed_pack = rate_pack.trim();
+    let _ = load_rate_book(trimmed_pack)?;
+    let project = ProjectFile::new_default(name, container_id, region, trimmed_pack, jurisdiction);
     project.save(out_path)?;
 
     let stdout = format!(
-        "Initialized project '{}' ({}) [state: {}, jurisdiction: {}] at {}\n",
+        "Initialized project '{}' ({}) [region: {}, rate_pack: {}, jurisdiction: {}] at {}\n",
         project.name,
         project.container.id.canonical_code(),
-        project.state,
+        project.region,
+        project.rate_pack,
         project.jurisdiction,
         out_path.display()
     );
@@ -230,7 +239,8 @@ fn inspect_aecr_info(path: &Path, json: bool) -> Result<CommandOutput, CliError>
             "revision": revision,
             "root_hash": root_hash,
             "node_count": node_count,
-            "state": project.state,
+            "region": project.region,
+            "rate_pack": project.rate_pack,
             "jurisdiction": project.jurisdiction,
             "history_len": project.history.len(),
             "verification_count": project.verifications.len(),
@@ -244,8 +254,9 @@ fn inspect_aecr_info(path: &Path, json: bool) -> Result<CommandOutput, CliError>
         let _ = writeln!(out, "revision: {revision}");
         let _ = writeln!(out, "root_hash: {root_hash}");
         let _ = writeln!(out, "node_count: {node_count}");
+        let _ = writeln!(out, "region: {}", project.region);
+        let _ = writeln!(out, "rate_pack: {}", project.rate_pack);
         let _ = writeln!(out, "jurisdiction: {}", project.jurisdiction);
-        let _ = writeln!(out, "state: {}", project.state);
         let _ = writeln!(out, "verification_count: {}", project.verifications.len());
         out
     };
@@ -340,23 +351,31 @@ pub fn cmd_validate(
     Ok(CommandOutput { exit_code, stdout })
 }
 
-/// Compiles a deterministic Malaysian SMM2 / MyCESMM2 Bill of Quantities with optional VO diff.
+/// Compiles a deterministic Bill of Quantities with optional VO diff.
 pub fn cmd_boq(
     input_path: &Path,
-    state: Option<MalaysianState>,
+    region: Option<RegionCode>,
+    rate_pack: Option<&str>,
     format_csv: bool,
     baseline_path: Option<&Path>,
 ) -> Result<CommandOutput, CliError> {
-    let (project_name, resolved_state, elements) = load_boq_elements(input_path, state)?;
-    let rate_book = RateBook::default_malaysia_combined()?;
-    let compiler = BoqCompiler::new(rate_book, resolved_state);
-    let document = compiler.compile(&project_name, &elements)?;
+    let raw = std::fs::read_to_string(input_path)?;
+    let (document, rate_book) =
+        compile_boq_from_raw(input_path, &raw, region.as_ref(), rate_pack, None)?;
 
     let stdout = if let Some(base_path) = baseline_path {
-        let baseline_doc = load_baseline_boq(base_path, &compiler, state)?;
+        let baseline_doc = load_baseline_boq(base_path, &rate_book, region.as_ref(), rate_pack)?;
+        if baseline_doc.currency != document.currency {
+            return Err(CliError::Cost(CostError::InvalidRatePack {
+                reason: format!(
+                    "cannot diff BOQ documents with different currencies: '{}' vs '{}'",
+                    baseline_doc.currency, document.currency
+                ),
+            }));
+        }
         let diff = diff_boq(&baseline_doc, &document);
         if format_csv {
-            boq_diff_to_csv(&diff)?
+            boq_diff_to_csv(&diff, &document.currency)?
         } else {
             json_pretty_line(&diff)?
         }
@@ -372,72 +391,185 @@ pub fn cmd_boq(
     })
 }
 
-fn load_boq_elements(
+fn load_pack_spec<T, E>(
+    spec: &str,
+    builtin_ids: &[&str],
+    load_builtin: impl FnOnce(&str) -> Result<T, E>,
+    load_json: impl FnOnce(&str) -> Result<T, E>,
+    unknown_err: impl FnOnce(&str) -> CliError,
+) -> Result<T, CliError>
+where
+    CliError: From<E>,
+{
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::Usage(
+            "pack identifier or path must not be empty".to_owned(),
+        ));
+    }
+    if builtin_ids.contains(&trimmed) {
+        return Ok(load_builtin(trimmed)?);
+    }
+    let path = Path::new(trimmed);
+    if path.exists()
+        || trimmed.ends_with(".json")
+        || trimmed.starts_with('.')
+        || trimmed.starts_with('/')
+    {
+        let raw = std::fs::read_to_string(path)?;
+        return Ok(load_json(&raw)?);
+    }
+    Err(unknown_err(trimmed))
+}
+
+fn load_rate_book(spec: &str) -> Result<RateBook, CliError> {
+    load_pack_spec(
+        spec,
+        RateBook::builtin_pack_ids(),
+        RateBook::builtin_pack,
+        RateBook::from_json_str,
+        |id| {
+            CliError::Cost(CostError::InvalidRatePack {
+                reason: format!(
+                    "unknown built-in rate pack '{id}' and file not found (available: {})",
+                    RateBook::builtin_pack_ids().join(", ")
+                ),
+            })
+        },
+    )
+}
+
+fn load_rule_pack(spec: &str) -> Result<StatutoryRulePack, CliError> {
+    load_pack_spec(
+        spec,
+        StatutoryRulePack::builtin_ids(),
+        StatutoryRulePack::builtin,
+        StatutoryRulePack::from_json_str,
+        |id| {
+            CliError::Code(CodeError::UnsupportedJurisdiction(format!(
+                "unknown built-in statutory rule pack '{id}' and file not found (available: {})",
+                StatutoryRulePack::builtin_ids().join(", ")
+            )))
+        },
+    )
+}
+
+fn compile_boq_from_raw(
     path: &Path,
-    state_override: Option<MalaysianState>,
-) -> Result<(String, MalaysianState, Vec<ElementInput>), CliError> {
-    let raw = std::fs::read_to_string(path)?;
+    raw: &str,
+    region_override: Option<&RegionCode>,
+    rate_pack_override: Option<&str>,
+    fallback_book: Option<&RateBook>,
+) -> Result<(BoqDocument, RateBook), CliError> {
     let trimmed = raw.trim_start();
     if trimmed.starts_with('[') {
-        let elements: Vec<ElementInput> = serde_json::from_str(&raw)?;
+        let elements: Vec<ElementInput> = serde_json::from_str(raw)?;
         let fallback_name = path
             .file_stem()
             .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
             .unwrap_or("BOQ Project")
             .to_owned();
-        return Ok((
-            fallback_name,
-            state_override.unwrap_or(MalaysianState::Selangor),
-            elements,
-        ));
+        let target_region = region_override
+            .cloned()
+            .unwrap_or_else(RegionCode::default_region);
+        let rate_book = match (rate_pack_override, fallback_book) {
+            (Some(spec), _) => load_rate_book(spec)?,
+            (None, Some(book)) => book.clone(),
+            (None, None) => load_rate_book(DEFAULT_RATE_PACK)?,
+        };
+        let compiler = BoqCompiler::new(rate_book.clone(), target_region);
+        let document = compiler.compile(&fallback_name, &elements)?;
+        return Ok((document, rate_book));
     }
 
-    let project = ProjectFile::from_json_str(&raw)?;
-    let elements = extract_box_elements(project.snapshot.nodes.values())?;
-    let target_state = state_override.unwrap_or(project.state);
-    Ok((project.name, target_state, elements))
+    let project = ProjectFile::from_json_str(raw)?;
+    let target_region = region_override.cloned().unwrap_or(project.region);
+    let rate_book = match rate_pack_override {
+        Some(spec) => load_rate_book(spec)?,
+        None => load_rate_book(&project.rate_pack)?,
+    };
+    let elements = extract_box_elements(project.snapshot.nodes.values(), &rate_book)?;
+    let compiler = BoqCompiler::new(rate_book.clone(), target_region);
+    let document = compiler.compile(&project.name, &elements)?;
+    Ok((document, rate_book))
 }
 
 fn load_baseline_boq(
     path: &Path,
-    compiler: &BoqCompiler,
-    state_override: Option<MalaysianState>,
+    primary_book: &RateBook,
+    region_override: Option<&RegionCode>,
+    rate_pack_override: Option<&str>,
 ) -> Result<BoqDocument, CliError> {
     let raw = std::fs::read_to_string(path)?;
     if let Ok(doc) = serde_json::from_str::<BoqDocument>(&raw) {
         return Ok(doc);
     }
-
-    let (base_name, base_state, base_elements) = load_boq_elements(path, state_override)?;
-    if base_state == compiler.state() {
-        Ok(compiler.compile(&base_name, &base_elements)?)
-    } else {
-        let base_compiler = BoqCompiler::new(compiler.rate_book().clone(), base_state);
-        Ok(base_compiler.compile(&base_name, &base_elements)?)
-    }
+    let (doc, _) = compile_boq_from_raw(
+        path,
+        &raw,
+        region_override,
+        rate_pack_override,
+        Some(primary_book),
+    )?;
+    Ok(doc)
 }
 
 fn extract_box_elements<'a>(
     nodes: impl Iterator<Item = &'a PigNode>,
+    rate_book: &RateBook,
 ) -> Result<Vec<ElementInput>, CliError> {
-    let mut elements = Vec::new();
-    for node in nodes {
-        if matches!(node.payload, NodePayload::BoxSolid { .. }) {
-            elements.push(from_pig_box_node(
-                node,
-                "JKR-CONC-G25",
-                WorkSection::ConcreteWork,
-            )?);
-        }
+    let box_nodes: Vec<&PigNode> = nodes
+        .filter(|node| matches!(node.payload, NodePayload::BoxSolid { .. }))
+        .collect();
+    if box_nodes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (rate_code, work_section) = select_box_rate(rate_book)?;
+    let mut elements = Vec::with_capacity(box_nodes.len());
+    for node in box_nodes {
+        elements.push(from_pig_box_node(node, rate_code, work_section)?);
     }
     Ok(elements)
 }
 
-fn boq_diff_to_csv(diff: &BoqDiff) -> Result<String, CliError> {
+fn select_box_rate(book: &RateBook) -> Result<(&str, WorkSection), CliError> {
+    if book.get("ISO-CONC-C25").is_some() {
+        return Ok(("ISO-CONC-C25", WorkSection::ConcreteWork));
+    }
+    if book.get("JKR-CONC-G25").is_some() {
+        return Ok(("JKR-CONC-G25", WorkSection::ConcreteWork));
+    }
+    if let Some(item) = book.items.values().find(|item| {
+        !matches!(item.standard, MeasurementStandard::Civil)
+            && item.unit == MeasureUnit::M3
+            && item.section.eq_ignore_ascii_case("concrete_work")
+    }) {
+        return Ok((item.code.as_str(), WorkSection::ConcreteWork));
+    }
+    if let Some(item) = book.items.values().find(|item| {
+        !matches!(item.standard, MeasurementStandard::Civil) && item.unit == MeasureUnit::M3
+    }) {
+        return Ok((item.code.as_str(), WorkSection::ConcreteWork));
+    }
+    if let Some(item) = book.items.values().find(|item| {
+        !matches!(item.standard, MeasurementStandard::Civil) && item.unit == MeasureUnit::M2
+    }) {
+        return Ok((item.code.as_str(), WorkSection::BrickworkAndBlockwork));
+    }
+    Err(CliError::Cost(CostError::InvalidRatePack {
+        reason: format!(
+            "rate pack '{}' contains no building m3 or m2 rate item for BoxSolid takeoff",
+            book.pack_id
+        ),
+    }))
+}
+
+fn boq_diff_to_csv(diff: &BoqDiff, currency: &CurrencyCode) -> Result<String, CliError> {
     let mut out = String::from(
         "change,standard,section_label,rate_code,description,unit,baseline_qty,revised_qty,\
-         delta_qty,baseline_rate_myr,revised_rate_myr,baseline_amount_myr,revised_amount_myr,\
-         delta_amount_myr\n",
+         delta_qty,baseline_rate,revised_rate,baseline_amount,revised_amount,\
+         delta_amount,currency\n",
     );
     for item in &diff.items {
         let change_label = match item.change {
@@ -463,15 +595,32 @@ fn boq_diff_to_csv(diff: &BoqDiff) -> Result<String, CliError> {
         out.push(',');
         push_csv_qty(&mut out, item.delta_qty)?;
         out.push(',');
-        push_csv_field(&mut out, &format_myr_from_sen(item.baseline_rate_sen));
+        push_csv_field(
+            &mut out,
+            &format_minor_units(item.baseline_rate_minor, currency),
+        );
         out.push(',');
-        push_csv_field(&mut out, &format_myr_from_sen(item.revised_rate_sen));
+        push_csv_field(
+            &mut out,
+            &format_minor_units(item.revised_rate_minor, currency),
+        );
         out.push(',');
-        push_csv_field(&mut out, &format_myr_from_sen(item.baseline_amount_sen));
+        push_csv_field(
+            &mut out,
+            &format_minor_units(item.baseline_amount_minor, currency),
+        );
         out.push(',');
-        push_csv_field(&mut out, &format_myr_from_sen(item.revised_amount_sen));
+        push_csv_field(
+            &mut out,
+            &format_minor_units(item.revised_amount_minor, currency),
+        );
         out.push(',');
-        push_csv_field(&mut out, &format_myr_from_sen(item.delta_amount_sen));
+        push_csv_field(
+            &mut out,
+            &format_minor_units(item.delta_amount_minor, currency),
+        );
+        out.push(',');
+        push_csv_field(&mut out, currency.as_str());
         out.push('\n');
     }
     Ok(out)
@@ -503,19 +652,24 @@ fn push_csv_qty(out: &mut String, val: f64) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Evaluates Malaysian statutory compliance and optional ISO 19650 Shared promotion gating.
+/// Evaluates statutory building-code compliance and optional ISO 19650 Shared promotion gating.
 pub fn cmd_check(
     input_path: &Path,
-    jurisdiction_override: Option<JurisdictionTrack>,
+    jurisdiction_override: Option<JurisdictionId>,
+    rule_pack: Option<&str>,
     promote_shared: bool,
 ) -> Result<CommandOutput, CliError> {
     let raw = std::fs::read_to_string(input_path)?;
     let mut input: BuildingComplianceInput = serde_json::from_str(&raw)?;
-    if let Some(track) = jurisdiction_override {
-        input.jurisdiction = track;
+    if let Some(jurisdiction) = jurisdiction_override {
+        input.jurisdiction = jurisdiction;
     }
+    let pack = match rule_pack {
+        Some(spec) => load_rule_pack(spec)?,
+        None => StatutoryRulePack::builtin(input.jurisdiction.as_str())?,
+    };
 
-    let report = ComplianceEngine::evaluate(&input)?;
+    let report = ComplianceEngine::evaluate(&input, &pack)?;
     let exit_code = if report.summary.failed > 0 {
         ExitCode::CheckFailed.as_u8()
     } else {
@@ -616,11 +770,11 @@ pub fn cmd_draw(
         drawing_title: "PLAN SECTION".to_owned(),
         drawing_no: project.container.id.canonical_code(),
         revision: project.container.revision.clone(),
-        pbt_authority: project.jurisdiction.to_string(),
-        psp_name: "AECR CLI".to_owned(),
-        psp_reg_no: "-".to_owned(),
+        authority: project.jurisdiction.to_string(),
+        designer_name: "AECR CLI".to_owned(),
+        designer_reg_no: "-".to_owned(),
         date_iso: "2026-01-01".to_owned(),
-        client_name: project.state.to_string(),
+        client_name: project.region.to_string(),
         sheet_index: "1 OF 1".to_owned(),
     };
 
@@ -640,7 +794,7 @@ pub fn cmd_draw(
         sheet_origin_mm: [210.0, 175.0],
         default_hatch: HatchPattern::Diagonal45 { spacing_mm: 3.0 },
         hatch_by_solid: BTreeMap::new(),
-        layer_by_solid: BTreeMap::new(),
+        layer_by_solid: BTreeMap::<u32, DrawingLayer>::new(),
     });
 
     let evaluated = sheet.rebuild(&geometry.brep, &geometry.solids, Some(graph))?;
@@ -804,7 +958,7 @@ fn apply_ai_tool(
 
     let raw = std::fs::read_to_string(ai_tool_json_path)?;
     let call = parse_tool_call_json(&raw)?;
-    let rate_book = RateBook::default_malaysia_combined()?;
+    let rate_book = load_rate_book(&project.rate_pack)?;
     let mut pipeline = VerificationPipeline::new();
     for rec in &project.verifications {
         pipeline.register_check(rec.check, rec.tier);
@@ -826,7 +980,12 @@ fn apply_ai_tool(
                 call.tool_name().to_owned(),
             )));
         }
-        let ctx = McpContext::new(&bus, &pipeline, &rate_book, project.state);
+        let ctx = McpContext {
+            bus: &bus,
+            pipeline: &pipeline,
+            rate_book: &rate_book,
+            region: &project.region,
+        };
         let result = router.dispatch_read(&call, &ctx)?;
         return Ok(CommandOutput {
             exit_code: ExitCode::Success.as_u8(),
@@ -836,7 +995,12 @@ fn apply_ai_tool(
 
     let mut session = SpatialDiffSession::new();
     let group_id = {
-        let ctx = McpContext::new(&bus, &pipeline, &rate_book, project.state);
+        let ctx = McpContext {
+            bus: &bus,
+            pipeline: &pipeline,
+            rate_book: &rate_book,
+            region: &project.region,
+        };
         router.stage_proposal(call, &mut session, &ctx)?
     };
     let staged_preview = session

@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use aecr_codes::JurisdictionTrack;
-use aecr_cost::MalaysianState;
+use aecr_codes::JurisdictionId;
+use aecr_cost::{CostError, RegionCode};
 use aecr_pig::{
     CommandBus, CommandRecord, ContentHash, NodeId, PigError, PigGraph, PigNode, PigSnapshot,
     RevisionId, VerificationRecord,
@@ -14,15 +14,35 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CliError;
 
+/// Default built-in cost rate pack identifier recorded on new `.aecr` projects.
+pub const DEFAULT_RATE_PACK: &str = "iso/generic";
+
+fn default_region() -> RegionCode {
+    RegionCode::default_region()
+}
+
+fn default_rate_pack() -> String {
+    DEFAULT_RATE_PACK.to_owned()
+}
+
+fn default_jurisdiction() -> JurisdictionId {
+    JurisdictionId::iso_baseline()
+}
+
 /// Serialized `.aecr` project file combining CDE metadata, PIG state, history, and checks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectFile {
     /// Human-readable project display name.
     pub name: String,
-    /// Active Malaysian state or Federal Territory for JKR / MyCESMM2 cost scaling.
-    pub state: MalaysianState,
-    /// Governing Malaysian statutory building-law track.
-    pub jurisdiction: JurisdictionTrack,
+    /// Regional pricing code for cost rate scaling.
+    #[serde(default = "default_region")]
+    pub region: RegionCode,
+    /// Default cost rate pack identifier or path recorded on this project.
+    #[serde(default = "default_rate_pack")]
+    pub rate_pack: String,
+    /// Governing statutory building-code jurisdiction identifier.
+    #[serde(default = "default_jurisdiction")]
+    pub jurisdiction: JurisdictionId,
     /// ISO 19650 Common Data Environment container metadata.
     pub container: ContainerMetadata,
     /// Latest Parametric Intent Graph snapshot.
@@ -38,15 +58,17 @@ impl ProjectFile {
     pub fn new_default(
         name: impl Into<String>,
         container_id: ContainerId,
-        state: MalaysianState,
-        jurisdiction: JurisdictionTrack,
+        region: RegionCode,
+        rate_pack: impl Into<String>,
+        jurisdiction: JurisdictionId,
     ) -> Self {
         let snapshot = PigGraph::new().snapshot();
         let container =
             ContainerMetadata::new_wip(container_id, "P01.01", RevisionId::ZERO, ContentHash::ZERO);
         Self {
             name: name.into(),
-            state,
+            region,
+            rate_pack: rate_pack.into(),
             jurisdiction,
             container,
             snapshot,
@@ -66,6 +88,12 @@ impl ProjectFile {
         let project: Self = serde_json::from_str(raw)?;
         project.container.id.validate()?;
         project.container.validate_state_suitability()?;
+        project.jurisdiction.validate()?;
+        if project.rate_pack.trim().is_empty() {
+            return Err(CliError::Cost(CostError::InvalidRatePack {
+                reason: "project rate_pack must not be empty".to_owned(),
+            }));
+        }
         Ok(project)
     }
 
@@ -210,15 +238,15 @@ fn topo_order_snapshot(nodes: &BTreeMap<NodeId, PigNode>) -> Result<Vec<NodeId>,
 
 #[cfg(test)]
 mod tests {
-    use aecr_codes::JurisdictionTrack;
-    use aecr_cost::MalaysianState;
+    use aecr_codes::JurisdictionId;
+    use aecr_cost::RegionCode;
     use aecr_pig::{
         ActorId, Command, ContentHash, ElementGuid, NodeId, NodeKind, NodePayload, PigNode,
         RevisionId,
     };
     use aecr_sync::ContainerId;
 
-    use super::ProjectFile;
+    use super::{DEFAULT_RATE_PACK, ProjectFile};
     use crate::error::CliError;
 
     #[test]
@@ -227,8 +255,9 @@ mod tests {
         let mut project = ProjectFile::new_default(
             "Project Replay",
             container_id,
-            MalaysianState::Selangor,
-            JurisdictionTrack::PeninsularUbbl,
+            RegionCode::default_region(),
+            DEFAULT_RATE_PACK,
+            JurisdictionId::iso_baseline(),
         );
         let mut bus = project.to_command_bus()?;
         assert_eq!(bus.graph().revision(), RevisionId::ZERO);
@@ -257,10 +286,59 @@ mod tests {
         assert_eq!(project.history.len(), 1);
 
         let json = serde_json::to_string_pretty(&project)?;
-        let decoded: ProjectFile = serde_json::from_str(&json)?;
+        let decoded = ProjectFile::from_json_str(&json)?;
+        assert_eq!(decoded.region, RegionCode::default_region());
+        assert_eq!(decoded.rate_pack, "iso/generic");
+        assert_eq!(decoded.jurisdiction, JurisdictionId::iso_baseline());
         let replayed = decoded.to_command_bus()?;
         assert_eq!(replayed.graph().root_hash(), project.snapshot.root_hash);
         assert_eq!(replayed.history().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn project_file_supports_defaults_regional_packs_and_validation() -> Result<(), CliError> {
+        let container_id = ContainerId::parse("PRJ2-ARC-ZZ-01-M3-A-0002")?;
+        let regional = ProjectFile::new_default(
+            "Regional Project",
+            container_id,
+            RegionCode::new("MY-13")?,
+            "my/jkr-building",
+            JurisdictionId::new("my-peninsular-ubbl")?,
+        );
+        let regional_json = serde_json::to_string_pretty(&regional)?;
+        let decoded_regional = ProjectFile::from_json_str(&regional_json)?;
+        assert_eq!(decoded_regional.region, RegionCode::new("MY-13")?);
+        assert_eq!(decoded_regional.rate_pack, "my/jkr-building");
+        assert_eq!(
+            decoded_regional.jurisdiction,
+            JurisdictionId::new("my-peninsular-ubbl")?
+        );
+
+        let mut value: serde_json::Value = serde_json::from_str(&regional_json)?;
+        if let Some(obj) = value.as_object_mut() {
+            obj.remove("region");
+            obj.remove("rate_pack");
+            obj.remove("jurisdiction");
+        }
+        let defaulted = ProjectFile::from_json_str(&serde_json::to_string(&value)?)?;
+        assert_eq!(defaulted.region, RegionCode::default_region());
+        assert_eq!(defaulted.rate_pack, "iso/generic");
+        assert_eq!(defaulted.jurisdiction, JurisdictionId::iso_baseline());
+
+        let mut bad_pack = regional.clone();
+        bad_pack.rate_pack = "   ".to_owned();
+        assert!(matches!(
+            ProjectFile::from_json_str(&serde_json::to_string(&bad_pack)?),
+            Err(CliError::Cost(_))
+        ));
+
+        let mut bad_jurisdiction = regional;
+        bad_jurisdiction.jurisdiction = JurisdictionId("Bad-Upper".to_owned());
+        assert!(matches!(
+            ProjectFile::from_json_str(&serde_json::to_string(&bad_jurisdiction)?),
+            Err(CliError::Code(_))
+        ));
         Ok(())
     }
 }
