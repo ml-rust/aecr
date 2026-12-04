@@ -1,4 +1,4 @@
-//! Parametric flat, mono-pitch, and gable roofs on exact rational B-Rep solids with SMM2 takeoff.
+//! Parametric flat, mono-pitch, and gable roofs on exact rational B-Rep solids with quantity takeoff.
 
 use std::f64::consts::FRAC_PI_2;
 
@@ -66,7 +66,7 @@ pub struct RoofSpec {
     pub thickness_m: f64,
     /// Roof profile parameters (`Flat`, `MonoPitch`, or `Gable`).
     pub profile: RoofProfile,
-    /// SMM2 schedule rate code referencing the active rate book.
+    /// Schedule rate code referencing the active rate book.
     pub rate_code: String,
 }
 
@@ -201,7 +201,7 @@ impl RoofSpec {
         Ok((model, vec![solid]))
     }
 
-    /// Emits an SMM2 [`WorkSection::Roofing`] [`ElementInput`] measuring `sloped_area_m2` in `m2`.
+    /// Emits a [`WorkSection::Roofing`] [`ElementInput`] measuring `sloped_area_m2` in `m2`.
     pub fn to_cost_input(&self, node_id: Option<NodeId>) -> ElementInput {
         let dx = (self.max_xy[0] - self.min_xy[0] + 2.0 * self.overhang_m).max(0.0);
         let sloped = self.sloped_area_m2();
@@ -354,7 +354,7 @@ fn build_gable_solid(
 
 #[cfg(test)]
 mod tests {
-    use aecr_cost::{MeasureUnit, WorkSection, measure_smm2};
+    use aecr_cost::{MeasureUnit, MeasurementConfig, WorkSection, measure_building};
     use aecr_pig::{ElementGuid, NodeId};
 
     use super::{RoofEdge, RoofProfile, RoofSpec};
@@ -370,7 +370,7 @@ mod tests {
             overhang_m: 0.5,
             thickness_m: 0.15,
             profile,
-            rate_code: "JKR-ROOF-METAL".to_owned(),
+            rate_code: "ISO-ROOF-METAL".to_owned(),
         }
     }
 
@@ -430,7 +430,10 @@ mod tests {
             assert!((gable.sloped_area_m2() - expected_area).abs() < 1e-12);
             assert!((r_gable.volume - expected_area * 0.15).abs() < 1e-9);
 
-            let qty = measure_smm2(&gable.to_cost_input(Some(NodeId(50))))?;
+            let qty = measure_building(
+                &gable.to_cost_input(Some(NodeId(50))),
+                &MeasurementConfig::default(),
+            )?;
             assert_eq!(qty.work_section, WorkSection::Roofing);
             assert_eq!(qty.unit, MeasureUnit::M2);
             assert!((qty.net_qty - expected_area).abs() < 1e-5);

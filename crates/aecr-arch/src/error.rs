@@ -21,7 +21,7 @@ pub enum ArchError {
     #[error("statutory code error: {0}")]
     Code(#[from] aecr_codes::CodeError),
 
-    /// SMM2 quantity takeoff or rate book error.
+    /// Building quantity takeoff or rate book error.
     #[error("cost takeoff error: {0}")]
     Cost(#[from] aecr_cost::CostError),
 

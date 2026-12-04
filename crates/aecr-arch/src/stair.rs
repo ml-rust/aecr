@@ -1,4 +1,4 @@
-//! Stepped staircase flights, landings, exact B-Rep builders, and UBBL / MS 1184 checks.
+//! Stepped staircase flights, landings, exact B-Rep builders, and international stair geometry checks.
 
 use aecr_codes::{
     ClauseCitation, CodeError, ComplianceFinding, PurposeGroup, Severity, StatutoryRulePack,
@@ -13,18 +13,18 @@ use crate::geom::{make_planar_polyhedron, make_prism_at};
 const EPS: f64 = 1e-9;
 const MM_TO_M: f64 = 0.001;
 
-const UBBL_MAX_RISER_MM: f64 = 180.0;
-const UBBL_MIN_GOING_MM: f64 = 255.0;
-const UBBL_MIN_2R_PLUS_G_MM: f64 = 550.0;
-const UBBL_MAX_2R_PLUS_G_MM: f64 = 700.0;
-const UBBL_MIN_RISERS_PER_FLIGHT: u32 = 2;
-const UBBL_MAX_RISERS_PER_FLIGHT: u32 = 16;
-const UBBL_MAX_PITCH_DEG: f64 = 42.0;
+const MAX_RISER_MM: f64 = 180.0;
+const MIN_GOING_MM: f64 = 255.0;
+const MIN_2R_PLUS_G_MM: f64 = 550.0;
+const MAX_2R_PLUS_G_MM: f64 = 700.0;
+const MIN_RISERS_PER_FLIGHT: u32 = 2;
+const MAX_RISERS_PER_FLIGHT: u32 = 16;
+const MAX_PITCH_DEG: f64 = 42.0;
 
-const MS1184_MAX_RISER_MM: f64 = 150.0;
-const MS1184_MIN_GOING_MM: f64 = 300.0;
-const MS1184_MAX_NOSING_MM: f64 = 25.0;
-const MS1184_MIN_LANDING_MM: f64 = 1200.0;
+const ACCESSIBLE_MAX_RISER_MM: f64 = 150.0;
+const ACCESSIBLE_MIN_GOING_MM: f64 = 300.0;
+const ACCESSIBLE_MAX_NOSING_MM: f64 = 25.0;
+const ACCESSIBLE_MIN_LANDING_MM: f64 = 1200.0;
 
 /// Horizontal intermediate or terminal staircase landing slab.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -159,7 +159,7 @@ impl StairFlight {
     }
 }
 
-/// Complete multi-flight staircase specification with UBBL and MS 1184 compliance metadata.
+/// Complete multi-flight staircase specification with stair geometry and accessibility metadata.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StairSpec {
     /// Human-readable staircase identifier (for example, `"STAIR-CORE-01"`).
@@ -170,7 +170,7 @@ pub struct StairSpec {
     pub flights: Vec<StairFlight>,
     /// Intermediate and terminal staircase landings.
     pub landings: Vec<StairLanding>,
-    /// `true` when the stair serves an accessible route subject to MS 1184:2014 Clause 7.4.
+    /// `true` when the stair serves an accessible route subject to ISO 21542 accessibility rules.
     pub is_accessible_route: bool,
     /// `true` when risers are solid/closed (no open-riser gaps).
     pub has_closed_risers: bool,
@@ -223,8 +223,8 @@ impl StairSpec {
         Ok((model, solids))
     }
 
-    /// Evaluates staircase clear width against `pack`, UBBL By-Laws 106–110, and MS 1184:2014
-    /// Clause 7.4 (when `is_accessible_route` is `true`).
+    /// Evaluates staircase clear width against `pack`, baseline stair geometry limits, and
+    /// accessible stair geometry checks (when `is_accessible_route` is `true`).
     pub fn check_compliance(
         &self,
         purpose_group: PurposeGroup,
@@ -245,20 +245,24 @@ impl StairSpec {
             })?;
 
         let width_cite = pack.fire_safety.staircase_citation.clone();
-        let ubbl_cite = ClauseCitation::new(
+        let stair_cite = ClauseCitation::new(
             pack.fire_safety.staircase_citation.statute.clone(),
-            "By-Laws 106-110",
+            "Staircase Geometry (Riser, Going, Pitch & Landings)",
             pack.fire_safety.staircase_citation.edition.clone(),
         );
-        let ms1184_cite = ClauseCitation::new("MS 1184:2014", "Clause 7.4", "MS 1184:2014");
+        let accessible_cite = ClauseCitation::new(
+            pack.accessibility.corridor_citation.statute.clone(),
+            "Accessible Staircase Geometry & Handrails",
+            pack.accessibility.corridor_citation.edition.clone(),
+        );
 
         let mut findings = Vec::new();
         let mut max_flight_width_mm = 0.0_f64;
 
         let ctx = StairCheckCtx {
             width_cite: &width_cite,
-            ubbl_cite: &ubbl_cite,
-            ms1184_cite: &ms1184_cite,
+            stair_cite: &stair_cite,
+            accessible_cite: &accessible_cite,
             node_id,
             guid: &self.guid,
         };
@@ -380,8 +384,8 @@ fn build_landing_solid(
 
 struct StairCheckCtx<'a> {
     width_cite: &'a ClauseCitation,
-    ubbl_cite: &'a ClauseCitation,
-    ms1184_cite: &'a ClauseCitation,
+    stair_cite: &'a ClauseCitation,
+    accessible_cite: &'a ClauseCitation,
     node_id: Option<NodeId>,
     guid: &'a ElementGuid,
 }
@@ -444,45 +448,45 @@ fn evaluate_flight_compliance(
         },
     );
 
-    let riser_ok = flight.riser_height_mm <= UBBL_MAX_RISER_MM + EPS;
+    let riser_ok = flight.riser_height_mm <= MAX_RISER_MM + EPS;
     ctx.push(
         findings,
-        "UBBL_STAIR_RISER",
+        "STAIR_RISER",
         riser_ok,
-        ctx.ubbl_cite,
+        ctx.stair_cite,
         id,
         format!("{:.1} mm", flight.riser_height_mm),
-        format!("<= {UBBL_MAX_RISER_MM:.1} mm"),
+        format!("<= {MAX_RISER_MM:.1} mm"),
         if riser_ok {
             format!(
-                "Flight {id} riser {:.1} mm meets <= {UBBL_MAX_RISER_MM:.1} mm.",
+                "Flight {id} riser {:.1} mm meets <= {MAX_RISER_MM:.1} mm.",
                 flight.riser_height_mm
             )
         } else {
             format!(
-                "Flight {id} riser {:.1} mm exceeds {UBBL_MAX_RISER_MM:.1} mm.",
+                "Flight {id} riser {:.1} mm exceeds {MAX_RISER_MM:.1} mm.",
                 flight.riser_height_mm
             )
         },
     );
 
-    let going_ok = flight.tread_going_mm + EPS >= UBBL_MIN_GOING_MM;
+    let going_ok = flight.tread_going_mm + EPS >= MIN_GOING_MM;
     ctx.push(
         findings,
-        "UBBL_STAIR_GOING",
+        "STAIR_GOING",
         going_ok,
-        ctx.ubbl_cite,
+        ctx.stair_cite,
         id,
         format!("{:.1} mm", flight.tread_going_mm),
-        format!(">= {UBBL_MIN_GOING_MM:.1} mm"),
+        format!(">= {MIN_GOING_MM:.1} mm"),
         if going_ok {
             format!(
-                "Flight {id} going {:.1} mm meets >= {UBBL_MIN_GOING_MM:.1} mm.",
+                "Flight {id} going {:.1} mm meets >= {MIN_GOING_MM:.1} mm.",
                 flight.tread_going_mm
             )
         } else {
             format!(
-                "Flight {id} going {:.1} mm is below {UBBL_MIN_GOING_MM:.1} mm.",
+                "Flight {id} going {:.1} mm is below {MIN_GOING_MM:.1} mm.",
                 flight.tread_going_mm
             )
         },
@@ -490,15 +494,15 @@ fn evaluate_flight_compliance(
 
     let two_r_plus_g = 2.0 * flight.riser_height_mm + flight.tread_going_mm;
     let comfort_ok =
-        two_r_plus_g + EPS >= UBBL_MIN_2R_PLUS_G_MM && two_r_plus_g <= UBBL_MAX_2R_PLUS_G_MM + EPS;
+        two_r_plus_g + EPS >= MIN_2R_PLUS_G_MM && two_r_plus_g <= MAX_2R_PLUS_G_MM + EPS;
     ctx.push(
         findings,
-        "UBBL_STAIR_2R_PLUS_G",
+        "STAIR_2R_PLUS_G",
         comfort_ok,
-        ctx.ubbl_cite,
+        ctx.stair_cite,
         id,
         format!("{two_r_plus_g:.1} mm"),
-        format!("{UBBL_MIN_2R_PLUS_G_MM:.0}..={UBBL_MAX_2R_PLUS_G_MM:.0} mm"),
+        format!("{MIN_2R_PLUS_G_MM:.0}..={MAX_2R_PLUS_G_MM:.0} mm"),
         if comfort_ok {
             format!("Flight {id} 2R + G = {two_r_plus_g:.1} mm satisfies 550..=700 mm.")
         } else {
@@ -506,16 +510,15 @@ fn evaluate_flight_compliance(
         },
     );
 
-    let risers_ok =
-        (UBBL_MIN_RISERS_PER_FLIGHT..=UBBL_MAX_RISERS_PER_FLIGHT).contains(&flight.riser_count);
+    let risers_ok = (MIN_RISERS_PER_FLIGHT..=MAX_RISERS_PER_FLIGHT).contains(&flight.riser_count);
     ctx.push(
         findings,
-        "UBBL_STAIR_RISER_COUNT",
+        "STAIR_RISER_COUNT",
         risers_ok,
-        ctx.ubbl_cite,
+        ctx.stair_cite,
         id,
         format!("{} risers", flight.riser_count),
-        format!("{UBBL_MIN_RISERS_PER_FLIGHT}..={UBBL_MAX_RISERS_PER_FLIGHT} risers"),
+        format!("{MIN_RISERS_PER_FLIGHT}..={MAX_RISERS_PER_FLIGHT} risers"),
         if risers_ok {
             format!(
                 "Flight {id} riser count {} satisfies 2..=16.",
@@ -530,19 +533,19 @@ fn evaluate_flight_compliance(
     );
 
     let pitch_deg = flight.pitch_deg();
-    let pitch_ok = pitch_deg <= UBBL_MAX_PITCH_DEG + EPS;
+    let pitch_ok = pitch_deg <= MAX_PITCH_DEG + EPS;
     ctx.push(
         findings,
-        "UBBL_STAIR_PITCH",
+        "STAIR_PITCH",
         pitch_ok,
-        ctx.ubbl_cite,
+        ctx.stair_cite,
         id,
         format!("{pitch_deg:.2} deg"),
-        format!("<= {UBBL_MAX_PITCH_DEG:.1} deg"),
+        format!("<= {MAX_PITCH_DEG:.1} deg"),
         if pitch_ok {
-            format!("Flight {id} pitch {pitch_deg:.2} deg meets <= {UBBL_MAX_PITCH_DEG:.1} deg.")
+            format!("Flight {id} pitch {pitch_deg:.2} deg meets <= {MAX_PITCH_DEG:.1} deg.")
         } else {
-            format!("Flight {id} pitch {pitch_deg:.2} deg exceeds {UBBL_MAX_PITCH_DEG:.1} deg.")
+            format!("Flight {id} pitch {pitch_deg:.2} deg exceeds {MAX_PITCH_DEG:.1} deg.")
         },
     );
 
@@ -558,67 +561,67 @@ fn evaluate_accessible_flight_compliance(
 ) {
     let id = &flight.id;
 
-    let ms_riser_ok = flight.riser_height_mm <= MS1184_MAX_RISER_MM + EPS;
+    let acc_riser_ok = flight.riser_height_mm <= ACCESSIBLE_MAX_RISER_MM + EPS;
     ctx.push(
         findings,
-        "MS1184_STAIR_RISER",
-        ms_riser_ok,
-        ctx.ms1184_cite,
+        "ACCESSIBILITY_STAIR_RISER",
+        acc_riser_ok,
+        ctx.accessible_cite,
         id,
         format!("{:.1} mm", flight.riser_height_mm),
-        format!("<= {MS1184_MAX_RISER_MM:.1} mm"),
-        if ms_riser_ok {
+        format!("<= {ACCESSIBLE_MAX_RISER_MM:.1} mm"),
+        if acc_riser_ok {
             format!(
-                "Accessible flight {id} riser {:.1} mm meets <= {MS1184_MAX_RISER_MM:.1} mm.",
+                "Accessible flight {id} riser {:.1} mm meets <= {ACCESSIBLE_MAX_RISER_MM:.1} mm.",
                 flight.riser_height_mm
             )
         } else {
             format!(
-                "Accessible flight {id} riser {:.1} mm exceeds {MS1184_MAX_RISER_MM:.1} mm.",
+                "Accessible flight {id} riser {:.1} mm exceeds {ACCESSIBLE_MAX_RISER_MM:.1} mm.",
                 flight.riser_height_mm
             )
         },
     );
 
-    let ms_going_ok = flight.tread_going_mm + EPS >= MS1184_MIN_GOING_MM;
+    let acc_going_ok = flight.tread_going_mm + EPS >= ACCESSIBLE_MIN_GOING_MM;
     ctx.push(
         findings,
-        "MS1184_STAIR_GOING",
-        ms_going_ok,
-        ctx.ms1184_cite,
+        "ACCESSIBILITY_STAIR_GOING",
+        acc_going_ok,
+        ctx.accessible_cite,
         id,
         format!("{:.1} mm", flight.tread_going_mm),
-        format!(">= {MS1184_MIN_GOING_MM:.1} mm"),
-        if ms_going_ok {
+        format!(">= {ACCESSIBLE_MIN_GOING_MM:.1} mm"),
+        if acc_going_ok {
             format!(
-                "Accessible flight {id} going {:.1} mm meets >= {MS1184_MIN_GOING_MM:.1} mm.",
+                "Accessible flight {id} going {:.1} mm meets >= {ACCESSIBLE_MIN_GOING_MM:.1} mm.",
                 flight.tread_going_mm
             )
         } else {
             format!(
-                "Accessible flight {id} going {:.1} mm is below {MS1184_MIN_GOING_MM:.1} mm.",
+                "Accessible flight {id} going {:.1} mm is below {ACCESSIBLE_MIN_GOING_MM:.1} mm.",
                 flight.tread_going_mm
             )
         },
     );
 
-    let ms_nosing_ok = flight.nosing_mm <= MS1184_MAX_NOSING_MM + EPS;
+    let acc_nosing_ok = flight.nosing_mm <= ACCESSIBLE_MAX_NOSING_MM + EPS;
     ctx.push(
         findings,
-        "MS1184_STAIR_NOSING",
-        ms_nosing_ok,
-        ctx.ms1184_cite,
+        "ACCESSIBILITY_STAIR_NOSING",
+        acc_nosing_ok,
+        ctx.accessible_cite,
         id,
         format!("{:.1} mm", flight.nosing_mm),
-        format!("<= {MS1184_MAX_NOSING_MM:.1} mm"),
-        if ms_nosing_ok {
+        format!("<= {ACCESSIBLE_MAX_NOSING_MM:.1} mm"),
+        if acc_nosing_ok {
             format!(
-                "Accessible flight {id} nosing {:.1} mm meets <= {MS1184_MAX_NOSING_MM:.1} mm.",
+                "Accessible flight {id} nosing {:.1} mm meets <= {ACCESSIBLE_MAX_NOSING_MM:.1} mm.",
                 flight.nosing_mm
             )
         } else {
             format!(
-                "Accessible flight {id} nosing {:.1} mm exceeds {MS1184_MAX_NOSING_MM:.1} mm.",
+                "Accessible flight {id} nosing {:.1} mm exceeds {ACCESSIBLE_MAX_NOSING_MM:.1} mm.",
                 flight.nosing_mm
             )
         },
@@ -634,16 +637,16 @@ fn evaluate_landing_compliance(
 ) {
     let len_mm = landing.length_mm;
     let lid = &landing.id;
-    let ubbl_ok = len_mm + EPS >= max_flight_width_mm;
+    let landing_ok = len_mm + EPS >= max_flight_width_mm;
     ctx.push(
         findings,
-        "UBBL_STAIR_LANDING_LENGTH",
-        ubbl_ok,
-        ctx.ubbl_cite,
+        "STAIR_LANDING_LENGTH",
+        landing_ok,
+        ctx.stair_cite,
         lid,
         format!("{len_mm:.1} mm"),
         format!(">= {max_flight_width_mm:.1} mm"),
-        if ubbl_ok {
+        if landing_ok {
             format!("Landing {lid} length {len_mm:.1} mm meets {max_flight_width_mm:.1} mm.")
         } else {
             format!("Landing {lid} length {len_mm:.1} mm is below {max_flight_width_mm:.1} mm.")
@@ -651,19 +654,21 @@ fn evaluate_landing_compliance(
     );
 
     if is_accessible_route {
-        let acc_ok = len_mm + EPS >= MS1184_MIN_LANDING_MM;
+        let acc_ok = len_mm + EPS >= ACCESSIBLE_MIN_LANDING_MM;
         ctx.push(
             findings,
-            "MS1184_STAIR_LANDING_LENGTH",
+            "ACCESSIBILITY_STAIR_LANDING_LENGTH",
             acc_ok,
-            ctx.ms1184_cite,
+            ctx.accessible_cite,
             lid,
             format!("{len_mm:.1} mm"),
-            format!(">= {MS1184_MIN_LANDING_MM:.1} mm"),
+            format!(">= {ACCESSIBLE_MIN_LANDING_MM:.1} mm"),
             if acc_ok {
-                format!("Landing {lid} ({len_mm:.1} mm) meets {MS1184_MIN_LANDING_MM:.1} mm.")
+                format!("Landing {lid} ({len_mm:.1} mm) meets {ACCESSIBLE_MIN_LANDING_MM:.1} mm.")
             } else {
-                format!("Landing {lid} ({len_mm:.1} mm) is below {MS1184_MIN_LANDING_MM:.1} mm.")
+                format!(
+                    "Landing {lid} ({len_mm:.1} mm) is below {ACCESSIBLE_MIN_LANDING_MM:.1} mm."
+                )
             },
         );
     }
@@ -676,9 +681,9 @@ fn evaluate_accessible_stair_compliance(
 ) {
     ctx.push(
         findings,
-        "MS1184_STAIR_CLOSED_RISERS",
+        "ACCESSIBILITY_STAIR_CLOSED_RISERS",
         stair.has_closed_risers,
-        ctx.ms1184_cite,
+        ctx.accessible_cite,
         &stair.id,
         if stair.has_closed_risers {
             "closed risers"
@@ -691,16 +696,16 @@ fn evaluate_accessible_stair_compliance(
             format!("Accessible stair {} provides closed risers.", stair.id)
         } else {
             format!(
-                "Accessible stair {} has open risers prohibited under MS 1184 Clause 7.4.",
+                "Accessible stair {} has open risers prohibited on accessible routes.",
                 stair.id
             )
         },
     );
     ctx.push(
         findings,
-        "MS1184_STAIR_HANDRAILS",
+        "ACCESSIBILITY_STAIR_HANDRAILS",
         stair.has_handrails_both_sides,
-        ctx.ms1184_cite,
+        ctx.accessible_cite,
         &stair.id,
         if stair.has_handrails_both_sides {
             "both sides"
@@ -725,7 +730,7 @@ fn evaluate_accessible_stair_compliance(
 
 #[cfg(test)]
 mod tests {
-    use aecr_codes::{JurisdictionTrack, PurposeGroup, Severity, StatutoryRulePack};
+    use aecr_codes::{PurposeGroup, Severity, StatutoryRulePack};
     use aecr_pig::{ElementGuid, NodeId};
 
     use super::{StairFlight, StairLanding, StairSpec};
@@ -761,7 +766,7 @@ mod tests {
     }
 
     #[test]
-    fn stair_brep_and_ubbl_ms1184_compliance() -> Result<(), ArchError> {
+    fn stair_brep_and_compliance() -> Result<(), ArchError> {
         let stair = compliant_accessible_stair();
         let (model, solids) = stair.build_brep()?;
         assert_eq!(solids.len(), 2);
@@ -779,10 +784,15 @@ mod tests {
         assert_eq!(landing_rep.genus, 0);
         assert!((landing_rep.volume - (1.2 * 1.2 * 0.2)).abs() < 1e-12);
 
-        let pack = StatutoryRulePack::for_jurisdiction(JurisdictionTrack::PeninsularUbbl)?;
+        let pack = StatutoryRulePack::builtin("iso-baseline")?;
         let findings = stair.check_compliance(PurposeGroup::Office, &pack, Some(NodeId(30)))?;
         assert!(!findings.is_empty());
         assert!(findings.iter().all(|f| f.severity == Severity::Pass));
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.citation.statute.contains("ISO 21542"))
+        );
 
         let mut steep_narrow = stair;
         steep_narrow.flights[0].riser_height_mm = 195.0;
@@ -792,11 +802,11 @@ mod tests {
 
         let riser_fail = fail_findings
             .iter()
-            .find(|f| f.rule_id == "UBBL_STAIR_RISER")
+            .find(|f| f.rule_id == "STAIR_RISER")
             .map(|f| f.severity);
         let going_fail = fail_findings
             .iter()
-            .find(|f| f.rule_id == "UBBL_STAIR_GOING")
+            .find(|f| f.rule_id == "STAIR_GOING")
             .map(|f| f.severity);
         assert_eq!(riser_fail, Some(Severity::Fail));
         assert_eq!(going_fail, Some(Severity::Fail));

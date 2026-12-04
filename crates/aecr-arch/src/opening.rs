@@ -1,4 +1,4 @@
-//! Hosted wall openings (doors and windows) with B-Rep cutters, code checks, and SMM2 takeoff.
+//! Hosted wall openings (doors and windows) with B-Rep cutters, code checks, and quantity takeoff.
 
 use aecr_codes::DoorInput;
 use aecr_cost::{ElementInput, ElementKind, FittingTakeoff, OpeningCutout, WorkSection};
@@ -30,11 +30,11 @@ pub enum DoorSwing {
 /// Parametric classification of a hosted wall opening.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum OpeningKind {
-    /// Door opening carrying swing, entrance role, and MS 1184 clear leaf width.
+    /// Door opening carrying swing, entrance role, and accessible clear leaf width.
     Door {
         /// Leaf swing or sliding configuration.
         swing: DoorSwing,
-        /// `true` for principal/main entrance doors (`900 mm` min under MS 1184:2014).
+        /// `true` for principal/main entrance doors (`900 mm` min under ISO 21542 baseline).
         is_main_entrance: bool,
         /// Effective unobstructed clear leaf opening width in millimeters (`mm`).
         leaf_clear_width_mm: f64,
@@ -69,7 +69,7 @@ pub struct OpeningSpec {
     pub head_m: f64,
     /// Frame depth across the wall thickness in meters (`m`).
     pub frame_depth_m: f64,
-    /// SMM2 schedule rate code for pricing the fitted door or window assembly.
+    /// Schedule rate code for pricing the fitted door or window assembly.
     pub rate_code: String,
 }
 
@@ -194,7 +194,7 @@ impl OpeningSpec {
         }
     }
 
-    /// Computes `(natural_lighting_area_m2, natural_ventilation_area_m2)` per UBBL By-Law 39.
+    /// Computes `(natural_lighting_area_m2, natural_ventilation_area_m2)` for habitable room checks.
     pub fn daylight_vent_areas_m2(&self) -> (f64, f64) {
         let gross = (self.width_m * (self.head_m - self.sill_m)).max(0.0);
         if !gross.is_finite() {
@@ -291,8 +291,8 @@ impl OpeningSpec {
 #[cfg(test)]
 mod tests {
     use aecr_codes::{
-        BuildingComplianceInput, ComplianceEngine, JurisdictionTrack, LocalAuthorityOverlay,
-        PurposeGroup, Severity,
+        AuthorityId, BuildingComplianceInput, ComplianceEngine, JurisdictionId, PurposeGroup,
+        Severity, StatutoryRulePack,
     };
     use aecr_pig::{ElementGuid, NodeId};
 
@@ -314,7 +314,7 @@ mod tests {
             sill_m: 0.0,
             head_m: 2.1,
             frame_depth_m: 0.15,
-            rate_code: "JKR-DOOR-TIMBER".to_owned(),
+            rate_code: "ISO-DOOR-TIMBER".to_owned(),
         }
     }
 
@@ -329,8 +329,8 @@ mod tests {
 
         let compliance_in = BuildingComplianceInput {
             project_name: "Door Check".to_owned(),
-            jurisdiction: JurisdictionTrack::PeninsularUbbl,
-            local_authority: LocalAuthorityOverlay::Default,
+            jurisdiction: JurisdictionId::iso_baseline(),
+            local_authority: AuthorityId::default_authority(),
             purpose_group: PurposeGroup::Office,
             topmost_occupied_floor_m: 0.0,
             sprinklered: false,
@@ -346,12 +346,17 @@ mod tests {
             accessible_toilets: Vec::new(),
             habitable_rooms: Vec::new(),
         };
-        let report = ComplianceEngine::evaluate(&compliance_in)?;
+        let pack = StatutoryRulePack::builtin("iso-baseline")?;
+        let report = ComplianceEngine::evaluate(&compliance_in, &pack)?;
         let door_finding = report
             .findings
             .iter()
             .find(|f| f.element_id.as_deref() == Some("DR-MAIN"));
         assert_eq!(door_finding.map(|f| f.severity), Some(Severity::Pass));
+        assert_eq!(
+            door_finding.map(|f| f.rule_id.as_str()),
+            Some("ACCESSIBILITY_DOOR_CLEAR_WIDTH")
+        );
 
         let win = OpeningSpec {
             id: "WIN-01".to_owned(),
@@ -366,7 +371,7 @@ mod tests {
             sill_m: 0.9,
             head_m: 2.1,
             frame_depth_m: 0.10,
-            rate_code: "JKR-WIN-ALUM".to_owned(),
+            rate_code: "ISO-WIN-ALUM".to_owned(),
         };
         assert!(win.to_code_door_input(None).is_none());
         let (light, vent) = win.daylight_vent_areas_m2();

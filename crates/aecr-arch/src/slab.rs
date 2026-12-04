@@ -1,4 +1,4 @@
-//! Floor and suspended roof slabs with structural shaft voids, B-Rep cutouts, and SMM2 takeoff.
+//! Floor and suspended roof slabs with structural shaft voids, B-Rep cutouts, and quantity takeoff.
 
 use aecr_cost::{ElementInput, ElementKind, OpeningCutout, SlabTakeoff, WorkSection};
 use aecr_pig::{
@@ -56,9 +56,9 @@ pub struct SlabSpec {
     pub voids: Vec<SlabVoid>,
     /// `true` for load-bearing structural slabs; `false` for non-structural screeds/toppings.
     pub is_structural: bool,
-    /// SMM2 schedule rate code for the slab volume (for example, `"JKR-CONC-G25"`).
+    /// Schedule rate code for the slab volume (for example, `"ISO-CONC-C25"`).
     pub rate_code: String,
-    /// Optional SMM2 schedule rate code for soffit and edge formwork (`"JKR-FORM-SOFFIT"`).
+    /// Optional schedule rate code for soffit and edge formwork (`"ISO-FORM-SOFFIT"`).
     pub formwork_rate_code: Option<String>,
 }
 
@@ -150,8 +150,8 @@ impl SlabSpec {
         })
     }
 
-    /// Emits SMM2 concrete (`m3`) and optional formwork (`m2`) [`ElementInput`] items with void
-    /// cutouts evaluated under SMM2 `> 0.50 m2` deduction rules.
+    /// Emits building concrete (`m3`) and optional formwork (`m2`) [`ElementInput`] items with
+    /// void cutouts evaluated under the configured opening deduction threshold.
     pub fn to_cost_inputs(&self, node_id: Option<NodeId>) -> Vec<ElementInput> {
         let (area_m2, perimeter_m) =
             polygon_area_and_perimeter_2d(&self.boundary_2d).unwrap_or((0.0, 0.0));
@@ -232,7 +232,7 @@ fn bbox_dims(poly: &[[f64; 2]]) -> Option<(f64, f64)> {
 
 #[cfg(test)]
 mod tests {
-    use aecr_cost::{BoqCompiler, MalaysianState, MeasureUnit, RateBook};
+    use aecr_cost::{BoqCompiler, MeasureUnit, RateBook, RegionCode};
     use aecr_pig::{DatumAnchor, ElementGuid, NodeId};
 
     use super::{SlabSpec, SlabVoid};
@@ -255,8 +255,8 @@ mod tests {
                 polygon_2d: vec![[3.0, 2.0], [5.0, 2.0], [5.0, 4.0], [3.0, 4.0]],
             }],
             is_structural: true,
-            rate_code: "JKR-CONC-G25".to_owned(),
-            formwork_rate_code: Some("JKR-FORM-SOFFIT".to_owned()),
+            rate_code: "ISO-CONC-C25".to_owned(),
+            formwork_rate_code: Some("ISO-FORM-SOFFIT".to_owned()),
         };
 
         let built = slab.build_brep()?;
@@ -270,31 +270,34 @@ mod tests {
         let cost_inputs = slab.to_cost_inputs(Some(NodeId(20)));
         assert_eq!(cost_inputs.len(), 2);
 
-        let book = RateBook::default_jkr_building_pack()?;
-        let compiler = BoqCompiler::new(book, MalaysianState::Selangor);
+        let book = RateBook::builtin_pack("iso/generic")?;
+        let compiler = BoqCompiler::new(book, RegionCode::default_region());
         let boq = compiler.compile("Slab With Shaft", &cost_inputs)?;
         assert_eq!(boq.lines.len(), 2);
 
         let conc = boq
             .lines
             .iter()
-            .find(|l| l.rate_code == "JKR-CONC-G25")
+            .find(|l| l.rate_code == "ISO-CONC-C25")
             .ok_or_else(|| ArchError::InvalidDimensions("missing concrete line".to_owned()))?;
         assert_eq!(conc.unit, MeasureUnit::M3);
         assert!((conc.gross_qty - 9.6).abs() < 1e-9);
         assert!((conc.deducted_qty - 0.8).abs() < 1e-9);
         assert!((conc.net_qty - 8.8).abs() < 1e-9);
+        assert_eq!(conc.amount_minor, 127_600);
 
         let form = boq
             .lines
             .iter()
-            .find(|l| l.rate_code == "JKR-FORM-SOFFIT")
+            .find(|l| l.rate_code == "ISO-FORM-SOFFIT")
             .ok_or_else(|| ArchError::InvalidDimensions("missing formwork line".to_owned()))?;
         assert_eq!(form.unit, MeasureUnit::M2);
         // Gross formwork = 48.0 + 28.0 * 0.20 = 53.60 m2; deducted void = 4.0 m2; net = 49.60 m2.
         assert!((form.gross_qty - 53.6).abs() < 1e-9);
         assert!((form.deducted_qty - 4.0).abs() < 1e-9);
         assert!((form.net_qty - 49.6).abs() < 1e-9);
+        assert_eq!(form.amount_minor, 138_880);
+        assert_eq!(boq.total_minor, 266_480);
         Ok(())
     }
 }

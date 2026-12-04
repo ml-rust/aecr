@@ -1,4 +1,4 @@
-//! Multi-layer compound parametric walls with hosted openings, PIG nodes, and SMM2 takeoff.
+//! Multi-layer compound parametric walls with hosted openings, PIG nodes, and quantity takeoff.
 
 use aecr_cost::{ElementInput, ElementKind, WallTakeoff, WorkSection};
 use aecr_pig::{
@@ -138,7 +138,7 @@ pub struct WallSpec {
     pub assembly: WallAssembly,
     /// Hosted door and window openings subtracted from the wall solid.
     pub openings: Vec<OpeningSpec>,
-    /// Governing SMM2 work section for wall area measurement.
+    /// Governing building work section for wall area measurement.
     pub work_section: WorkSection,
     /// Schedule rate code referencing the active rate book.
     pub rate_code: String,
@@ -342,7 +342,7 @@ impl WallSpec {
         })
     }
 
-    /// Emits SMM2 [`ElementInput`] entries for the wall area (with opening cutouts) and each
+    /// Emits building [`ElementInput`] entries for the wall area (with opening cutouts) and each
     /// hosted door or window fitting.
     pub fn to_cost_inputs(&self, node_id: Option<NodeId>) -> Vec<ElementInput> {
         let mut inputs = Vec::with_capacity(1 + self.openings.len());
@@ -450,10 +450,10 @@ fn extract_grid_axis(graph: &PigGraph, grid_id: NodeId) -> Result<([f64; 2], [f6
 #[cfg(test)]
 mod tests {
     use aecr_codes::{
-        BuildingComplianceInput, ComplianceEngine, JurisdictionTrack, LocalAuthorityOverlay,
-        PurposeGroup, Severity,
+        AuthorityId, BuildingComplianceInput, ComplianceEngine, JurisdictionId, PurposeGroup,
+        Severity, StatutoryRulePack,
     };
-    use aecr_cost::{BoqCompiler, MalaysianState, RateBook};
+    use aecr_cost::{BoqCompiler, RateBook, RegionCode};
     use aecr_pig::{
         ContentHash, DatumAnchor, ElementGuid, NodeId, NodeKind, NodePayload, PigGraph, PigNode,
     };
@@ -496,7 +496,7 @@ mod tests {
             sill_m: 0.0,
             head_m: 2.1,
             frame_depth_m: 0.155,
-            rate_code: "JKR-DOOR-TIMBER".to_owned(),
+            rate_code: "ISO-DOOR-TIMBER".to_owned(),
         };
 
         let window = OpeningSpec {
@@ -512,7 +512,7 @@ mod tests {
             sill_m: 0.9,
             head_m: 2.1,
             frame_depth_m: 0.10,
-            rate_code: "JKR-WIN-ALUM".to_owned(),
+            rate_code: "ISO-WIN-ALUM".to_owned(),
         };
 
         WallSpec {
@@ -532,7 +532,7 @@ mod tests {
             assembly,
             openings: vec![window, door],
             work_section: aecr_cost::WorkSection::BrickworkAndBlockwork,
-            rate_code: "JKR-BRK-115".to_owned(),
+            rate_code: "ISO-BRK-115".to_owned(),
         }
     }
 
@@ -562,20 +562,22 @@ mod tests {
         let expected_vol = (6.0 * 3.0 - 1.2 * 1.2 - 0.9 * 2.1) * 0.155;
         assert!((rep.volume - expected_vol).abs() < 1e-9);
 
-        // Compile SMM2 BOQ with > 0.50 m2 deduction for both window (1.44 m2) and door (1.89 m2).
-        let book = RateBook::default_jkr_building_pack()?;
-        let compiler = BoqCompiler::new(book, MalaysianState::Selangor);
+        // Compile building BOQ with > 0.50 m2 deduction for both window (1.44 m2) and door (1.89 m2).
+        let book = RateBook::builtin_pack("iso/generic")?;
+        let compiler = BoqCompiler::new(book, RegionCode::default_region());
         let cost_inputs = wall.to_cost_inputs(Some(NodeId(10)));
         assert_eq!(cost_inputs.len(), 3);
         let boq = compiler.compile("Wall + Openings", &cost_inputs)?;
         let wall_line = boq
             .lines
             .iter()
-            .find(|l| l.rate_code == "JKR-BRK-115")
+            .find(|l| l.rate_code == "ISO-BRK-115")
             .ok_or_else(|| ArchError::InvalidDimensions("missing wall BOQ line".to_owned()))?;
         assert!((wall_line.gross_qty - 18.0).abs() < 1e-9);
         assert!((wall_line.deducted_qty - 3.33).abs() < 1e-9);
         assert!((wall_line.net_qty - 14.67).abs() < 1e-9);
+        assert_eq!(wall_line.amount_minor, 46_944);
+        assert_eq!(boq.total_minor, 129_944);
 
         // Evaluate door via aecr-codes ComplianceEngine.
         let door_input = wall.openings[1]
@@ -583,8 +585,8 @@ mod tests {
             .ok_or_else(|| ArchError::InvalidDimensions("expected DoorInput".to_owned()))?;
         let comp_in = BuildingComplianceInput {
             project_name: "Wall Door Compliance".to_owned(),
-            jurisdiction: JurisdictionTrack::PeninsularUbbl,
-            local_authority: LocalAuthorityOverlay::Default,
+            jurisdiction: JurisdictionId::iso_baseline(),
+            local_authority: AuthorityId::default_authority(),
             purpose_group: PurposeGroup::Office,
             topmost_occupied_floor_m: 0.0,
             sprinklered: false,
@@ -600,12 +602,17 @@ mod tests {
             accessible_toilets: Vec::new(),
             habitable_rooms: Vec::new(),
         };
-        let code_rep = ComplianceEngine::evaluate(&comp_in)?;
+        let pack = StatutoryRulePack::builtin("iso-baseline")?;
+        let code_rep = ComplianceEngine::evaluate(&comp_in, &pack)?;
         let dr_finding = code_rep
             .findings
             .iter()
             .find(|f| f.element_id.as_deref() == Some("DR-01"));
         assert_eq!(dr_finding.map(|f| f.severity), Some(Severity::Pass));
+        assert_eq!(
+            dr_finding.map(|f| f.rule_id.as_str()),
+            Some("ACCESSIBILITY_DOOR_CLEAR_WIDTH")
+        );
 
         // Insert into PIG graph and verify datum resolution.
         let mut graph = PigGraph::new();
