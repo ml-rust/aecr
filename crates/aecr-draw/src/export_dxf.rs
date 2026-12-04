@@ -5,7 +5,7 @@ use std::fmt::{self, Write as _};
 use serde::{Deserialize, Serialize};
 
 use crate::error::DrawError;
-use crate::layers::{LineType, PbtLayer};
+use crate::layers::{DrawingLayer, LineType};
 use crate::paper::{SheetPrimitive, TextAlign};
 use crate::sheet::{EvaluatedSheet, Fmt4, primitives_by_layer, validate_evaluated_sheet};
 
@@ -122,7 +122,7 @@ fn build_tables_section(version: DxfVersion, handles: &mut HandleGen) -> Result<
 
     // 1. LTYPE table
     write_ltype_table(&mut buf, version, handles)?;
-    // 2. LAYER table (default "0" + all 12 Malaysian PBT layers)
+    // 2. LAYER table (default "0" + all 12 ISO 13567 / AIA drawing layers)
     write_layer_table(&mut buf, version, handles)?;
     // 3. STYLE table ("STANDARD")
     write_style_table(&mut buf, version, handles)?;
@@ -190,7 +190,7 @@ fn write_layer_table(
     version: DxfVersion,
     handles: &mut HandleGen,
 ) -> Result<(), DrawError> {
-    let layers = PbtLayer::all();
+    let layers = DrawingLayer::all();
     dxf_pair(buf, 0, "TABLE")?;
     dxf_pair(buf, 2, "LAYER")?;
     if version == DxfVersion::R2000 {
@@ -423,13 +423,13 @@ mod tests {
 
     use super::{DxfVersion, to_dxf};
     use crate::error::DrawError;
-    use crate::layers::PbtLayer;
+    use crate::layers::DrawingLayer;
     use crate::paper::{PaperOrientation, PaperSize, SheetPrimitive, TextAlign, TitleBlockSpec};
     use crate::sheet::EvaluatedSheet;
 
     #[test]
-    fn dxf_export_supports_r12_and_r2000_with_pbt_layers_and_determinism() -> Result<(), DrawError>
-    {
+    fn dxf_export_supports_r12_and_r2000_with_drawing_layers_and_determinism()
+    -> Result<(), DrawError> {
         let sheet = EvaluatedSheet {
             paper: PaperSize::IsoA3,
             orientation: PaperOrientation::Landscape,
@@ -440,23 +440,23 @@ mod tests {
                 SheetPrimitive::Line {
                     a: [20.0, 10.0],
                     b: [410.0, 10.0],
-                    layer: PbtLayer::Border,
+                    layer: DrawingLayer::Border,
                 },
                 SheetPrimitive::Polygon {
                     rings: vec![vec![[50.0, 50.0], [90.0, 50.0], [90.0, 80.0], [50.0, 80.0]]],
-                    layer: PbtLayer::WallCut,
+                    layer: DrawingLayer::WallCut,
                     fill: false,
                 },
                 SheetPrimitive::Circle {
                     center: [120.0, 120.0],
                     radius: 4.0,
-                    layer: PbtLayer::Grid,
+                    layer: DrawingLayer::Grid,
                 },
                 SheetPrimitive::Text {
                     pos: [120.0, 120.0],
                     height_mm: 3.0,
-                    content: "GRID A — PELAN".to_owned(),
-                    layer: PbtLayer::Grid,
+                    content: "GRID A — PLAN".to_owned(),
+                    layer: DrawingLayer::Grid,
                     align: TextAlign::Center,
                 },
             ],
@@ -492,7 +492,7 @@ mod tests {
         assert!(r2000_a.contains("370\n13\n"));
         assert!(r2000_a.ends_with("0\nEOF\n"));
 
-        for layer in PbtLayer::all() {
+        for layer in DrawingLayer::all() {
             let entry = format!("2\n{}\n", layer.name());
             assert!(r12_a.contains(&entry), "R12 missing layer {}", layer.name());
             assert!(

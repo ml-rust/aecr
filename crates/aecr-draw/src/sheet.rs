@@ -15,7 +15,7 @@ use crate::export_dxf::{DxfVersion, to_dxf};
 use crate::export_pdf::to_pdf;
 use crate::export_svg::to_svg;
 use crate::hatch::{HatchPattern, hatch_cut_loops};
-use crate::layers::{PbtLayer, classify_segment_layer};
+use crate::layers::{DrawingLayer, classify_segment_layer};
 use crate::paper::{
     DrawingScale, PaperOrientation, PaperSize, SheetPrimitive, TextAlign, TitleBlockSpec,
     generate_scale_bar, generate_title_block, world_2d_to_sheet_mm,
@@ -55,8 +55,8 @@ pub struct SheetViewport {
     pub default_hatch: HatchPattern,
     /// Per-solid hatch pattern overrides keyed by `SolidId::index()`.
     pub hatch_by_solid: BTreeMap<u32, HatchPattern>,
-    /// Per-solid PBT layer overrides keyed by `SolidId::index()`.
-    pub layer_by_solid: BTreeMap<u32, PbtLayer>,
+    /// Per-solid drawing layer overrides keyed by `SolidId::index()`.
+    pub layer_by_solid: BTreeMap<u32, DrawingLayer>,
 }
 
 /// Dimension chain associated with a named [`SheetViewport`].
@@ -79,7 +79,7 @@ pub struct EvaluatedSheet {
     pub width_mm: f64,
     /// Sheet height in millimeters.
     pub height_mm: f64,
-    /// Malaysian PBT / OSC 3.0 title block metadata.
+    /// ISO 7200 title block metadata.
     pub title_block: TitleBlockSpec,
     /// Evaluated 2D vector primitives in sheet millimeters (`+X` right, `+Y` up).
     pub primitives: Vec<SheetPrimitive>,
@@ -96,7 +96,7 @@ pub struct DrawingSheet {
     pub orientation: PaperOrientation,
     /// Primary sheet scale displayed in title block and graphic scale bar.
     pub scale: DrawingScale,
-    /// Malaysian PBT submission title block metadata.
+    /// ISO 7200 title block metadata.
     pub title_block: TitleBlockSpec,
     /// Ordered viewports rendered onto this sheet.
     pub viewports: Vec<SheetViewport>,
@@ -276,7 +276,7 @@ impl DrawingSheet {
                     pos: [title_x, title_y],
                     height_mm: 3.0,
                     content: format!("{} ({})", vp.title, vp.scale.label()),
-                    layer: PbtLayer::AnnoText,
+                    layer: DrawingLayer::AnnoText,
                     align: TextAlign::Center,
                 });
             }
@@ -286,7 +286,7 @@ impl DrawingSheet {
             return Err(DrawError::EmptyDrawing);
         }
 
-        // 6. Add ISO border, Malaysian PBT title block, and optional metric scale bar.
+        // 6. Add ISO 5457 border, ISO 7200 title block, and optional metric scale bar.
         primitives.extend(generate_title_block(
             self.paper,
             self.orientation,
@@ -335,8 +335,8 @@ impl DrawingSheet {
 fn resolve_segment_layer(
     brep: &BrepModel,
     seg: &cadr::hlr::ProjectedSegment,
-    solid_layers: &BTreeMap<u32, PbtLayer>,
-) -> PbtLayer {
+    solid_layers: &BTreeMap<u32, DrawingLayer>,
+) -> DrawingLayer {
     let base = classify_segment_layer(seg, solid_layers);
     if seg.visibility != SegmentVisibility::Visible || solid_layers.is_empty() {
         return base;
@@ -351,7 +351,7 @@ fn resolve_segment_layer(
         && let Some(&override_layer) = solid_layers.get(&sid.index())
     {
         return match override_layer {
-            PbtLayer::WallCut | PbtLayer::WallHidn => PbtLayer::WallElev,
+            DrawingLayer::WallCut | DrawingLayer::WallHidn => DrawingLayer::WallElev,
             other => other,
         };
     }
@@ -443,13 +443,13 @@ impl std::fmt::Display for Fmt4 {
 
 pub(crate) fn primitives_by_layer(
     primitives: &[SheetPrimitive],
-) -> Vec<(PbtLayer, Vec<&SheetPrimitive>)> {
-    let mut grouped: BTreeMap<PbtLayer, Vec<&SheetPrimitive>> = BTreeMap::new();
+) -> Vec<(DrawingLayer, Vec<&SheetPrimitive>)> {
+    let mut grouped: BTreeMap<DrawingLayer, Vec<&SheetPrimitive>> = BTreeMap::new();
     for prim in primitives {
         grouped.entry(prim.layer()).or_default().push(prim);
     }
     let mut ordered = Vec::with_capacity(grouped.len());
-    for &layer in PbtLayer::all() {
+    for &layer in DrawingLayer::all() {
         if let Some(items) = grouped.remove(&layer) {
             ordered.push((layer, items));
         }
@@ -469,11 +469,11 @@ mod tests {
     use crate::dimension::{DimensionChain, DimensionTick};
     use crate::error::DrawError;
     use crate::hatch::HatchPattern;
-    use crate::layers::PbtLayer;
+    use crate::layers::DrawingLayer;
     use crate::paper::{DrawingScale, PaperOrientation, PaperSize, SheetPrimitive, TitleBlockSpec};
 
     #[test]
-    fn end_to_end_sheet_rebuild_assigns_pbt_layers_skips_hole_and_exports_all_formats()
+    fn end_to_end_sheet_rebuild_assigns_drawing_layers_skips_hole_and_exports_all_formats()
     -> Result<(), DrawError> {
         // 1. Construct a wall enclosure solid with an interior courtyard/window shaft via boolean difference,
         //    plus a wider lower plinth (visible elevation lines) and an occluded footing beam (hidden lines).
@@ -547,15 +547,15 @@ mod tests {
             PaperOrientation::Landscape,
             DrawingScale::scale_1_100(),
             TitleBlockSpec {
-                project_title: "PROJEK KOMUNITI".to_owned(),
+                project_title: "COMMUNITY CENTER".to_owned(),
                 drawing_title: "GROUND FLOOR PLAN".to_owned(),
                 drawing_no: "A-101".to_owned(),
                 revision: "P1".to_owned(),
-                pbt_authority: "MBPJ".to_owned(),
-                psp_name: "AR. SITI NUR".to_owned(),
-                psp_reg_no: "LAM/A/5678".to_owned(),
+                authority: "MUNICIPAL AUTHORITY".to_owned(),
+                designer_name: "E. CHEN, PE".to_owned(),
+                designer_reg_no: "PE-5678".to_owned(),
                 date_iso: "2026-12-04".to_owned(),
-                client_name: "MAJU JAYA SDN BHD".to_owned(),
+                client_name: "CIVIC WORKS TRUST".to_owned(),
                 sheet_index: "1 OF 2".to_owned(),
             },
         );
@@ -597,7 +597,7 @@ mod tests {
                     },
                 ],
                 offset_mm: -12.0,
-                layer: PbtLayer::Dim,
+                layer: DrawingLayer::Dim,
             },
         );
 
@@ -606,7 +606,7 @@ mod tests {
         assert_eq!(evaluated.revision, pig.revision());
         assert_eq!(sheet.last_revision(), Some(pig.revision()));
 
-        // Verify all key Malaysian PBT layers are populated.
+        // Verify all key ISO 13567 / AIA drawing layers are populated.
         let present_layers: BTreeSet<&'static str> = evaluated
             .primitives
             .iter()
@@ -619,7 +619,7 @@ mod tests {
             "A-HATCH",
             "A-DIM",
             "A-GRID",
-            "A-TITLE-BLK",
+            "A-TITLEBLK",
             "A-BORDER",
             "A-ANNO-TEXT",
         ] {
@@ -637,7 +637,7 @@ mod tests {
                 SheetPrimitive::Line {
                     a,
                     b,
-                    layer: PbtLayer::Hatch,
+                    layer: DrawingLayer::Hatch,
                 } => Some((*a, *b)),
                 _ => None,
             })
@@ -664,7 +664,7 @@ mod tests {
                 matches!(
                     p,
                     SheetPrimitive::Circle {
-                        layer: PbtLayer::Grid,
+                        layer: DrawingLayer::Grid,
                         ..
                     }
                 )

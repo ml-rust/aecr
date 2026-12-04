@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::DrawError;
-use crate::layers::PbtLayer;
+use crate::layers::DrawingLayer;
 
 /// Standard ISO 216 technical drawing paper sizes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -64,7 +64,7 @@ impl DrawingScale {
         Self { denominator: 50.0 }
     }
 
-    /// Standard architectural submission plan and elevation scale (`1:100`).
+    /// Standard architectural plan and elevation scale (`1:100`).
     #[must_use]
     pub const fn scale_1_100() -> Self {
         Self { denominator: 100.0 }
@@ -134,7 +134,7 @@ pub enum TextAlign {
     Right,
 }
 
-/// Metadata rendered inside a Malaysian PBT / OSC 3.0 architectural title block.
+/// Metadata rendered inside an ISO 7200 architectural drawing sheet title block.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TitleBlockSpec {
     /// Development or building project title.
@@ -145,12 +145,12 @@ pub struct TitleBlockSpec {
     pub drawing_no: String,
     /// Revision code (for example, `"P1"` or `"A"`).
     pub revision: String,
-    /// Approving Malaysian local authority (for example, `"DBKL"`, `"MBPJ"`, `"MBSA"`).
-    pub pbt_authority: String,
-    /// Principal Submitting Person (Architect / Engineer) name.
-    pub psp_name: String,
-    /// LAM / BEM registration number of the Principal Submitting Person.
-    pub psp_reg_no: String,
+    /// Approving building authority or permitting jurisdiction (for example, `"CITY PLANNING"`).
+    pub authority: String,
+    /// Lead architect, engineer, or submitting designer name.
+    pub designer_name: String,
+    /// Professional licensing board registration number (for example, AIA, RIBA, LAM/BEM, or PE).
+    pub designer_reg_no: String,
     /// Submission date in ISO 8601 `YYYY-MM-DD` format.
     pub date_iso: String,
     /// Client or developer name.
@@ -168,15 +168,15 @@ pub enum SheetPrimitive {
         a: [f64; 2],
         /// End point `[x_mm, y_mm]`.
         b: [f64; 2],
-        /// Assigned Malaysian PBT layer.
-        layer: PbtLayer,
+        /// Assigned drawing layer.
+        layer: DrawingLayer,
     },
     /// Closed multi-ring polygon rendered with even-odd fill or outline stroke.
     Polygon {
         /// Ordered polygon rings (outer boundary + optional interior hole loops).
         rings: Vec<Vec<[f64; 2]>>,
-        /// Assigned Malaysian PBT layer.
-        layer: PbtLayer,
+        /// Assigned drawing layer.
+        layer: DrawingLayer,
         /// When `true`, fills interior using the even-odd rule; when `false`, strokes outlines.
         fill: bool,
     },
@@ -186,8 +186,8 @@ pub enum SheetPrimitive {
         center: [f64; 2],
         /// Radius in millimeters.
         radius: f64,
-        /// Assigned Malaysian PBT layer.
-        layer: PbtLayer,
+        /// Assigned drawing layer.
+        layer: DrawingLayer,
     },
     /// Text annotation placed at `pos` with cap height `height_mm`.
     Text {
@@ -197,17 +197,17 @@ pub enum SheetPrimitive {
         height_mm: f64,
         /// Text content string.
         content: String,
-        /// Assigned Malaysian PBT layer.
-        layer: PbtLayer,
+        /// Assigned drawing layer.
+        layer: DrawingLayer,
         /// Horizontal text alignment relative to `pos`.
         align: TextAlign,
     },
 }
 
 impl SheetPrimitive {
-    /// Returns the [`PbtLayer`] assigned to this primitive.
+    /// Returns the [`DrawingLayer`] assigned to this primitive.
     #[must_use]
-    pub const fn layer(&self) -> PbtLayer {
+    pub const fn layer(&self) -> DrawingLayer {
         match self {
             Self::Line { layer, .. }
             | Self::Polygon { layer, .. }
@@ -217,7 +217,7 @@ impl SheetPrimitive {
     }
 }
 
-/// Generates an ISO 5457 / Malaysian PBT border (20 mm left filing margin, 10 mm margins) and title block.
+/// Generates an ISO 5457 sheet border (20 mm left filing margin, 10 mm margins) and ISO 7200 title block.
 #[must_use]
 pub fn generate_title_block(
     paper: PaperSize,
@@ -234,17 +234,17 @@ pub fn generate_title_block(
     let mut out = Vec::with_capacity(48);
 
     // Inner ISO drawing border (20 mm left binding margin, 10 mm top/right/bottom margins).
-    push_rect(&mut out, left, bottom, right, top, PbtLayer::Border);
+    push_rect(&mut out, left, bottom, right, top, DrawingLayer::Border);
 
     // Filing margin marker ticks along left edge at mid-height.
     let mid_y = 0.5 * (bottom + top);
     out.push(SheetPrimitive::Line {
         a: [5.0, mid_y],
         b: [left, mid_y],
-        layer: PbtLayer::Border,
+        layer: DrawingLayer::Border,
     });
 
-    // Malaysian PBT / ISO 7200 title block anchored at bottom-right inside border.
+    // ISO 7200 title block anchored at bottom-right inside border.
     let tb_w = (right - left).min(180.0);
     let tb_h = 60.0;
     let x0 = right - tb_w;
@@ -252,15 +252,15 @@ pub fn generate_title_block(
     let y0 = bottom;
     let y1 = bottom + tb_h;
 
-    push_rect(&mut out, x0, y0, x1, y1, PbtLayer::TitleBlk);
+    push_rect(&mut out, x0, y0, x1, y1, DrawingLayer::TitleBlk);
 
-    // Split left PBT submission stamp zone (62 mm) and right metadata table (up to 118 mm).
+    // Split left approval stamp zone (62 mm) and right metadata table (up to 118 mm).
     let stamp_w = (tb_w * (62.0 / 180.0)).min(62.0);
     let x_split = x0 + stamp_w;
     out.push(SheetPrimitive::Line {
         a: [x_split, y0],
         b: [x_split, y1],
-        layer: PbtLayer::TitleBlk,
+        layer: DrawingLayer::TitleBlk,
     });
 
     // Stamp box horizontal dividers: header band [y=62..70], stamp body [y=26..62], client [y=10..26].
@@ -272,24 +272,24 @@ pub fn generate_title_block(
     out.push(SheetPrimitive::Line {
         a: [x0, y_stamp_hdr],
         b: [x_split, y_stamp_hdr],
-        layer: PbtLayer::TitleBlk,
+        layer: DrawingLayer::TitleBlk,
     });
     out.push(SheetPrimitive::Line {
         a: [x0, y_row3],
         b: [x1, y_row3],
-        layer: PbtLayer::TitleBlk,
+        layer: DrawingLayer::TitleBlk,
     });
 
     // Right metadata horizontal rows.
     out.push(SheetPrimitive::Line {
         a: [x_split, y_row1],
         b: [x1, y_row1],
-        layer: PbtLayer::TitleBlk,
+        layer: DrawingLayer::TitleBlk,
     });
     out.push(SheetPrimitive::Line {
         a: [x_split, y_row2],
         b: [x1, y_row2],
-        layer: PbtLayer::TitleBlk,
+        layer: DrawingLayer::TitleBlk,
     });
 
     // Bottom right metadata sub-cells: SCALE | DATE | DWG NO | REV/SHEET.
@@ -301,7 +301,7 @@ pub fn generate_title_block(
         out.push(SheetPrimitive::Line {
             a: [cx, y0],
             b: [cx, y_row3],
-            layer: PbtLayer::TitleBlk,
+            layer: DrawingLayer::TitleBlk,
         });
     }
 
@@ -311,14 +311,14 @@ pub fn generate_title_block(
         &mut out,
         [stamp_cx, y_stamp_hdr + 2.5],
         2.5,
-        format!("PBT: {}", spec.pbt_authority),
+        format!("AUTHORITY: {}", spec.authority),
         TextAlign::Center,
     );
     push_anno_text(
         &mut out,
         [stamp_cx, 0.5 * (y_row3 + y_stamp_hdr) + 3.0],
         2.5,
-        "OSC 3.0 SUBMISSION",
+        "PERMIT SUBMISSION",
         TextAlign::Center,
     );
     push_anno_text(
@@ -376,14 +376,14 @@ pub fn generate_title_block(
         &mut out,
         [x_split + 2.5, y_row3 + 9.0],
         2.0,
-        format!("PSP: {}", spec.psp_name),
+        format!("DESIGNER: {}", spec.designer_name),
         TextAlign::Left,
     );
     push_anno_text(
         &mut out,
         [x_split + 2.5, y_row3 + 3.0],
         2.2,
-        format!("REG NO: {}", spec.psp_reg_no),
+        format!("REG NO: {}", spec.designer_reg_no),
         TextAlign::Left,
     );
 
@@ -451,13 +451,13 @@ pub fn generate_scale_bar(origin_mm: [f64; 2], scale: DrawingScale) -> Vec<Sheet
         if i.is_multiple_of(2) {
             out.push(SheetPrimitive::Polygon {
                 rings: vec![ring.clone()],
-                layer: PbtLayer::TitleBlk,
+                layer: DrawingLayer::TitleBlk,
                 fill: true,
             });
         }
         out.push(SheetPrimitive::Polygon {
             rings: vec![ring],
-            layer: PbtLayer::TitleBlk,
+            layer: DrawingLayer::TitleBlk,
             fill: false,
         });
     }
@@ -470,7 +470,7 @@ pub fn generate_scale_bar(origin_mm: [f64; 2], scale: DrawingScale) -> Vec<Sheet
         out.push(SheetPrimitive::Line {
             a: [sx, oy - 1.0],
             b: [sx, oy + bar_h],
-            layer: PbtLayer::Dim,
+            layer: DrawingLayer::Dim,
         });
     }
 
@@ -480,7 +480,7 @@ pub fn generate_scale_bar(origin_mm: [f64; 2], scale: DrawingScale) -> Vec<Sheet
         out.push(SheetPrimitive::Line {
             a: [tx, oy - 1.5],
             b: [tx, oy + bar_h + 1.5],
-            layer: PbtLayer::Dim,
+            layer: DrawingLayer::Dim,
         });
 
         let meters = i as f64 * step_m;
@@ -512,12 +512,19 @@ fn push_anno_text(
         pos,
         height_mm,
         content: content.into(),
-        layer: PbtLayer::AnnoText,
+        layer: DrawingLayer::AnnoText,
         align,
     });
 }
 
-fn push_rect(out: &mut Vec<SheetPrimitive>, x0: f64, y0: f64, x1: f64, y1: f64, layer: PbtLayer) {
+fn push_rect(
+    out: &mut Vec<SheetPrimitive>,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    layer: DrawingLayer,
+) {
     out.push(SheetPrimitive::Line {
         a: [x0, y0],
         b: [x1, y0],
@@ -547,7 +554,7 @@ mod tests {
         generate_scale_bar, generate_title_block,
     };
     use crate::error::DrawError;
-    use crate::layers::PbtLayer;
+    use crate::layers::DrawingLayer;
 
     #[test]
     fn paper_sizes_and_scales_match_iso_standards() -> Result<(), DrawError> {
@@ -592,15 +599,15 @@ mod tests {
     #[test]
     fn title_block_and_scale_bar_fit_inside_iso_margins() {
         let spec = TitleBlockSpec {
-            project_title: "CADANGAN BANGUNAN PEJABAT".to_owned(),
-            drawing_title: "PELAN LANTAI ARAS BAWAH".to_owned(),
+            project_title: "PROPOSED OFFICE BUILDING".to_owned(),
+            drawing_title: "GROUND FLOOR PLAN".to_owned(),
             drawing_no: "A-101".to_owned(),
             revision: "P1".to_owned(),
-            pbt_authority: "DBKL".to_owned(),
-            psp_name: "AR. AHMAD BIN ALI".to_owned(),
-            psp_reg_no: "LAM/A/1234".to_owned(),
+            authority: "CITY PLANNING".to_owned(),
+            designer_name: "J. SMITH, AIA".to_owned(),
+            designer_reg_no: "AIA-1234".to_owned(),
             date_iso: "2026-12-04".to_owned(),
-            client_name: "SYARIKAT BINA SDN BHD".to_owned(),
+            client_name: "ACME DEVELOPMENT CORP".to_owned(),
             sheet_index: "1 OF 5".to_owned(),
         };
 
@@ -612,17 +619,32 @@ mod tests {
             let (w, h) = paper.dimensions_mm(orient);
             let prims = generate_title_block(paper, orient, DrawingScale::scale_1_100(), &spec);
             assert!(!prims.is_empty());
-            assert!(prims.iter().any(|p| p.layer() == PbtLayer::Border));
-            assert!(prims.iter().any(|p| p.layer() == PbtLayer::TitleBlk));
+            assert!(prims.iter().any(|p| p.layer() == DrawingLayer::Border));
+            assert!(prims.iter().any(|p| p.layer() == DrawingLayer::TitleBlk));
             assert!(prims.iter().any(|p| {
-                matches!(p, SheetPrimitive::Text { content, .. } if content.contains("DBKL"))
+                matches!(
+                    p,
+                    SheetPrimitive::Text { content, .. } if content.contains("CITY PLANNING")
+                )
+            }));
+            assert!(prims.iter().any(|p| {
+                matches!(
+                    p,
+                    SheetPrimitive::Text { content, .. } if content.contains("J. SMITH, AIA")
+                )
+            }));
+            assert!(prims.iter().any(|p| {
+                matches!(
+                    p,
+                    SheetPrimitive::Text { content, .. } if content.contains("AIA-1234")
+                )
             }));
 
             // Ensure border lines respect 20 mm left margin and 10 mm right/top/bottom margins.
             let has_left_margin = prims.iter().any(|p| {
                 matches!(
                     p,
-                    SheetPrimitive::Line { a, b, layer: PbtLayer::Border }
+                    SheetPrimitive::Line { a, b, layer: DrawingLayer::Border }
                     if (a[0] - 20.0).abs() < 1e-9 && (b[0] - 20.0).abs() < 1e-9 && (b[1] - a[1]).abs() > 100.0
                 )
             });
@@ -630,7 +652,7 @@ mod tests {
             let has_right_margin = prims.iter().any(|p| {
                 matches!(
                     p,
-                    SheetPrimitive::Line { a, b, layer: PbtLayer::Border }
+                    SheetPrimitive::Line { a, b, layer: DrawingLayer::Border }
                     if (a[0] - (w - 10.0)).abs() < 1e-9 && (b[0] - (w - 10.0)).abs() < 1e-9 && (a[1] - 10.0).abs() < 1e-9 && (b[1] - (h - 10.0)).abs() < 1e-9
                 )
             });

@@ -6,7 +6,7 @@ use cadr::hlr::{CutLoop, ViewProjection};
 use serde::{Deserialize, Serialize};
 
 use crate::error::DrawError;
-use crate::layers::PbtLayer;
+use crate::layers::DrawingLayer;
 use crate::paper::{DrawingScale, SheetPrimitive, world_2d_to_sheet_mm};
 
 /// Standard architectural section hatch patterns.
@@ -39,7 +39,7 @@ pub enum HatchPattern {
 /// Maximum number of scanlines generated per hatch pass to guard degenerate inputs.
 const MAX_SCANLINES_PER_PASS: f64 = 100_000.0;
 
-/// Projects `loops` into sheet space and generates clipped hatch primitives on [`PbtLayer::Hatch`].
+/// Projects `loops` into sheet space and generates clipped hatch primitives on [`DrawingLayer::Hatch`].
 ///
 /// All outer and interior hole loops are evaluated together using the even-odd crossing rule so
 /// solid fills and line hatches automatically clip cleanly around openings and voids.
@@ -86,7 +86,7 @@ pub fn hatch_cut_loops(
         HatchPattern::SolidFill => {
             out.push(SheetPrimitive::Polygon {
                 rings,
-                layer: PbtLayer::Hatch,
+                layer: DrawingLayer::Hatch,
                 fill: true,
             });
         }
@@ -202,7 +202,7 @@ fn scanline_clip_rings(
                 out.push(SheetPrimitive::Line {
                     a: p0,
                     b: p1,
-                    layer: PbtLayer::Hatch,
+                    layer: DrawingLayer::Hatch,
                 });
             }
         }
@@ -273,7 +273,7 @@ fn emit_concrete_aggregates(
                     out.push(SheetPrimitive::Line {
                         a: verts[k],
                         b: verts[(k + 1) % 3],
-                        layer: PbtLayer::Hatch,
+                        layer: DrawingLayer::Hatch,
                     });
                 }
             }
@@ -347,7 +347,7 @@ fn emit_brick_perpends(
                     out.push(SheetPrimitive::Line {
                         a: [x_m, ca],
                         b: [x_m, cb],
-                        layer: PbtLayer::Hatch,
+                        layer: DrawingLayer::Hatch,
                     });
                 }
             }
@@ -430,7 +430,7 @@ mod tests {
 
     use super::{HatchPattern, hatch_cut_loops};
     use crate::error::DrawError;
-    use crate::layers::PbtLayer;
+    use crate::layers::DrawingLayer;
     use crate::paper::{DrawingScale, SheetPrimitive};
 
     fn seg_intersects_open_rect(
@@ -487,7 +487,7 @@ mod tests {
         assert_eq!(solid_prims.len(), 1);
         assert!(matches!(
             &solid_prims[0],
-            SheetPrimitive::Polygon { rings, layer: PbtLayer::Hatch, fill: true } if rings.len() == 2
+            SheetPrimitive::Polygon { rings, layer: DrawingLayer::Hatch, fill: true } if rings.len() == 2
         ));
 
         // 2. Diagonal45, CrossHatch, Concrete, and Brick clip cleanly around window hole [62..78] x [59..71].
@@ -500,7 +500,7 @@ mod tests {
             let prims = hatch_cut_loops(&sec.loops, &view, scale, origin, pattern)?;
             assert!(!prims.is_empty());
             for prim in &prims {
-                assert_eq!(prim.layer(), PbtLayer::Hatch);
+                assert_eq!(prim.layer(), DrawingLayer::Hatch);
                 if let SheetPrimitive::Line { a, b, .. } = prim {
                     assert!(
                         !seg_intersects_open_rect(*a, *b, 62.0, 78.0, 59.0, 71.0),

@@ -174,7 +174,7 @@ mod tests {
 
     use super::to_svg;
     use crate::error::DrawError;
-    use crate::layers::PbtLayer;
+    use crate::layers::DrawingLayer;
     use crate::paper::{PaperOrientation, PaperSize, SheetPrimitive, TextAlign, TitleBlockSpec};
     use crate::sheet::EvaluatedSheet;
 
@@ -192,24 +192,24 @@ mod tests {
                         vec![[10.0, 10.0], [100.0, 10.0], [100.0, 60.0], [10.0, 60.0]],
                         vec![[30.0, 20.0], [30.0, 45.0], [70.0, 45.0], [70.0, 20.0]],
                     ],
-                    layer: PbtLayer::Hatch,
+                    layer: DrawingLayer::Hatch,
                     fill: true,
                 },
                 SheetPrimitive::Line {
                     a: [10.0, 10.0],
                     b: [100.0, 10.0],
-                    layer: PbtLayer::WallCut,
+                    layer: DrawingLayer::WallCut,
                 },
                 SheetPrimitive::Circle {
                     center: [120.0, 80.0],
                     radius: 4.0,
-                    layer: PbtLayer::Grid,
+                    layer: DrawingLayer::Grid,
                 },
                 SheetPrimitive::Text {
                     pos: [120.0, 80.0],
                     height_mm: 3.0,
                     content: "WALL & <WINDOW> \"A\" '1'".to_owned(),
-                    layer: PbtLayer::AnnoText,
+                    layer: DrawingLayer::AnnoText,
                     align: TextAlign::Center,
                 },
             ],

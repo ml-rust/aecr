@@ -1,4 +1,4 @@
-//! Malaysian PBT / OSC 3.0 architectural CAD layer definitions and HLR segment classification.
+//! ISO 13567 / AIA architectural CAD layer definitions and HLR segment classification.
 
 use std::collections::BTreeMap;
 
@@ -53,10 +53,10 @@ impl LineType {
     }
 }
 
-/// Plotting attributes associated with a [`PbtLayer`].
+/// Plotting attributes associated with a [`DrawingLayer`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayerStyle {
-    /// Canonical Malaysian PBT / OSC 3.0 layer identifier.
+    /// Canonical ISO 13567 / AIA layer identifier.
     pub name: &'static str,
     /// AutoCAD Color Index (`1..=255`).
     pub aci_color: u16,
@@ -76,9 +76,9 @@ impl LayerStyle {
     }
 }
 
-/// Standard Malaysian PBT / OSC 3.0 architectural submission drawing layers.
+/// Standard ISO 13567 / AIA architectural CAD drawing layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum PbtLayer {
+pub enum DrawingLayer {
     /// Sectioned structural walls and columns (`A-WALL-CUT`).
     WallCut,
     /// Visible wall and building elevation lines beyond the cut plane (`A-WALL-ELEV`).
@@ -99,36 +99,36 @@ pub enum PbtLayer {
     Dim,
     /// General annotations, room tags, and title block text (`A-ANNO-TEXT`).
     AnnoText,
-    /// Malaysian PBT submission title block frame and stamp cells (`A-TITLE-BLK`).
+    /// Drawing sheet title block frame and metadata cells (`A-TITLEBLK`).
     TitleBlk,
     /// ISO sheet outer and filing margin border (`A-BORDER`).
     Border,
 }
 
 /// Fixed deterministic draw order from background fills up to outer border.
-const ALL_PBT_LAYERS: [PbtLayer; 12] = [
-    PbtLayer::Hatch,
-    PbtLayer::Grid,
-    PbtLayer::WallHidn,
-    PbtLayer::WallElev,
-    PbtLayer::DoorWind,
-    PbtLayer::Stair,
-    PbtLayer::Roof,
-    PbtLayer::WallCut,
-    PbtLayer::Dim,
-    PbtLayer::AnnoText,
-    PbtLayer::TitleBlk,
-    PbtLayer::Border,
+const ALL_DRAWING_LAYERS: [DrawingLayer; 12] = [
+    DrawingLayer::Hatch,
+    DrawingLayer::Grid,
+    DrawingLayer::WallHidn,
+    DrawingLayer::WallElev,
+    DrawingLayer::DoorWind,
+    DrawingLayer::Stair,
+    DrawingLayer::Roof,
+    DrawingLayer::WallCut,
+    DrawingLayer::Dim,
+    DrawingLayer::AnnoText,
+    DrawingLayer::TitleBlk,
+    DrawingLayer::Border,
 ];
 
-impl PbtLayer {
-    /// Returns all twelve [`PbtLayer`] variants in deterministic painter render order.
+impl DrawingLayer {
+    /// Returns all twelve [`DrawingLayer`] variants in deterministic painter render order.
     #[must_use]
-    pub const fn all() -> &'static [PbtLayer; 12] {
-        &ALL_PBT_LAYERS
+    pub const fn all() -> &'static [DrawingLayer; 12] {
+        &ALL_DRAWING_LAYERS
     }
 
-    /// Returns the canonical Malaysian PBT / OSC 3.0 layer name string.
+    /// Returns the canonical ISO 13567 / AIA layer name string.
     #[must_use]
     pub const fn name(self) -> &'static str {
         self.style().name
@@ -209,7 +209,7 @@ impl PbtLayer {
                 rgb: [0, 0, 0],
             },
             Self::TitleBlk => LayerStyle {
-                name: "A-TITLE-BLK",
+                name: "A-TITLEBLK",
                 aci_color: 7,
                 lineweight_mm: 0.35,
                 linetype: LineType::Continuous,
@@ -226,22 +226,22 @@ impl PbtLayer {
     }
 }
 
-/// Assigns a [`PbtLayer`] to a projected HLR segment using visibility and optional solid-index overrides.
+/// Assigns a [`DrawingLayer`] to a projected HLR segment using visibility and optional solid-index overrides.
 #[must_use]
 pub fn classify_segment_layer(
     seg: &ProjectedSegment,
-    solid_layers: &BTreeMap<u32, PbtLayer>,
-) -> PbtLayer {
+    solid_layers: &BTreeMap<u32, DrawingLayer>,
+) -> DrawingLayer {
     match seg.visibility {
-        SegmentVisibility::Hidden => PbtLayer::WallHidn,
+        SegmentVisibility::Hidden => DrawingLayer::WallHidn,
         SegmentVisibility::Cut => match seg.origin {
             EdgeOrigin::SectionCut(solid_id) => solid_layers
                 .get(&solid_id.index())
                 .copied()
-                .unwrap_or(PbtLayer::WallCut),
-            EdgeOrigin::BrepEdge(_) | EdgeOrigin::Silhouette(_) => PbtLayer::WallCut,
+                .unwrap_or(DrawingLayer::WallCut),
+            EdgeOrigin::BrepEdge(_) | EdgeOrigin::Silhouette(_) => DrawingLayer::WallCut,
         },
-        SegmentVisibility::Visible => PbtLayer::WallElev,
+        SegmentVisibility::Visible => DrawingLayer::WallElev,
     }
 }
 
@@ -252,13 +252,13 @@ mod tests {
     use cadr::brep::BrepModel;
     use cadr::hlr::{EdgeOrigin, HlrConfig, SegmentVisibility, ViewProjection, compute_hlr};
 
-    use super::{LineType, PbtLayer, classify_segment_layer};
+    use super::{DrawingLayer, LineType, classify_segment_layer};
     use crate::error::DrawError;
 
     #[test]
-    fn all_pbt_layers_have_unique_names_and_valid_styles() {
+    fn all_drawing_layers_have_unique_names_and_valid_styles() {
         let mut names = BTreeSet::new();
-        for &layer in PbtLayer::all() {
+        for &layer in DrawingLayer::all() {
             let style = layer.style();
             assert!(names.insert(style.name));
             assert!(style.name.starts_with("A-"));
@@ -267,11 +267,12 @@ mod tests {
             assert!(style.dxf_lineweight_hundredths() >= 13);
         }
         assert_eq!(names.len(), 12);
-        assert_eq!(PbtLayer::WallCut.name(), "A-WALL-CUT");
-        assert_eq!(PbtLayer::WallElev.name(), "A-WALL-ELEV");
-        assert_eq!(PbtLayer::WallHidn.name(), "A-WALL-HIDN");
-        assert_eq!(PbtLayer::WallHidn.style().linetype, LineType::Dashed);
-        assert_eq!(PbtLayer::Grid.style().linetype, LineType::Center);
+        assert_eq!(DrawingLayer::WallCut.name(), "A-WALL-CUT");
+        assert_eq!(DrawingLayer::WallElev.name(), "A-WALL-ELEV");
+        assert_eq!(DrawingLayer::WallHidn.name(), "A-WALL-HIDN");
+        assert_eq!(DrawingLayer::TitleBlk.name(), "A-TITLEBLK");
+        assert_eq!(DrawingLayer::WallHidn.style().linetype, LineType::Dashed);
+        assert_eq!(DrawingLayer::Grid.style().linetype, LineType::Center);
     }
 
     #[test]
@@ -296,12 +297,12 @@ mod tests {
         for seg in &drawing.segments {
             seen_layers.insert(classify_segment_layer(seg, &empty_map));
         }
-        assert!(seen_layers.contains(&PbtLayer::WallCut));
-        assert!(seen_layers.contains(&PbtLayer::WallElev));
-        assert!(seen_layers.contains(&PbtLayer::WallHidn));
+        assert!(seen_layers.contains(&DrawingLayer::WallCut));
+        assert!(seen_layers.contains(&DrawingLayer::WallElev));
+        assert!(seen_layers.contains(&DrawingLayer::WallHidn));
 
         let mut override_map = BTreeMap::new();
-        override_map.insert(solid.index(), PbtLayer::DoorWind);
+        override_map.insert(solid.index(), DrawingLayer::DoorWind);
         let cut_seg = drawing
             .segments
             .iter()
@@ -312,7 +313,7 @@ mod tests {
             .ok_or_else(|| DrawError::InvalidSheet("missing cut segment".to_owned()))?;
         assert_eq!(
             classify_segment_layer(cut_seg, &override_map),
-            PbtLayer::DoorWind
+            DrawingLayer::DoorWind
         );
         Ok(())
     }

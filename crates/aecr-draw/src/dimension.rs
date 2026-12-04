@@ -7,7 +7,7 @@ use cadr::hlr::{Aabb2, ViewProjection};
 use serde::{Deserialize, Serialize};
 
 use crate::error::DrawError;
-use crate::layers::PbtLayer;
+use crate::layers::DrawingLayer;
 use crate::paper::{DrawingScale, SheetPrimitive, TextAlign, world_2d_to_sheet_mm};
 
 /// Single measurement station along an architectural [`DimensionChain`].
@@ -30,8 +30,8 @@ pub struct DimensionChain {
     pub ticks: Vec<DimensionTick>,
     /// Perpendicular offset from the tick baseline to the dimension line in sheet millimeters.
     pub offset_mm: f64,
-    /// Assigned PBT layer (typically [`PbtLayer::Dim`]).
-    pub layer: PbtLayer,
+    /// Assigned drawing layer (typically [`DrawingLayer::Dim`]).
+    pub layer: DrawingLayer,
 }
 
 /// Projects `chain` into sheet millimeters, emitting extension lines, dimension line,
@@ -216,7 +216,7 @@ pub fn project_dimension_chain(
 }
 
 /// Extracts [`NodePayload::GridAxis`] datums from `pig`, projects grid lines clipped to
-/// `sheet_bounds`, and emits circular grid bubbles with centered labels on [`PbtLayer::Grid`].
+/// `sheet_bounds`, and emits circular grid bubbles with centered labels on [`DrawingLayer::Grid`].
 pub fn project_grid_axes(
     pig: &PigGraph,
     view: &ViewProjection,
@@ -314,18 +314,18 @@ fn emit_grid_axis_primitives(
     out.push(SheetPrimitive::Line {
         a: p0,
         b: p1,
-        layer: PbtLayer::Grid,
+        layer: DrawingLayer::Grid,
     });
     out.push(SheetPrimitive::Circle {
         center: bubble_center,
         radius: bubble_radius,
-        layer: PbtLayer::Grid,
+        layer: DrawingLayer::Grid,
     });
     out.push(SheetPrimitive::Text {
         pos: [bubble_center[0], bubble_center[1] - 0.35 * text_height],
         height_mm: text_height,
         content: label.to_owned(),
-        layer: PbtLayer::Grid,
+        layer: DrawingLayer::Grid,
         align: TextAlign::Center,
     });
 }
@@ -405,7 +405,7 @@ mod tests {
 
     use super::{DimensionChain, DimensionTick, project_dimension_chain, project_grid_axes};
     use crate::error::DrawError;
-    use crate::layers::PbtLayer;
+    use crate::layers::DrawingLayer;
     use crate::paper::{DrawingScale, SheetPrimitive};
 
     #[test]
@@ -430,7 +430,7 @@ mod tests {
                 },
             ],
             offset_mm: -8.0,
-            layer: PbtLayer::Dim,
+            layer: DrawingLayer::Dim,
         };
 
         let view = ViewProjection::plan([0.0, 0.0, 0.0], 20.0)?;
@@ -452,7 +452,7 @@ mod tests {
                 matches!(
                     p,
                     SheetPrimitive::Line {
-                        layer: PbtLayer::Dim,
+                        layer: DrawingLayer::Dim,
                         ..
                     }
                 )
@@ -514,7 +514,7 @@ mod tests {
                 matches!(
                     p,
                     SheetPrimitive::Circle {
-                        layer: PbtLayer::Grid,
+                        layer: DrawingLayer::Grid,
                         ..
                     }
                 )
@@ -525,7 +525,7 @@ mod tests {
             .filter_map(|p| match p {
                 SheetPrimitive::Text {
                     content,
-                    layer: PbtLayer::Grid,
+                    layer: DrawingLayer::Grid,
                     ..
                 } => Some(content.as_str()),
                 _ => None,
@@ -546,7 +546,7 @@ mod tests {
                 anchor: None,
             }],
             offset_mm: 5.0,
-            layer: PbtLayer::Dim,
+            layer: DrawingLayer::Dim,
         };
         let view = ViewProjection::plan([0.0, 0.0, 0.0], 10.0)?;
         let err = project_dimension_chain(&chain, &view, DrawingScale::scale_1_100(), [0.0, 0.0]);

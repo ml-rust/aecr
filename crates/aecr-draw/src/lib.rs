@@ -16,7 +16,7 @@ pub use export_dxf::{DxfVersion, to_dxf};
 pub use export_pdf::to_pdf;
 pub use export_svg::to_svg;
 pub use hatch::{HatchPattern, hatch_cut_loops};
-pub use layers::{LayerStyle, LineType, PbtLayer, classify_segment_layer};
+pub use layers::{DrawingLayer, LayerStyle, LineType, classify_segment_layer};
 pub use paper::{
     DrawingScale, PaperOrientation, PaperSize, SheetPrimitive, TextAlign, TitleBlockSpec,
     generate_scale_bar, generate_title_block,

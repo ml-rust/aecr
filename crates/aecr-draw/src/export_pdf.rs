@@ -248,7 +248,7 @@ mod tests {
 
     use super::{PT_PER_MM, to_pdf};
     use crate::error::DrawError;
-    use crate::layers::PbtLayer;
+    use crate::layers::DrawingLayer;
     use crate::paper::{PaperOrientation, PaperSize, SheetPrimitive, TextAlign, TitleBlockSpec};
     use crate::sheet::{EvaluatedSheet, Fmt4};
 
@@ -272,24 +272,24 @@ mod tests {
                             vec![[20.0, 20.0], [80.0, 20.0], [80.0, 60.0], [20.0, 60.0]],
                             vec![[35.0, 30.0], [35.0, 50.0], [65.0, 50.0], [65.0, 30.0]],
                         ],
-                        layer: PbtLayer::Hatch,
+                        layer: DrawingLayer::Hatch,
                         fill: true,
                     },
                     SheetPrimitive::Line {
                         a: [20.0, 10.0],
                         b: [100.0, 10.0],
-                        layer: PbtLayer::WallCut,
+                        layer: DrawingLayer::WallCut,
                     },
                     SheetPrimitive::Circle {
                         center: [90.0, 90.0],
                         radius: 4.0,
-                        layer: PbtLayer::Grid,
+                        layer: DrawingLayer::Grid,
                     },
                     SheetPrimitive::Text {
                         pos: [50.0, 75.0],
                         height_mm: 3.0,
-                        content: "PBT (TEST) \\OK".to_owned(),
-                        layer: PbtLayer::AnnoText,
+                        content: "CAD (TEST) \\OK".to_owned(),
+                        layer: DrawingLayer::AnnoText,
                         align: TextAlign::Left,
                     },
                 ],
