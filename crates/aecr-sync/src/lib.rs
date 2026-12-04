@@ -1,26 +1,13 @@
-//! ISO 19650 Workset CDE and element-borrow synchronization.
+//! ISO 19650 Common Data Environment, promotion gates, workset borrow leases, and Merkle delta sync.
 
-use serde::{Deserialize, Serialize};
+pub mod delta;
+pub mod error;
+pub mod gate;
+pub mod iso19650;
+pub mod workset;
 
-/// ISO 19650 container lifecycle state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CdeState {
-    /// Work in Progress (discipline-private authoring with element borrowing).
-    WorkInProgress,
-    /// Shared across disciplines after passing automated clash and rule checks.
-    Shared,
-    /// Approved and published for submission or construction.
-    Published,
-    /// Immutable historical record.
-    Archived,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::CdeState;
-
-    #[test]
-    fn cde_states_are_distinct() {
-        assert_ne!(CdeState::WorkInProgress, CdeState::Published);
-    }
-}
+pub use delta::{ConflictEntry, DeltaEnvelope, SyncApplyOutcome, apply_delta, export_delta};
+pub use error::SyncError;
+pub use gate::{archive_container, promote_to_published, promote_to_shared};
+pub use iso19650::{CdeState, ContainerId, ContainerMetadata, SuitabilityCode, TransitionRecord};
+pub use workset::{BorrowLease, WorksetRegistry};
