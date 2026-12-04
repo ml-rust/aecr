@@ -1,0 +1,17 @@
+[package]
+name = "aecr-draw"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Live 2D sheet engine, symbolic slicing, analytic HLR, and DXF/DWG/PDF-A export"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+aecr-pig = { workspace = true }
+cadr = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

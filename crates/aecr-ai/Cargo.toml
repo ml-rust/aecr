@@ -1,0 +1,18 @@
+[package]
+name = "aecr-ai"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Bounded spatial MCP tools, GBNF command schemas, and Spatial Diff Staging"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+aecr-pig = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

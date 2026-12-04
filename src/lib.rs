@@ -1,0 +1,10 @@
+//! Unified pure-Rust open-source AEC/BIM platform facade.
+
+pub use aecr_ai as ai;
+pub use aecr_arch as arch;
+pub use aecr_civil as civil;
+pub use aecr_codes as codes;
+pub use aecr_cost as cost;
+pub use aecr_draw as draw;
+pub use aecr_pig as pig;
+pub use aecr_sync as sync;

@@ -1,0 +1,18 @@
+[package]
+name = "aecr-civil"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Civil engineering authoring (TIN, earthworks, alignments) and hydr stormwater bridge"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+aecr-pig = { workspace = true }
+hydr = { workspace = true }
+solvr = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

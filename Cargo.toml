@@ -1,0 +1,82 @@
+[workspace]
+members = ["crates/*"]
+default-members = [".", "crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ml-rust/aecr"
+publish = false
+
+[workspace.dependencies]
+cadr = { version = "0.1", path = "../cadr", default-features = false }
+ifcr = { version = "0.1", path = "../ifcr", default-features = false }
+hydr = { version = "0.3", default-features = false }
+numr = { version = "1.0", default-features = false }
+solvr = { version = "0.6", default-features = false }
+thiserror = "2.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+aecr-pig = { path = "crates/aecr-pig", version = "=0.1.0", default-features = false }
+aecr-cost = { path = "crates/aecr-cost", version = "=0.1.0" }
+aecr-codes = { path = "crates/aecr-codes", version = "=0.1.0" }
+aecr-draw = { path = "crates/aecr-draw", version = "=0.1.0" }
+aecr-arch = { path = "crates/aecr-arch", version = "=0.1.0" }
+aecr-civil = { path = "crates/aecr-civil", version = "=0.1.0" }
+aecr-sync = { path = "crates/aecr-sync", version = "=0.1.0" }
+aecr-ai = { path = "crates/aecr-ai", version = "=0.1.0" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+
+[package]
+name = "aecr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Unified pure-Rust open-source AEC/BIM platform built on the ml-rust stack"
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish.workspace = true
+
+[dependencies]
+aecr-pig = { workspace = true, default-features = false }
+aecr-cost = { workspace = true }
+aecr-codes = { workspace = true }
+aecr-draw = { workspace = true }
+aecr-arch = { workspace = true }
+aecr-civil = { workspace = true }
+aecr-sync = { workspace = true }
+aecr-ai = { workspace = true }
+
+[features]
+default = ["rayon"]
+rayon = ["aecr-pig/rayon"]
+cuda = ["aecr-pig/cuda"]
+wgpu = ["aecr-pig/wgpu"]
+
+[lints]
+workspace = true
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

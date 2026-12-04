@@ -1,0 +1,18 @@
+[package]
+name = "aecr-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Headless CLI and MCP server binary for aecr"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+aecr-ai = { workspace = true }
+aecr-codes = { workspace = true }
+aecr-cost = { workspace = true }
+aecr-pig = { workspace = true }
+
+[lints]
+workspace = true
