@@ -14,6 +14,7 @@ dependencies = [
  "aecr-draw",
  "aecr-pig",
  "aecr-sync",
+ "aecr-view",
 ]
 
 [[package]]
@@ -135,6 +136,22 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-tungstenite 0.30.0",
+]
+
+[[package]]
+name = "aecr-view"
+version = "0.1.0"
+dependencies = [
+ "aecr-ai",
+ "aecr-pig",
+ "bytemuck",
+ "cadr",
+ "ifcr",
+ "numr",
+ "pollster",
+ "serde",
+ "thiserror",
+ "wgpu",
 ]
 
 [[package]]

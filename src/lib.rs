@@ -8,3 +8,4 @@ pub use aecr_cost as cost;
 pub use aecr_draw as draw;
 pub use aecr_pig as pig;
 pub use aecr_sync as sync;
+pub use aecr_view as view;

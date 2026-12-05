@@ -1,0 +1,22 @@
+//! Native and WASM `wgpu` 3D/2D BIM viewport reading `numr` GPU buffers via programmable vertex pulling.
+
+pub mod camera;
+pub mod error;
+mod math;
+pub mod picking;
+#[cfg(feature = "wgpu")]
+pub mod renderer;
+pub mod scene;
+pub mod section;
+
+pub use camera::{OrbitCamera, ProjectionMode, Ray3};
+pub use error::ViewError;
+pub use picking::{PickHit, SceneBvh, SceneTriangle};
+#[cfg(feature = "wgpu")]
+pub use renderer::{
+    FrameUniforms, RenderMode, RenderTarget, RendererConfig, ViewSurface, WgpuScenePipeline,
+};
+pub use scene::{OverlayState, SceneBuilder, SceneBuilderWithMesh, SceneMesh};
+pub use section::{
+    FACE_MAX_X, FACE_MAX_Y, FACE_MAX_Z, FACE_MIN_X, FACE_MIN_Y, FACE_MIN_Z, SectionBox,
+};
