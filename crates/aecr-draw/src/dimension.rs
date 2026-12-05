@@ -1,14 +1,17 @@
 //! Associative 2D dimension chains and `PigGraph` structural grid axis projection.
 
+use std::collections::BTreeMap;
 use std::f64::consts::FRAC_1_SQRT_2;
 
+use aecr_arch::WallSpec;
 use aecr_pig::{DatumAnchor, NodePayload, PigGraph};
-use cadr::hlr::{Aabb2, ViewProjection};
+use cadr::hlr::{Aabb2, ViewKind, ViewProjection};
 use serde::{Deserialize, Serialize};
 
 use crate::error::DrawError;
 use crate::layers::DrawingLayer;
 use crate::paper::{DrawingScale, SheetPrimitive, TextAlign, world_2d_to_sheet_mm};
+use crate::symbolic::collect_symbolic_walls;
 
 /// Single measurement station along an architectural [`DimensionChain`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -215,6 +218,13 @@ pub fn project_dimension_chain(
     Ok(out)
 }
 
+/// Configuration options for [`project_grid_axes_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GridOptions {
+    /// When `true`, places circular datum bubbles and labels at both ends of each projected grid line.
+    pub dual_bubbles: bool,
+}
+
 /// Extracts [`NodePayload::GridAxis`] datums from `pig`, projects grid lines clipped to
 /// `sheet_bounds`, and emits circular grid bubbles with centered labels on [`DrawingLayer::Grid`].
 pub fn project_grid_axes(
@@ -223,6 +233,26 @@ pub fn project_grid_axes(
     scale: DrawingScale,
     sheet_origin_mm: [f64; 2],
     sheet_bounds: Aabb2,
+) -> Result<Vec<SheetPrimitive>, DrawError> {
+    project_grid_axes_with_options(
+        pig,
+        view,
+        scale,
+        sheet_origin_mm,
+        sheet_bounds,
+        GridOptions::default(),
+    )
+}
+
+/// Extracts [`NodePayload::GridAxis`] datums from `pig`, projects grid lines clipped to
+/// `sheet_bounds`, and emits single-end or dual-end grid bubbles per `options`.
+pub fn project_grid_axes_with_options(
+    pig: &PigGraph,
+    view: &ViewProjection,
+    scale: DrawingScale,
+    sheet_origin_mm: [f64; 2],
+    sheet_bounds: Aabb2,
+    options: GridOptions,
 ) -> Result<Vec<SheetPrimitive>, DrawError> {
     if !sheet_origin_mm[0].is_finite() || !sheet_origin_mm[1].is_finite() {
         return Err(DrawError::InvalidSheet(
@@ -266,16 +296,31 @@ pub fn project_grid_axes(
                 continue;
             }
             let u = [seg_dx / seg_len, seg_dy / seg_len];
-            let bubble_center = [
+            out.push(SheetPrimitive::Line {
+                a: p0,
+                b: p1,
+                layer: DrawingLayer::Grid,
+            });
+            if options.dual_bubbles {
+                let start_bubble = [
+                    p0[0] - u[0] * BUBBLE_RADIUS_MM,
+                    p0[1] - u[1] * BUBBLE_RADIUS_MM,
+                ];
+                emit_grid_bubble(
+                    &mut out,
+                    start_bubble,
+                    BUBBLE_RADIUS_MM,
+                    TEXT_HEIGHT_MM,
+                    label,
+                );
+            }
+            let end_bubble = [
                 p1[0] + u[0] * BUBBLE_RADIUS_MM,
                 p1[1] + u[1] * BUBBLE_RADIUS_MM,
             ];
-
-            emit_grid_axis_primitives(
+            emit_grid_bubble(
                 &mut out,
-                p0,
-                p1,
-                bubble_center,
+                end_bubble,
                 BUBBLE_RADIUS_MM,
                 TEXT_HEIGHT_MM,
                 label,
@@ -285,12 +330,23 @@ pub fn project_grid_axes(
             if (bounds.min[0]..=bounds.max[0]).contains(&a_mm[0]) && bounds.max[1] > bounds.min[1] {
                 let p0 = [a_mm[0], bounds.min[1]];
                 let p1 = [a_mm[0], bounds.max[1]];
-                let bubble_center = [a_mm[0], bounds.max[1] + BUBBLE_RADIUS_MM];
-                emit_grid_axis_primitives(
+                out.push(SheetPrimitive::Line {
+                    a: p0,
+                    b: p1,
+                    layer: DrawingLayer::Grid,
+                });
+                if options.dual_bubbles {
+                    emit_grid_bubble(
+                        &mut out,
+                        [a_mm[0], bounds.min[1] - BUBBLE_RADIUS_MM],
+                        BUBBLE_RADIUS_MM,
+                        TEXT_HEIGHT_MM,
+                        label,
+                    );
+                }
+                emit_grid_bubble(
                     &mut out,
-                    p0,
-                    p1,
-                    bubble_center,
+                    [a_mm[0], bounds.max[1] + BUBBLE_RADIUS_MM],
                     BUBBLE_RADIUS_MM,
                     TEXT_HEIGHT_MM,
                     label,
@@ -302,20 +358,13 @@ pub fn project_grid_axes(
     Ok(out)
 }
 
-fn emit_grid_axis_primitives(
+fn emit_grid_bubble(
     out: &mut Vec<SheetPrimitive>,
-    p0: [f64; 2],
-    p1: [f64; 2],
     bubble_center: [f64; 2],
     bubble_radius: f64,
     text_height: f64,
     label: &str,
 ) {
-    out.push(SheetPrimitive::Line {
-        a: p0,
-        b: p1,
-        layer: DrawingLayer::Grid,
-    });
     out.push(SheetPrimitive::Circle {
         center: bubble_center,
         radius: bubble_radius,
@@ -328,6 +377,270 @@ fn emit_grid_axis_primitives(
         layer: DrawingLayer::Grid,
         align: TextAlign::Center,
     });
+}
+
+/// Builds deterministic 3D [`DimensionChain`] definitions for orthogonal grid-axis bays
+/// and wall overall/opening spans on [`DrawingLayer::Dim`].
+#[must_use]
+pub fn build_auto_dimension_chains(
+    pig: Option<&PigGraph>,
+    walls: &[WallSpec],
+) -> Vec<DimensionChain> {
+    let combined_walls = collect_symbolic_walls(walls, pig);
+    build_auto_dimension_chains_with_walls(pig, &combined_walls)
+}
+
+fn build_auto_dimension_chains_with_walls(
+    pig: Option<&PigGraph>,
+    combined_walls: &[WallSpec],
+) -> Vec<DimensionChain> {
+    let mut chains = Vec::new();
+
+    if let Some(graph) = pig {
+        append_grid_auto_chains(graph, &mut chains);
+    }
+
+    for wall in combined_walls {
+        append_wall_auto_chains(wall, &mut chains);
+    }
+
+    chains
+}
+
+/// Automatically generates and projects orthogonal grid-axis dimension chains and wall
+/// overall/opening dimension chains on [`DrawingLayer::Dim`].
+pub fn auto_dimension_chains(
+    pig: Option<&PigGraph>,
+    walls: &[WallSpec],
+    view: &ViewProjection,
+    scale: DrawingScale,
+    sheet_origin_mm: [f64; 2],
+) -> Result<Vec<SheetPrimitive>, DrawError> {
+    if !sheet_origin_mm[0].is_finite() || !sheet_origin_mm[1].is_finite() {
+        return Err(DrawError::InvalidSheet(
+            "auto_dimension_chains sheet_origin_mm must be finite".to_owned(),
+        ));
+    }
+
+    let combined_walls = collect_symbolic_walls(walls, pig);
+    let mut chains = build_auto_dimension_chains_with_walls(pig, &combined_walls);
+    if matches!(view.kind(), ViewKind::Section | ViewKind::Elevation) {
+        for wall in &combined_walls {
+            if wall.height_m.is_finite() && wall.height_m > 1e-6 {
+                chains.push(DimensionChain {
+                    id: format!("wall-{}-height", wall.id),
+                    ticks: vec![
+                        DimensionTick {
+                            label: None,
+                            world_point: [wall.start[0], wall.start[1], wall.base_elevation_m],
+                            anchor: None,
+                        },
+                        DimensionTick {
+                            label: None,
+                            world_point: [
+                                wall.start[0],
+                                wall.start[1],
+                                wall.base_elevation_m + wall.height_m,
+                            ],
+                            anchor: None,
+                        },
+                    ],
+                    offset_mm: 8.0,
+                    layer: DrawingLayer::Dim,
+                });
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for chain in &chains {
+        match project_dimension_chain(chain, view, scale, sheet_origin_mm) {
+            Ok(prims) => out.extend(prims),
+            // Skip chains whose ticks collapse along the view direction (for example in section/elevation).
+            Err(DrawError::InvalidDimension(_)) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(out)
+}
+
+fn append_grid_auto_chains(graph: &PigGraph, out: &mut Vec<DimensionChain>) {
+    struct GridEntry {
+        u: [f64; 2],
+        n_pos: [f64; 2],
+        station: f64,
+        u_min: f64,
+    }
+
+    let mut families: BTreeMap<(i64, i64), Vec<GridEntry>> = BTreeMap::new();
+    for node in graph.nodes().values() {
+        let NodePayload::GridAxis { start, end, .. } = &node.payload else {
+            continue;
+        };
+        let dx = end[0] - start[0];
+        let dy = end[1] - start[1];
+        let len = dx.hypot(dy);
+        if !len.is_finite() || len <= 1e-6 {
+            continue;
+        }
+        let mut ux = dx / len;
+        let mut uy = dy / len;
+        if ux < -1e-6 || (ux.abs() <= 1e-6 && uy < 0.0) {
+            ux = -ux;
+            uy = -uy;
+        }
+        let mut nx = -uy;
+        let mut ny = ux;
+        if nx < -1e-6 || (nx.abs() <= 1e-6 && ny < 0.0) {
+            nx = -nx;
+            ny = -ny;
+        }
+        let station = start[0] * nx + start[1] * ny;
+        let ua = start[0] * ux + start[1] * uy;
+        let ub = end[0] * ux + end[1] * uy;
+        let key = ((nx * 1e6).round() as i64, (ny * 1e6).round() as i64);
+        families.entry(key).or_default().push(GridEntry {
+            u: [ux, uy],
+            n_pos: [nx, ny],
+            station,
+            u_min: ua.min(ub),
+        });
+    }
+
+    for (fam_idx, entries) in families.values().enumerate() {
+        if entries.len() < 2 {
+            continue;
+        }
+        let Some(first_entry) = entries.first() else {
+            continue;
+        };
+        let u = first_entry.u;
+        let n_pos = first_entry.n_pos;
+        let u_min = entries
+            .iter()
+            .map(|e| e.u_min)
+            .fold(f64::INFINITY, f64::min);
+
+        let mut stations: Vec<f64> = entries.iter().map(|e| e.station).collect();
+        stations.sort_by(f64::total_cmp);
+        stations.dedup_by(|a, b| (*a - *b).abs() <= 1e-5);
+        if stations.len() < 2 {
+            continue;
+        }
+
+        // Normal of chain along +n_pos is [-n_pos[1], n_pos[0]]. Offset toward -u outside grid lines.
+        let chain_n = [-n_pos[1], n_pos[0]];
+        let sign = if chain_n[0] * u[0] + chain_n[1] * u[1] >= 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+
+        let make_tick = |s: f64| DimensionTick {
+            label: None,
+            world_point: [
+                s * n_pos[0] + u_min * u[0],
+                s * n_pos[1] + u_min * u[1],
+                0.0,
+            ],
+            anchor: None,
+        };
+
+        let ticks: Vec<DimensionTick> = stations.iter().copied().map(make_tick).collect();
+        out.push(DimensionChain {
+            id: format!("grid-{fam_idx}-bays"),
+            ticks,
+            offset_mm: sign * 12.0,
+            layer: DrawingLayer::Dim,
+        });
+
+        if stations.len() >= 3
+            && let (Some(&s_first), Some(&s_last)) = (stations.first(), stations.last())
+        {
+            out.push(DimensionChain {
+                id: format!("grid-{fam_idx}-overall"),
+                ticks: vec![make_tick(s_first), make_tick(s_last)],
+                offset_mm: sign * 20.0,
+                layer: DrawingLayer::Dim,
+            });
+        }
+    }
+}
+
+fn append_wall_auto_chains(wall: &WallSpec, out: &mut Vec<DimensionChain>) {
+    let dx = wall.end[0] - wall.start[0];
+    let dy = wall.end[1] - wall.start[1];
+    let len = dx.hypot(dy);
+    if !len.is_finite() || len <= 1e-6 {
+        return;
+    }
+    let total_t = wall.assembly.total_thickness_m();
+    if !total_t.is_finite() || total_t <= 0.0 {
+        return;
+    }
+
+    let u = [dx / len, dy / len];
+    let n = [-u[1], u[0]];
+    let half_t = 0.5 * total_t;
+
+    let pt_at = |s: f64| -> [f64; 3] {
+        [
+            wall.start[0] + s * u[0] - half_t * n[0],
+            wall.start[1] + s * u[1] - half_t * n[1],
+            wall.base_elevation_m,
+        ]
+    };
+
+    let overall_chain = |offset_mm: f64| DimensionChain {
+        id: format!("wall-{}-overall", wall.id),
+        ticks: vec![
+            DimensionTick {
+                label: None,
+                world_point: pt_at(0.0),
+                anchor: None,
+            },
+            DimensionTick {
+                label: None,
+                world_point: pt_at(len),
+                anchor: None,
+            },
+        ],
+        offset_mm,
+        layer: DrawingLayer::Dim,
+    };
+
+    if wall.openings.is_empty() {
+        out.push(overall_chain(-8.0));
+        return;
+    }
+
+    let mut stations = vec![0.0_f64, len];
+    for op in &wall.openings {
+        let s0 = op.offset_along_m.clamp(0.0, len);
+        let s1 = (op.offset_along_m + op.width_m).clamp(0.0, len);
+        stations.push(s0);
+        stations.push(s1);
+    }
+    stations.sort_by(f64::total_cmp);
+    stations.dedup_by(|a, b| (*a - *b).abs() <= 1e-5);
+
+    if stations.len() >= 2 {
+        out.push(DimensionChain {
+            id: format!("wall-{}-openings", wall.id),
+            ticks: stations
+                .into_iter()
+                .map(|s| DimensionTick {
+                    label: None,
+                    world_point: pt_at(s),
+                    anchor: None,
+                })
+                .collect(),
+            offset_mm: -8.0,
+            layer: DrawingLayer::Dim,
+        });
+    }
+
+    out.push(overall_chain(-14.0));
 }
 
 fn format_metric_span(span_m: f64) -> String {
@@ -400,10 +713,17 @@ fn clip_segment_to_aabb(a: [f64; 2], b: [f64; 2], box2: Aabb2) -> Option<([f64; 
 
 #[cfg(test)]
 mod tests {
-    use aecr_pig::{ContentHash, ElementGuid, NodeId, NodeKind, NodePayload, PigGraph, PigNode};
+    use aecr_arch::{LayerFunction, OpeningKind, OpeningSpec, WallAssembly, WallLayer, WallSpec};
+    use aecr_cost::WorkSection;
+    use aecr_pig::{
+        ContentHash, DatumAnchor, ElementGuid, NodeId, NodeKind, NodePayload, PigGraph, PigNode,
+    };
     use cadr::hlr::{Aabb2, ViewProjection};
 
-    use super::{DimensionChain, DimensionTick, project_dimension_chain, project_grid_axes};
+    use super::{
+        DimensionChain, DimensionTick, GridOptions, auto_dimension_chains, project_dimension_chain,
+        project_grid_axes, project_grid_axes_with_options,
+    };
     use crate::error::DrawError;
     use crate::layers::DrawingLayer;
     use crate::paper::{DrawingScale, SheetPrimitive};
@@ -551,6 +871,130 @@ mod tests {
         let view = ViewProjection::plan([0.0, 0.0, 0.0], 10.0)?;
         let err = project_dimension_chain(&chain, &view, DrawingScale::scale_1_100(), [0.0, 0.0]);
         assert!(matches!(err, Err(DrawError::InvalidDimension(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn dual_bubbles_and_auto_dimension_chains_cover_grids_and_walls() -> Result<(), DrawError> {
+        let mut pig = PigGraph::new();
+        for (id, name, start, end, label) in [
+            (1, "Grid A", [-1.0, 0.0], [9.0, 0.0], "A"),
+            (2, "Grid B", [-1.0, 5.0], [9.0, 5.0], "B"),
+            (3, "Grid 1", [0.0, -1.0], [0.0, 6.0], "1"),
+            (4, "Grid 2", [4.0, -1.0], [4.0, 6.0], "2"),
+            (5, "Grid 3", [8.0, -1.0], [8.0, 6.0], "3"),
+        ] {
+            pig.insert_node(PigNode {
+                id: NodeId(id),
+                guid: ElementGuid::from_seed(name.as_bytes()),
+                name: name.to_owned(),
+                kind: NodeKind::Datum,
+                inputs: vec![],
+                anchors: vec![],
+                payload: NodePayload::GridAxis {
+                    start,
+                    end,
+                    label: label.to_owned(),
+                },
+                content_hash: ContentHash::ZERO,
+            })?;
+        }
+
+        let view = ViewProjection::plan([4.0, 2.5, 0.0], 20.0)?;
+        let bounds = Aabb2 {
+            min: [20.0, 10.0],
+            max: [410.0, 287.0],
+        };
+        let dual_prims = project_grid_axes_with_options(
+            &pig,
+            &view,
+            DrawingScale::scale_1_100(),
+            [150.0, 120.0],
+            bounds,
+            GridOptions { dual_bubbles: true },
+        )?;
+        let bubble_count = dual_prims
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p,
+                    SheetPrimitive::Circle {
+                        layer: DrawingLayer::Grid,
+                        ..
+                    }
+                )
+            })
+            .count();
+        // 5 grid axes * 2 bubbles each = 10 circles.
+        assert_eq!(bubble_count, 10);
+
+        let wall = WallSpec {
+            id: "W-AUTO".to_owned(),
+            guid: ElementGuid::from_seed(b"w-auto"),
+            start: [0.0, 0.0],
+            end: [8.0, 0.0],
+            base_anchor: DatumAnchor::LevelDatum {
+                level_id: NodeId(10),
+                elevation_offset_m: 0.0,
+            },
+            top_anchor: None,
+            start_grid: None,
+            end_grid: None,
+            base_elevation_m: 0.0,
+            height_m: 3.0,
+            assembly: WallAssembly {
+                name: "200mm Wall".to_owned(),
+                layers: vec![WallLayer::new(
+                    "Core",
+                    LayerFunction::Core,
+                    0.20,
+                    "Concrete",
+                )],
+            },
+            openings: vec![OpeningSpec {
+                id: "WIN-AUTO".to_owned(),
+                guid: ElementGuid::from_seed(b"win-auto"),
+                host_wall_id: "W-AUTO".to_owned(),
+                kind: OpeningKind::Window {
+                    glazing_ratio: 0.8,
+                    openable_vent_ratio: 0.5,
+                },
+                offset_along_m: 2.0,
+                width_m: 1.5,
+                sill_m: 0.9,
+                head_m: 2.1,
+                frame_depth_m: 0.12,
+                rate_code: "ISO-WIN".to_owned(),
+            }],
+            work_section: WorkSection::BrickworkAndBlockwork,
+            rate_code: "ISO-CONC".to_owned(),
+        };
+
+        let dim_prims = auto_dimension_chains(
+            Some(&pig),
+            &[wall],
+            &view,
+            DrawingScale::scale_1_100(),
+            [150.0, 120.0],
+        )?;
+        assert!(!dim_prims.is_empty());
+        assert!(dim_prims.iter().all(|p| p.layer() == DrawingLayer::Dim));
+
+        let texts: Vec<&str> = dim_prims
+            .iter()
+            .filter_map(|p| match p {
+                SheetPrimitive::Text { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        for expected in [
+            "4.000 m", "5.000 m", "8.000 m", "2.000 m", "1.500 m", "4.500 m",
+        ] {
+            assert!(
+                texts.contains(&expected),
+                "missing expected auto-dim label {expected} in {texts:?}"
+            );
+        }
         Ok(())
     }
 }
