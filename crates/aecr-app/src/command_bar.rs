@@ -21,7 +21,7 @@ role <arch|struct|civil|mep|qs|codes> | level <name> <elev_m> | \
 box <name> <x,y,z> <dx,dy,dz> | cyl <name> <x,y,z> <r> <h> | \
 wall <name> <x0,y0> <x1,y1> <h> [t] | delete | \
 borrow | release | promote <shared|published> [waiver] | \
-ai-tools | ai-failing | ai-boq | ai <json> | \
+ai-tools | ai-failing | ai-boq | ai-endpoint <url> [model] | ai <json> | \
 save <path> | open <path> | export-ifc <path> | import-ifc <path> | \
 export-svg <path> | export-pdf <path> | export-dxf <path> | export-boq <path> | \
 export-xlsx <path> | export-dossier <path> | export-bbs <path> | export-saf <path>";
@@ -102,6 +102,13 @@ pub enum ParsedCommand {
     AiFailing,
     /// Query the live 5D BOQ summary through the Sovereign AI bridge.
     AiBoq,
+    /// Configure the Sovereign AI (`blazr` / OpenAI-compatible) endpoint URL and optional model.
+    AiEndpoint {
+        /// Base URL of the OpenAI-compatible API (for example, `http://127.0.0.1:8080/v1`).
+        base_url: String,
+        /// Optional model name override.
+        model: Option<String>,
+    },
     /// Execute a raw JSON-encoded [`AiToolCall`] through the Sovereign AI MCP router.
     AiJson(String),
     /// Save the active project to an `.aecr` store file.
@@ -220,6 +227,19 @@ pub fn parse_command_line(input: &str) -> Result<ParsedCommand, AppError> {
             expect_args::<0>(verb, args)?;
             Ok(ParsedCommand::AiBoq)
         }
+        "ai-endpoint" => match args {
+            [base_url] => Ok(ParsedCommand::AiEndpoint {
+                base_url: base_url.clone(),
+                model: None,
+            }),
+            [base_url, model] => Ok(ParsedCommand::AiEndpoint {
+                base_url: base_url.clone(),
+                model: Some(model.clone()),
+            }),
+            _ => Err(AppError::InvalidInput(
+                "usage: ai-endpoint <url> [model]".to_owned(),
+            )),
+        },
         "role" => {
             let [raw_role] = expect_args(verb, args)?;
             let role = WorkspaceRole::parse_slug(raw_role).ok_or_else(|| {
@@ -424,6 +444,28 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
             run_ai_tool_call(state, AiToolCall::GetFailingVerifications { tier: None })?
         }
         ParsedCommand::AiBoq => run_ai_boq_summary(state)?,
+        ParsedCommand::AiEndpoint { base_url, model } => {
+            let trimmed_url = base_url.trim();
+            if trimmed_url.is_empty() {
+                return Err(AppError::InvalidInput(
+                    "ai-endpoint URL must not be empty".to_owned(),
+                ));
+            }
+            state.ai_endpoint.base_url = trimmed_url.to_owned();
+            if let Some(m) = model {
+                let trimmed_model = m.trim();
+                if trimmed_model.is_empty() {
+                    return Err(AppError::InvalidInput(
+                        "ai-endpoint model must not be empty".to_owned(),
+                    ));
+                }
+                state.ai_endpoint.model = trimmed_model.to_owned();
+            }
+            format!(
+                "AI endpoint: {} (model: {})",
+                state.ai_endpoint.base_url, state.ai_endpoint.model
+            )
+        }
         ParsedCommand::AiJson(raw_json) => run_ai_tool_json(state, &raw_json)?,
         ParsedCommand::Save(path) => {
             save_project_store(state, &path)?;
@@ -833,6 +875,15 @@ mod tests {
 
         let boq_msg = execute_command_line(&mut state, "ai-boq")?;
         assert!(boq_msg.contains("get_cost_summary"));
+
+        let endpoint_msg = execute_command_line(
+            &mut state,
+            "ai-endpoint http://127.0.0.1:9090/v1 qwen3-coder",
+        )?;
+        assert!(endpoint_msg.contains("http://127.0.0.1:9090/v1"));
+        assert!(endpoint_msg.contains("qwen3-coder"));
+        assert_eq!(state.ai_endpoint.base_url, "http://127.0.0.1:9090/v1");
+        assert_eq!(state.ai_endpoint.model, "qwen3-coder");
 
         let raw_ai_msg = execute_command_line(
             &mut state,

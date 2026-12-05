@@ -28,6 +28,9 @@ pub enum AppError {
     /// Spatial Diff Staging or AI tool error.
     #[error("AI staging error: {0}")]
     Ai(#[from] AiError),
+    /// Sovereign AI HTTP client or chat-completion protocol error.
+    #[error("AI client error: {0}")]
+    AiClient(String),
     /// Parametric architectural primitive error.
     #[error("architecture error: {0}")]
     Arch(#[from] ArchError),

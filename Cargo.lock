@@ -147,6 +147,7 @@ dependencies = [
  "aecr-view",
  "anyrender",
  "anyrender_vello_cpu",
+ "axum",
  "blitz-dom",
  "blitz-paint",
  "blitz-traits",
@@ -156,8 +157,10 @@ dependencies = [
  "numr",
  "peniko",
  "png",
+ "reqwest",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
  "wgpu 30.0.2",
 ]
 
@@ -5109,6 +5112,7 @@ dependencies = [
  "rustls-pki-types",
  "rustls-platform-verifier",
  "serde",
+ "serde_json",
  "serde_urlencoded",
  "sync_wrapper",
  "tokio",

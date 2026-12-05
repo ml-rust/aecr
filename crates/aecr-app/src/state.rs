@@ -24,6 +24,7 @@ use cadr::hlr::Aabb3;
 use numr::runtime::cpu::{CpuDevice, CpuRuntime};
 
 use crate::ai_bridge::AiLogEntry;
+use crate::ai_client::AiEndpointConfig;
 use crate::cde::{CdeSession, PromotionDecision};
 use crate::error::AppError;
 use crate::shortcuts::ShortcutAction;
@@ -251,6 +252,8 @@ pub struct AppState {
     pub cde: CdeSession,
     /// Chronological log of Sovereign AI MCP tool invocations and results.
     pub ai_log: Vec<AiLogEntry>,
+    /// Active Sovereign AI (`blazr` / OpenAI-compatible) endpoint configuration.
+    pub ai_endpoint: AiEndpointConfig,
     /// Active cost rate book used for BOQ compilation and AI diff cost deltas.
     pub rate_book: RateBook,
     /// Active region code for cost scaling.
@@ -719,6 +722,7 @@ impl AppState {
             diff_session,
             cde,
             ai_log: Vec::new(),
+            ai_endpoint: AiEndpointConfig::default(),
             rate_book,
             region,
             boq: None,

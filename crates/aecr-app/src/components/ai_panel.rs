@@ -5,30 +5,92 @@ use aecr_cost::format_minor_units;
 use dioxus_native::prelude::*;
 
 use crate::ai_bridge::{run_ai_boq_summary, run_ai_tool_call, run_ai_tool_json};
+use crate::ai_client::{apply_ai_outcome, send_ai_prompt};
 use crate::state::AppState;
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 const JSON_PLACEHOLDER: &str = r#"{"tool":"get_failing_verifications","args":{"tier":null}}"#;
+const PROMPT_PLACEHOLDER: &str = "Ask blazr / AI...";
 
 /// Sovereign AI tool dispatch controls, MCP call log, and Spatial Diff Accept/Reject/Commit UI.
 #[component]
 pub fn AiPanel() -> Element {
     let mut state = use_context::<Signal<AppState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+    let mut prompt_input = use_signal(String::new);
+    let mut ai_busy = use_signal(|| false);
     let mut json_input = use_signal(String::new);
 
     let tool_count = mcp_tool_definitions().len();
-    let (groups, ai_log) = {
+    let (groups, ai_log, endpoint_header) = {
         let app = state.read();
         let recent_log: Vec<_> = app.ai_log.iter().rev().take(8).cloned().collect();
-        (app.diff_session.groups().to_vec(), recent_log)
+        (
+            app.diff_session.groups().to_vec(),
+            recent_log,
+            format!(
+                "Endpoint: {} · Model: {}",
+                app.ai_endpoint.base_url, app.ai_endpoint.model
+            ),
+        )
     };
     let has_accepted = groups
         .iter()
         .any(|g| g.status == DiffReviewStatus::Accepted);
+    let is_busy = *ai_busy.read();
 
     rsx! {
         div { class: "ai-panel",
+            div { class: "ai-toolbar",
+                span { class: "badge badge-selected", "Sovereign AI" }
+                span { class: "inspector-field-label", "{endpoint_header}" }
+            }
+
+            div { class: "ai-json-row",
+                input {
+                    class: "command-input",
+                    r#type: "text",
+                    placeholder: PROMPT_PLACEHOLDER,
+                    disabled: is_busy,
+                    value: "{prompt_input}",
+                    oninput: move |evt| prompt_input.set(evt.value()),
+                }
+                button {
+                    class: "btn btn-active",
+                    disabled: is_busy,
+                    onclick: move |_| {
+                        let prompt = prompt_input.read().trim().to_owned();
+                        if prompt.is_empty() {
+                            state.write().status_message = "AI prompt must not be empty".to_owned();
+                            return;
+                        }
+                        let config = state.read().ai_endpoint.clone();
+                        ai_busy.set(true);
+                        state.write().status_message = format!("Asking {}...", config.model);
+                        spawn(async move {
+                            let result = send_ai_prompt(&prompt, &config).await;
+                            {
+                                let mut app = state.write();
+                                match result {
+                                    Ok(outcome) => {
+                                        if let Err(err) = apply_ai_outcome(&mut app, &outcome) {
+                                            app.status_message = format!("AI apply error: {err}");
+                                        } else {
+                                            sync_bridge(&bridge.read(), &app);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        app.status_message = format!("AI request error: {err}");
+                                    }
+                                }
+                            }
+                            ai_busy.set(false);
+                        });
+                    },
+                    if is_busy { "Sending..." } else { "Ask AI" }
+                }
+            }
+
             div { class: "ai-toolbar",
                 span { class: "badge badge-selected", "MCP Tools: {tool_count}" }
                 button {
@@ -90,7 +152,7 @@ pub fn AiPanel() -> Element {
                 button {
                     class: "btn btn-active",
                     onclick: move |_| {
-                        let raw = json_input.read().clone();
+                        let raw = json_input.read();
                         let mut app = state.write();
                         if let Err(err) = run_ai_tool_json(&mut app, &raw) {
                             app.status_message = format!("AI tool error: {err}");
