@@ -50,8 +50,14 @@ pub enum CheckKind {
     GlobalFea,
     /// Background 2D shallow-water stormwater and drainage simulation.
     Hydraulics2d,
-    /// Background MEP thermal load and duct/pipe network loop balance.
+    /// Background MEP thermal load and envelope thermal transfer checks.
     MepThermal,
+    /// Background electrical AC power flow, IEC 60909 short-circuit, and cable sizing checks.
+    ElectricalPower,
+    /// Background MEP pressurized pipe network GGA hydraulic balance and velocity checks.
+    MepHydraulics,
+    /// Background fire sprinkler remote-area hydraulic and water-supply checks.
+    FireSprinkler,
 }
 
 impl CheckKind {
@@ -63,9 +69,12 @@ impl CheckKind {
             | Self::NarrowClash
             | Self::GeometricTakeoff
             | Self::AlgebraicCodeCheck => VerificationTier::Tier1Commit,
-            Self::GlobalFea | Self::Hydraulics2d | Self::MepThermal => {
-                VerificationTier::Tier2Background
-            }
+            Self::GlobalFea
+            | Self::Hydraulics2d
+            | Self::MepThermal
+            | Self::ElectricalPower
+            | Self::MepHydraulics
+            | Self::FireSprinkler => VerificationTier::Tier2Background,
         }
     }
 }
@@ -457,6 +466,19 @@ mod tests {
             revision: rev2,
         })?;
         assert!(pipeline.can_promote_to_shared(rev2, 0).is_ok());
+
+        assert_eq!(
+            CheckKind::ElectricalPower.default_tier(),
+            VerificationTier::Tier2Background
+        );
+        assert_eq!(
+            CheckKind::MepHydraulics.default_tier(),
+            VerificationTier::Tier2Background
+        );
+        assert_eq!(
+            CheckKind::FireSprinkler.default_tier(),
+            VerificationTier::Tier2Background
+        );
 
         let rev3 = RevisionId(3);
         assert!(pipeline.can_promote_to_shared(rev3, 0).is_err());

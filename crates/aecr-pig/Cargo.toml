@@ -10,7 +10,10 @@ publish.workspace = true
 
 [dependencies]
 cadr = { workspace = true, default-features = false }
+electr = { workspace = true, default-features = false }
+femr = { workspace = true, default-features = false }
 ifcr = { workspace = true, default-features = false }
+mepr = { workspace = true, default-features = false }
 numr = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -18,9 +21,30 @@ thiserror = { workspace = true }
 
 [features]
 default = ["rayon"]
-rayon = ["numr/rayon", "cadr/rayon", "ifcr/rayon"]
-cuda = ["numr/cuda", "cadr/cuda", "ifcr/cuda"]
-wgpu = ["numr/wgpu", "cadr/wgpu", "ifcr/wgpu"]
+rayon = [
+    "numr/rayon",
+    "cadr/rayon",
+    "ifcr/rayon",
+    "femr/rayon",
+    "electr/rayon",
+    "mepr/rayon",
+]
+cuda = [
+    "numr/cuda",
+    "cadr/cuda",
+    "ifcr/cuda",
+    "femr/cuda",
+    "electr/cuda",
+    "mepr/cuda",
+]
+wgpu = [
+    "numr/wgpu",
+    "cadr/wgpu",
+    "ifcr/wgpu",
+    "femr/wgpu",
+    "electr/wgpu",
+    "mepr/wgpu",
+]
 
 [lints]
 workspace = true

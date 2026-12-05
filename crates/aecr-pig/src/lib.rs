@@ -6,6 +6,7 @@ pub mod datum;
 pub mod error;
 pub mod graph;
 pub mod ids;
+pub mod physics;
 pub mod verify;
 
 pub use bridge::{CachedSolid, CadrGeometryCache, Mat4, eval_node_world_matrices};
@@ -17,6 +18,11 @@ pub use datum::{
 pub use error::PigError;
 pub use graph::{NodeKind, NodePayload, PigGraph, PigNode, PigSnapshot};
 pub use ids::{ActorId, ContentHash, ElementGuid, NodeId, RevisionId, Sha256Hasher};
+pub use physics::{
+    DisciplineRunReport, PigPhysicsSpec, Tier2Config, Tier2Report, parse_physics_spec,
+    register_and_run_tier2, register_and_run_tier2_cpu, verify_snapshot_tier2,
+    verify_snapshot_tier2_cpu,
+};
 pub use verify::{
     CheckKind, Diagnostic, DiagnosticSeverity, VerificationPipeline, VerificationRecord,
     VerificationState, VerificationTier, WaiverRecord,

@@ -72,6 +72,42 @@ pub enum PigError {
     /// Underlying `numr` tensor runtime error.
     #[error("tensor runtime error: {0}")]
     Numr(#[from] numr::error::Error),
+
+    /// Underlying structural FEA model or solver error.
+    #[error("structural FEA error: {0}")]
+    Femr(#[from] femr::core::FemrError),
+
+    /// Underlying structural design code or member check error.
+    #[error("structural design error: {0}")]
+    FemrDesign(#[from] femr::design::DesignError),
+
+    /// Underlying electrical power network model error.
+    #[error("electrical network error: {0}")]
+    Electr(#[from] electr::core::ElectrError),
+
+    /// Underlying AC power flow solver error.
+    #[error("electrical power flow error: {0}")]
+    ElectrFlow(#[from] electr::flow::FlowError),
+
+    /// Underlying IEC 60909 short-circuit fault analysis error.
+    #[error("electrical fault error: {0}")]
+    ElectrFault(#[from] electr::fault::FaultError),
+
+    /// Underlying electrical cable sizing or protection coordination error.
+    #[error("electrical protection error: {0}")]
+    ElectrProtect(#[from] electr::protect::ProtectError),
+
+    /// Underlying MEP thermal, psychrometric, or core validation error.
+    #[error("MEP core/thermal error: {0}")]
+    Mepr(#[from] mepr::core::MeprError),
+
+    /// Underlying MEP pressurized pipe or duct network hydraulic error.
+    #[error("MEP fluid network error: {0}")]
+    MeprFluid(#[from] mepr::fluid::FluidError),
+
+    /// Underlying fire sprinkler hydraulic or hazard criteria error.
+    #[error("MEP fire sprinkler error: {0}")]
+    MeprFire(#[from] mepr::fire::FireError),
 }
 
 #[cfg(test)]
