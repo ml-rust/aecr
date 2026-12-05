@@ -271,7 +271,7 @@ fn replay_and_verify(bus: &mut CommandBus, envelope: &DeltaEnvelope) -> Result<(
     Ok(())
 }
 
-fn collect_affected_nodes(records: &[CommandRecord]) -> BTreeSet<NodeId> {
+pub(crate) fn collect_affected_nodes(records: &[CommandRecord]) -> BTreeSet<NodeId> {
     let mut nodes = BTreeSet::new();
     for rec in records {
         extend_record_affected_nodes(rec, &mut nodes);
