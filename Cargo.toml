@@ -77,7 +77,9 @@ aecr-sync = { workspace = true }
 aecr-ai = { workspace = true }
 aecr-view = { workspace = true }
 cadr = { workspace = true, default-features = false }
+femr = { workspace = true, default-features = false }
 ifcr = { workspace = true, default-features = false }
+mepr = { workspace = true, default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
