@@ -2,6 +2,10 @@
 
 use std::path::PathBuf;
 
+use aecr_ai::AiToolCall;
+use aecr_sync::CdeState;
+
+use crate::ai_bridge::{list_mcp_tools, run_ai_boq_summary, run_ai_tool_call, run_ai_tool_json};
 use crate::error::AppError;
 use crate::io::{
     SheetExportFormat, export_boq_csv, export_ifc_file, export_sheet_file, import_ifc_file,
@@ -15,6 +19,8 @@ const HELP_TEXT: &str = "Commands: help | undo | redo | fit | section | verify |
 role <arch|struct|civil|mep|qs|codes> | level <name> <elev_m> | \
 box <name> <x,y,z> <dx,dy,dz> | cyl <name> <x,y,z> <r> <h> | \
 wall <name> <x0,y0> <x1,y1> <h> [t] | delete | \
+borrow | release | promote <shared|published> [waiver] | \
+ai-tools | ai-failing | ai-boq | ai <json> | \
 save <path> | open <path> | export-ifc <path> | import-ifc <path> | \
 export-svg <path> | export-pdf <path> | export-dxf <path> | export-boq <path>";
 
@@ -77,6 +83,25 @@ pub enum ParsedCommand {
     },
     /// Delete the currently selected PIG nodes.
     Delete,
+    /// Acquire ISO 19650 workset borrow locks on currently selected nodes.
+    Borrow,
+    /// Release ISO 19650 workset borrow locks on selected nodes (or all owned locks).
+    Release,
+    /// Promote the ISO 19650 CDE container to `target`, optionally recording a waiver reason.
+    Promote {
+        /// Target ISO 19650 lifecycle state (`Shared`, `Published`, or `Archived`).
+        target: CdeState,
+        /// Optional signed waiver justification for `WIP -> Shared`.
+        waiver: Option<String>,
+    },
+    /// List canonical Sovereign AI MCP tool names.
+    AiTools,
+    /// Query failing verification checks through the Sovereign AI MCP router.
+    AiFailing,
+    /// Query the live 5D BOQ summary through the Sovereign AI bridge.
+    AiBoq,
+    /// Execute a raw JSON-encoded [`AiToolCall`] through the Sovereign AI MCP router.
+    AiJson(String),
     /// Save the active project to an `.aecr` store file.
     Save(PathBuf),
     /// Open an `.aecr` project store file, replacing the active workbench state.
@@ -97,6 +122,15 @@ pub enum ParsedCommand {
 
 /// Parses a single Rhino-style command bar string into a [`ParsedCommand`].
 pub fn parse_command_line(input: &str) -> Result<ParsedCommand, AppError> {
+    let trimmed = input.trim();
+    if let Some(raw_json) = strip_raw_verb(trimmed, "ai") {
+        let payload = raw_json.trim();
+        if payload.is_empty() {
+            return Err(AppError::InvalidInput("usage: ai <json>".to_owned()));
+        }
+        return Ok(ParsedCommand::AiJson(payload.to_owned()));
+    }
+
     let tokens = tokenize(input)?;
     let Some((verb, args)) = tokens.split_first() else {
         return Err(AppError::InvalidInput(
@@ -132,6 +166,49 @@ pub fn parse_command_line(input: &str) -> Result<ParsedCommand, AppError> {
         "delete" | "del" => {
             expect_args::<0>(verb, args)?;
             Ok(ParsedCommand::Delete)
+        }
+        "borrow" => {
+            expect_args::<0>(verb, args)?;
+            Ok(ParsedCommand::Borrow)
+        }
+        "release" => {
+            expect_args::<0>(verb, args)?;
+            Ok(ParsedCommand::Release)
+        }
+        "promote" => {
+            let Some((raw_target, rest)) = args.split_first() else {
+                return Err(AppError::InvalidInput(
+                    "usage: promote <shared|published> [waiver]".to_owned(),
+                ));
+            };
+            let target = match raw_target.to_ascii_lowercase().as_str() {
+                "shared" => CdeState::Shared,
+                "published" | "publish" => CdeState::Published,
+                "archived" | "archive" => CdeState::Archived,
+                _ => {
+                    return Err(AppError::InvalidInput(format!(
+                        "unknown CDE state '{raw_target}'; expected shared|published|archived"
+                    )));
+                }
+            };
+            let waiver = if rest.is_empty() {
+                None
+            } else {
+                Some(rest.join(" "))
+            };
+            Ok(ParsedCommand::Promote { target, waiver })
+        }
+        "ai-tools" => {
+            expect_args::<0>(verb, args)?;
+            Ok(ParsedCommand::AiTools)
+        }
+        "ai-failing" => {
+            expect_args::<0>(verb, args)?;
+            Ok(ParsedCommand::AiFailing)
+        }
+        "ai-boq" => {
+            expect_args::<0>(verb, args)?;
+            Ok(ParsedCommand::AiBoq)
         }
         "role" => {
             let [raw_role] = expect_args(verb, args)?;
@@ -301,6 +378,27 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
             let count = state.delete_selected()?;
             format!("Deleted {count} element(s)")
         }
+        ParsedCommand::Borrow => {
+            let count = state.borrow_selected()?;
+            format!("Borrowed {count} node(s)")
+        }
+        ParsedCommand::Release => {
+            let count = state.release_selected()?;
+            format!("Released {count} workset lock(s)")
+        }
+        ParsedCommand::Promote { target, waiver } => {
+            let next = state.promote_cde(target, waiver)?;
+            format!("Promoted CDE container to {next}")
+        }
+        ParsedCommand::AiTools => {
+            let tools = list_mcp_tools();
+            format!("MCP tools ({}): {}", tools.len(), tools.join(", "))
+        }
+        ParsedCommand::AiFailing => {
+            run_ai_tool_call(state, AiToolCall::GetFailingVerifications { tier: None })?
+        }
+        ParsedCommand::AiBoq => run_ai_boq_summary(state)?,
+        ParsedCommand::AiJson(raw_json) => run_ai_tool_json(state, &raw_json)?,
         ParsedCommand::Save(path) => {
             save_project_store(state, &path)?;
             format!("Saved project store to {}", path.display())
@@ -357,6 +455,19 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
     };
     state.status_message = msg.clone();
     Ok(msg)
+}
+
+fn strip_raw_verb<'a>(trimmed: &'a str, verb: &str) -> Option<&'a str> {
+    let prefix = trimmed.get(..verb.len())?;
+    if !prefix.eq_ignore_ascii_case(verb) {
+        return None;
+    }
+    let rest = trimmed.get(verb.len()..)?;
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        Some(rest)
+    } else {
+        None
+    }
 }
 
 fn tokenize(input: &str) -> Result<Vec<String>, AppError> {
@@ -605,6 +716,49 @@ mod tests {
         for p in [store_path, ifc_path, svg_path, pdf_path, dxf_path, boq_path] {
             let _ = std::fs::remove_file(p);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn executes_cde_workset_promotion_and_ai_commands() -> Result<(), AppError> {
+        use aecr_pig::NodeId;
+        use aecr_sync::CdeState;
+
+        let mut state = AppState::with_demo_scene()?;
+        state.select_node(Some(NodeId(10)));
+
+        let borrow_msg = execute_command_line(&mut state, "borrow")?;
+        assert!(borrow_msg.contains("Borrowed 1"));
+        assert!(state.cde.worksets.owner_of(NodeId(10)).is_some());
+
+        let release_msg = execute_command_line(&mut state, "release")?;
+        assert!(release_msg.contains("Released 1"));
+        assert!(state.cde.worksets.owner_of(NodeId(10)).is_none());
+
+        let promote_shared = execute_command_line(&mut state, "promote shared")?;
+        assert!(promote_shared.contains("Shared"));
+        assert_eq!(state.cde.state(), CdeState::Shared);
+
+        let promote_pub = execute_command_line(&mut state, "promote published")?;
+        assert!(promote_pub.contains("Published"));
+        assert_eq!(state.cde.state(), CdeState::Published);
+
+        let tools_msg = execute_command_line(&mut state, "ai-tools")?;
+        assert!(tools_msg.contains("query_by_bbox"));
+        assert!(tools_msg.contains("propose_commands"));
+
+        let failing_msg = execute_command_line(&mut state, "ai-failing")?;
+        assert!(failing_msg.contains("get_failing_verifications"));
+
+        let boq_msg = execute_command_line(&mut state, "ai-boq")?;
+        assert!(boq_msg.contains("get_cost_summary"));
+
+        let raw_ai_msg = execute_command_line(
+            &mut state,
+            r#"ai {"tool":"query_by_bbox","args":{"min":[-1,-1,-1],"max":[12,10,5],"limit":10}}"#,
+        )?;
+        assert!(raw_ai_msg.contains("Ground Slab"));
+        assert_eq!(state.ai_log.len(), 3);
         Ok(())
     }
 }

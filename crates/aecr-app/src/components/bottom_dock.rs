@@ -1,12 +1,12 @@
-//! Bottom tabbed dock: Diagnostics, AI Diff staging, 5D Cost BOQ, and Command Bus log.
+//! Bottom tabbed dock: Diagnostics, AI Diff & MCP Tools, 5D Cost BOQ, CDE Sync, and Command Log.
 
-use aecr_ai::DiffReviewStatus;
 use aecr_cost::format_minor_units;
 use aecr_pig::VerificationState;
 use dioxus_native::prelude::*;
 
+use crate::components::ai_panel::AiPanel;
+use crate::components::cde_panel::CdePanel;
 use crate::state::{AppState, DockTab};
-use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 /// Tabbed bottom engineering dock.
 #[component]
@@ -16,8 +16,9 @@ pub fn BottomDock() -> Element {
 
     let tabs = [
         (DockTab::Diagnostics, "Diagnostics"),
-        (DockTab::AiDiff, "AI Diff"),
+        (DockTab::AiDiff, "AI Diff & Tools"),
         (DockTab::CostBoq, "Cost BOQ"),
+        (DockTab::CdeSync, "CDE Sync"),
         (DockTab::CommandLog, "Command Log"),
     ];
 
@@ -38,8 +39,9 @@ pub fn BottomDock() -> Element {
             div { class: "panel-scroll",
                 match active_tab {
                     DockTab::Diagnostics => rsx! { DiagnosticsTab {} },
-                    DockTab::AiDiff => rsx! { AiDiffTab {} },
+                    DockTab::AiDiff => rsx! { AiPanel {} },
                     DockTab::CostBoq => rsx! { CostBoqTab {} },
+                    DockTab::CdeSync => rsx! { CdePanel {} },
                     DockTab::CommandLog => rsx! { CommandLogTab {} },
                 }
             }
@@ -93,91 +95,6 @@ fn DiagnosticsTab() -> Element {
                                 td { span { class: "badge {badge}", "{rec.state:?}" } }
                                 td { "{rec.revision.get()}" }
                                 td { "{summary}" }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[component]
-fn AiDiffTab() -> Element {
-    let mut state = use_context::<Signal<AppState>>();
-    let bridge = use_context::<CopyValue<SharedViewportBridge>>();
-
-    let groups = state.read().diff_session.groups().to_vec();
-    let has_accepted = groups
-        .iter()
-        .any(|g| g.status == DiffReviewStatus::Accepted);
-
-    rsx! {
-        div {
-            if groups.is_empty() {
-                div { class: "empty-hint", "No staged AI Spatial Diff groups." }
-            } else {
-                div { style: "margin-bottom: 8px;",
-                    button {
-                        class: "btn btn-active",
-                        disabled: !has_accepted,
-                        onclick: move |_| {
-                            let mut app = state.write();
-                            if let Err(err) = app.commit_accepted_diffs() {
-                                app.status_message = format!("Commit error: {err}");
-                            }
-                            sync_bridge(&bridge.read(), &app);
-                        },
-                        "Commit Accepted"
-                    }
-                }
-                for group in groups {
-                    {
-                        let gid = group.id;
-                        let cost_label = match (group.estimated_cost_delta_minor, group.currency.as_ref()) {
-                            (Some(delta), Some(cur)) => format!("{} {}", cur.0, format_minor_units(delta, cur)),
-                            _ => "N/A".to_owned(),
-                        };
-                        let diff_summary = format!(
-                            "+{} / ~{} / -{} nodes · Cost delta: {} · Status: {:?}",
-                            group.added_nodes.len(),
-                            group.modified_nodes.len(),
-                            group.removed_nodes.len(),
-                            cost_label,
-                            group.status
-                        );
-                        rsx! {
-                            div { key: "{gid}", class: "diff-card",
-                                div {
-                                    strong { "#{gid} {group.label}" }
-                                    div { class: "inspector-field-label", "{diff_summary}" }
-                                }
-                                div { class: "toolbar-group",
-                                    button {
-                                        class: "btn btn-accept",
-                                        disabled: group.status != DiffReviewStatus::Pending,
-                                        onclick: move |_| {
-                                            let mut app = state.write();
-                                            if let Err(err) = app.accept_diff_group(gid) {
-                                                app.status_message = format!("Accept error: {err}");
-                                            }
-                                            sync_bridge(&bridge.read(), &app);
-                                        },
-                                        "Accept"
-                                    }
-                                    button {
-                                        class: "btn btn-reject",
-                                        disabled: group.status != DiffReviewStatus::Pending,
-                                        onclick: move |_| {
-                                            let mut app = state.write();
-                                            if let Err(err) = app.reject_diff_group(gid) {
-                                                app.status_message = format!("Reject error: {err}");
-                                            }
-                                            sync_bridge(&bridge.read(), &app);
-                                        },
-                                        "Reject"
-                                    }
-                                }
                             }
                         }
                     }

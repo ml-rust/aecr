@@ -13,12 +13,15 @@ use aecr_pig::{
     Diagnostic, DiagnosticSeverity, ElementGuid, NodeId, NodeKind, NodePayload, PigNode,
     RevisionId, VerificationPipeline, VerificationState, VerificationTier,
 };
+use aecr_sync::CdeState;
 use aecr_view::{
     OrbitCamera, OverlayState, ProjectionMode, RenderMode, SceneBuilder, SceneBvh, SectionBox,
 };
 use cadr::hlr::Aabb3;
 use numr::runtime::cpu::{CpuDevice, CpuRuntime};
 
+use crate::ai_bridge::AiLogEntry;
+use crate::cde::{CdeSession, PromotionDecision};
 use crate::error::AppError;
 use crate::shortcuts::ShortcutAction;
 
@@ -120,6 +123,8 @@ pub enum DockTab {
     AiDiff,
     /// Live 5D Bill of Quantities (BOQ) compiled from PIG solids.
     CostBoq,
+    /// ISO 19650 Common Data Environment workset locks and promotion gate.
+    CdeSync,
     /// Immutable Command Bus transaction audit log.
     CommandLog,
 }
@@ -135,6 +140,10 @@ pub struct AppState {
     pub verification: VerificationPipeline,
     /// Non-mutating AI Spatial Diff Staging session.
     pub diff_session: SpatialDiffSession,
+    /// ISO 19650 Common Data Environment session, workset borrow locks, and promotion gate.
+    pub cde: CdeSession,
+    /// Chronological log of Sovereign AI MCP tool invocations and results.
+    pub ai_log: Vec<AiLogEntry>,
     /// Active cost rate book used for BOQ compilation and AI diff cost deltas.
     pub rate_book: RateBook,
     /// Active region code for cost scaling.
@@ -384,11 +393,15 @@ impl AppState {
             },
         )?;
 
+        let cde = CdeSession::new_default(bus.graph().revision(), bus.graph().root_hash())?;
+
         let mut state = Self {
             bus,
             cadr_cache: CadrGeometryCache::new(),
             verification,
             diff_session,
+            cde,
+            ai_log: Vec::new(),
             rate_book,
             region,
             boq: None,
@@ -698,6 +711,54 @@ impl AppState {
             "Tier 2 physics ({verdict}): {active_count} active discipline(s), {diag_count} diagnostic(s)"
         );
         Ok(report)
+    }
+
+    /// Acquires exclusive ISO 19650 workset borrow leases on all currently selected PIG nodes.
+    pub fn borrow_selected(&mut self) -> Result<usize, AppError> {
+        let nodes: Vec<NodeId> = self.selected.iter().copied().collect();
+        let ts = self.next_timestamp();
+        let count = self.cde.borrow_nodes(&nodes, ts)?;
+        self.status_message = self.cde.last_sync_summary.clone();
+        Ok(count)
+    }
+
+    /// Releases ISO 19650 workset borrow leases on selected nodes (or all leases held by the
+    /// active actor when nothing is selected).
+    pub fn release_selected(&mut self) -> Result<usize, AppError> {
+        let nodes: Vec<NodeId> = self.selected.iter().copied().collect();
+        let count = self.cde.release_nodes(&nodes)?;
+        self.status_message = self.cde.last_sync_summary.clone();
+        Ok(count)
+    }
+
+    /// Evaluates the ISO 19650 CDE promotion gate for transitioning to `target`.
+    #[must_use]
+    pub fn check_cde_promotion(&self, target: CdeState) -> PromotionDecision {
+        self.cde
+            .check_promotion(&self.verification, self.bus.graph().revision(), 0, target)
+    }
+
+    /// Promotes the active ISO 19650 container to `target`, applying an optional waiver for
+    /// `WIP -> Shared` when explicitly provided.
+    pub fn promote_cde(
+        &mut self,
+        target: CdeState,
+        waiver: Option<String>,
+    ) -> Result<CdeState, AppError> {
+        let rev = self.bus.graph().revision();
+        let root_hash = self.bus.graph().root_hash();
+        let ts = self.next_timestamp();
+        let next = self.cde.promote(
+            &mut self.verification,
+            rev,
+            0,
+            root_hash,
+            target,
+            waiver,
+            ts,
+        )?;
+        self.status_message = self.cde.last_sync_summary.clone();
+        Ok(next)
     }
 
     fn lowest_level_datum(&self) -> Option<(NodeId, f64)> {
@@ -1046,6 +1107,8 @@ impl AppState {
     fn after_graph_mutation(&mut self, affected_nodes: &[NodeId]) -> Result<(), AppError> {
         self.verification.mark_stale_for_nodes(affected_nodes);
         let rev = self.bus.graph().revision();
+        let root_hash = self.bus.graph().root_hash();
+        self.cde.sync_graph_head(rev, root_hash);
         record_tier1_pass(&mut self.verification, rev);
         self.rebuild_cpu_scene()
     }

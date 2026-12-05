@@ -1,6 +1,8 @@
 //! Modular Dioxus Native UI components for the `aecr` desktop workbench.
 
+mod ai_panel;
 mod bottom_dock;
+mod cde_panel;
 mod command_bar;
 mod create_palette;
 mod inspector;

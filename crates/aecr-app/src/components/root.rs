@@ -109,13 +109,39 @@ fn GlobalShortcutsHost() -> Element {
 
 #[cfg(test)]
 mod tests {
-    use dioxus_native::prelude::VirtualDom;
+    use dioxus_native::prelude::*;
 
     use super::RootApp;
+    use crate::components::ai_panel::AiPanel;
+    use crate::components::cde_panel::CdePanel;
+    use crate::state::AppState;
+    use crate::viewport_bridge::{SharedViewportBridge, new_shared_bridge};
 
     #[test]
     fn root_app_headless_vdom_rebuilds_without_window() {
         let mut dom = VirtualDom::new(RootApp);
+        dom.rebuild_in_place();
+    }
+
+    #[component]
+    fn CdeAndAiPanelsHarness() -> Element {
+        let Ok(initial_state) = AppState::with_demo_scene() else {
+            return rsx! {};
+        };
+        let state = use_context_provider(|| Signal::new(initial_state));
+        let _bridge: CopyValue<SharedViewportBridge> = use_context_provider(|| {
+            let snapshot = state.read();
+            CopyValue::new(new_shared_bridge(&snapshot))
+        });
+        rsx! {
+            CdePanel {}
+            AiPanel {}
+        }
+    }
+
+    #[test]
+    fn cde_and_ai_panels_headless_vdom_rebuild_cleanly() {
+        let mut dom = VirtualDom::new(CdeAndAiPanelsHarness);
         dom.rebuild_in_place();
     }
 }

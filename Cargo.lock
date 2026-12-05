@@ -141,6 +141,7 @@ dependencies = [
  "aecr-cost",
  "aecr-draw",
  "aecr-pig",
+ "aecr-sync",
  "aecr-view",
  "anyrender",
  "blitz-dom",
@@ -149,6 +150,7 @@ dependencies = [
  "kurbo",
  "numr",
  "peniko",
+ "serde_json",
  "thiserror 2.0.21",
  "wgpu 30.0.2",
 ]

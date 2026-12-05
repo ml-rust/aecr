@@ -6,6 +6,7 @@ use aecr_arch::ArchError;
 use aecr_cost::CostError;
 use aecr_draw::DrawError;
 use aecr_pig::PigError;
+use aecr_sync::SyncError;
 use aecr_view::ViewError;
 use thiserror::Error;
 
@@ -15,6 +16,9 @@ pub enum AppError {
     /// Parametric Intent Graph or Command Bus error.
     #[error("PIG error: {0}")]
     Pig(#[from] PigError),
+    /// ISO 19650 CDE lifecycle, promotion gate, or workset borrow error.
+    #[error("CDE sync error: {0}")]
+    Sync(#[from] SyncError),
     /// 3D viewport, camera, section box, or scene build error.
     #[error("view error: {0}")]
     View(#[from] ViewError),
