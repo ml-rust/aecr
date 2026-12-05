@@ -162,13 +162,30 @@ fn validate_tool_call(call: &AiToolCall) -> Result<(), AiError> {
     }
 }
 
-/// Returns a JSON Schema (draft 2020-12) describing all MCP tools represented by [`AiToolCall`].
-pub fn tool_json_schema() -> Value {
-    let tools = vec![
-        tool_variant_schema(
-            "query_by_bbox",
-            "Query spatial nodes whose extents intersect a 3D world-meter bounding box.",
-            json!({
+/// Standard Model Context Protocol (MCP) tool descriptor for `tools/list`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpToolDef {
+    /// Canonical `snake_case` MCP tool name.
+    pub name: String,
+    /// Human-readable description of what the tool does.
+    pub description: String,
+    /// Self-contained JSON Schema draft 2020-12 object describing the tool's `arguments`.
+    #[serde(rename = "inputSchema")]
+    pub input_schema: Value,
+}
+
+struct ToolSpec {
+    name: &'static str,
+    description: &'static str,
+    args_schema: Value,
+}
+
+fn all_tool_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "query_by_bbox",
+            description: "Query spatial nodes whose extents intersect a 3D world-meter bounding box.",
+            args_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["min", "max", "limit"],
@@ -178,11 +195,11 @@ pub fn tool_json_schema() -> Value {
                     "limit": { "type": "integer", "minimum": 1, "maximum": MAX_QUERY_LIMIT }
                 }
             }),
-        ),
-        tool_variant_schema(
-            "query_by_kind",
-            "Query Parametric Intent Graph nodes filtered by NodeKind.",
-            json!({
+        },
+        ToolSpec {
+            name: "query_by_kind",
+            description: "Query Parametric Intent Graph nodes filtered by NodeKind.",
+            args_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["kind", "limit"],
@@ -191,11 +208,11 @@ pub fn tool_json_schema() -> Value {
                     "limit": { "type": "integer", "minimum": 1, "maximum": MAX_QUERY_LIMIT }
                 }
             }),
-        ),
-        tool_variant_schema(
-            "get_failing_verifications",
-            "List failing verification checks optionally filtered by VerificationTier.",
-            json!({
+        },
+        ToolSpec {
+            name: "get_failing_verifications",
+            description: "List failing verification checks optionally filtered by VerificationTier.",
+            args_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["tier"],
@@ -208,11 +225,11 @@ pub fn tool_json_schema() -> Value {
                     }
                 }
             }),
-        ),
-        tool_variant_schema(
-            "query_cost_rate",
-            "Look up a schedule unit rate scaled to a target region.",
-            json!({
+        },
+        ToolSpec {
+            name: "query_cost_rate",
+            description: "Look up a schedule unit rate scaled to a target region.",
+            args_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["rate_code", "region"],
@@ -221,11 +238,11 @@ pub fn tool_json_schema() -> Value {
                     "region": { "type": "string", "minLength": 2, "maxLength": 32 }
                 }
             }),
-        ),
-        tool_variant_schema(
-            "query_code_thresholds",
-            "Look up statutory building code thresholds for a jurisdiction and purpose group.",
-            json!({
+        },
+        ToolSpec {
+            name: "query_code_thresholds",
+            description: "Look up statutory building code thresholds for a jurisdiction and purpose group.",
+            args_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["jurisdiction", "purpose_group"],
@@ -234,11 +251,11 @@ pub fn tool_json_schema() -> Value {
                     "purpose_group": { "$ref": "#/$defs/PurposeGroup" }
                 }
             }),
-        ),
-        tool_variant_schema(
-            "propose_commands",
-            "Propose an atomic Command batch for dry-run Spatial Diff Staging.",
-            json!({
+        },
+        ToolSpec {
+            name: "propose_commands",
+            description: "Propose an atomic Command batch for dry-run Spatial Diff Staging.",
+            args_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["group_label", "commands"],
@@ -251,11 +268,11 @@ pub fn tool_json_schema() -> Value {
                     }
                 }
             }),
-        ),
-        tool_variant_schema(
-            "propose_rehost_orphan",
-            "Propose rehosting an orphaned datum anchor to a newly resolved anchor.",
-            json!({
+        },
+        ToolSpec {
+            name: "propose_rehost_orphan",
+            description: "Propose rehosting an orphaned datum anchor to a newly resolved anchor.",
+            args_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["id", "anchor_index", "new_anchor"],
@@ -265,11 +282,11 @@ pub fn tool_json_schema() -> Value {
                     "new_anchor": { "$ref": "#/$defs/DatumAnchor" }
                 }
             }),
-        ),
-        tool_variant_schema(
-            "propose_conflict_resolution",
-            "Propose a conflict resolution policy for an over-constrained node.",
-            json!({
+        },
+        ToolSpec {
+            name: "propose_conflict_resolution",
+            description: "Propose a conflict resolution policy for an over-constrained node.",
+            args_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["id", "resolution"],
@@ -278,8 +295,40 @@ pub fn tool_json_schema() -> Value {
                     "resolution": { "$ref": "#/$defs/ConflictResolution" }
                 }
             }),
-        ),
-    ];
+        },
+    ]
+}
+
+/// Returns standard MCP tool definitions (`name`, `description`, `inputSchema`) for all eight
+/// [`AiToolCall`] variants.
+pub fn mcp_tool_definitions() -> Vec<McpToolDef> {
+    let defs = schema_defs();
+    all_tool_specs()
+        .into_iter()
+        .map(|spec| {
+            let mut input_schema = spec.args_schema;
+            if let Some(obj) = input_schema.as_object_mut() {
+                obj.insert(
+                    "$schema".to_owned(),
+                    Value::String("https://json-schema.org/draft/2020-12/schema".to_owned()),
+                );
+                obj.insert("$defs".to_owned(), defs.clone());
+            }
+            McpToolDef {
+                name: spec.name.to_owned(),
+                description: spec.description.to_owned(),
+                input_schema,
+            }
+        })
+        .collect()
+}
+
+/// Returns a JSON Schema (draft 2020-12) describing all MCP tools represented by [`AiToolCall`].
+pub fn tool_json_schema() -> Value {
+    let tools: Vec<Value> = all_tool_specs()
+        .into_iter()
+        .map(|spec| tool_variant_schema(spec.name, spec.description, spec.args_schema))
+        .collect();
 
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -774,7 +823,8 @@ mod tests {
     };
 
     use super::{
-        AiToolCall, MAX_QUERY_LIMIT, parse_tool_call_json, tool_gbnf_grammar, tool_json_schema,
+        AiToolCall, MAX_QUERY_LIMIT, McpToolDef, mcp_tool_definitions, parse_tool_call_json,
+        tool_gbnf_grammar, tool_json_schema,
     };
     use crate::error::AiError;
 
@@ -972,6 +1022,31 @@ mod tests {
             Some("string")
         );
         assert_eq!(MAX_QUERY_LIMIT, 50);
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_tool_definitions_expose_all_eight_tools_with_input_schema() -> Result<(), AiError> {
+        let defs: Vec<McpToolDef> = mcp_tool_definitions();
+        assert_eq!(defs.len(), ALL_TOOL_NAMES.len());
+        let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ALL_TOOL_NAMES);
+
+        for def in &defs {
+            assert!(!def.description.trim().is_empty());
+            assert_eq!(
+                def.input_schema.get("$schema").and_then(|v| v.as_str()),
+                Some("https://json-schema.org/draft/2020-12/schema")
+            );
+            assert_eq!(
+                def.input_schema.get("type").and_then(|v| v.as_str()),
+                Some("object")
+            );
+            assert!(def.input_schema.get("$defs").is_some());
+            let json = serde_json::to_value(def)?;
+            assert!(json.get("inputSchema").is_some());
+            assert!(json.get("input_schema").is_none());
+        }
         Ok(())
     }
 
