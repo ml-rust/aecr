@@ -13,9 +13,12 @@ name = "aecr-app"
 path = "src/main.rs"
 
 [dependencies]
+aecr = { path = "../..", features = ["wgpu", "store"] }
 aecr-ai = { workspace = true }
+aecr-arch = { workspace = true }
 aecr-cost = { workspace = true }
-aecr-pig = { workspace = true }
+aecr-draw = { workspace = true }
+aecr-pig = { workspace = true, features = ["store"] }
 aecr-view = { workspace = true, features = ["wgpu"] }
 anyrender = "0.15"
 blitz-dom = { version = "=0.3.0-beta.6", default-features = false, features = ["custom-widget"] }

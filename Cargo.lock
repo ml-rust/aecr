@@ -135,8 +135,11 @@ dependencies = [
 name = "aecr-app"
 version = "0.2.0"
 dependencies = [
+ "aecr",
  "aecr-ai",
+ "aecr-arch",
  "aecr-cost",
+ "aecr-draw",
  "aecr-pig",
  "aecr-view",
  "anyrender",

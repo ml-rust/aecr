@@ -1,0 +1,285 @@
+//! Pure-Rust headless file I/O for `.aecr` project stores, IFC4/4.3 STEP, 2D vector sheets, and
+//! 5D BOQ CSV export.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use aecr::ifc::{
+    IfcExportConfig, IfcImportConfig, IfcImportReport, export_pig_to_ifc, import_ifc_into_bus,
+};
+use aecr_draw::{
+    DrawingScale, DrawingSheet, HatchPattern, PaperOrientation, PaperSize, SheetFormat,
+    SheetViewport, TitleBlockSpec,
+};
+use aecr_pig::store::PigStore;
+use aecr_pig::{ActorId, NodePayload};
+use cadr::brep::BrepModel;
+use cadr::hlr::{HlrConfig, SectionPlane, SectionVolume, ViewProjection};
+
+use crate::error::AppError;
+use crate::state::AppState;
+
+/// Supported 2D vector drawing sheet export formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SheetExportFormat {
+    /// Deterministic Scalable Vector Graphics (SVG).
+    Svg,
+    /// Pure-Rust ISO 19005-2 PDF/A-2b archival vector document.
+    PdfA2b,
+    /// Pure-ASCII AutoCAD DXF Release 2000 (`AC1015`).
+    DxfR2000,
+}
+
+impl SheetExportFormat {
+    const fn to_draw_format(self) -> SheetFormat {
+        match self {
+            Self::Svg => SheetFormat::Svg,
+            Self::PdfA2b => SheetFormat::PdfA2b,
+            Self::DxfR2000 => SheetFormat::DxfR2000,
+        }
+    }
+}
+
+/// Persists the complete [`AppState`] graph and [`aecr_pig::CommandBus`] history into an ACID
+/// `redb` + `rkyv` `.aecr` project store at `path`.
+pub fn save_project_store(state: &AppState, path: &Path) -> Result<(), AppError> {
+    let store = PigStore::open(path)?;
+    store.save_full(&state.bus)?;
+    Ok(())
+}
+
+/// Opens an `.aecr` project store at `path`, verifies Merkle integrity, restores the full
+/// [`aecr_pig::PigGraph`] and [`aecr_pig::CommandBus`] history, and rebuilds CPU BVH and BOQ.
+pub fn open_project_store(path: &Path) -> Result<AppState, AppError> {
+    if !path.exists() {
+        return Err(AppError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("project store not found: {}", path.display()),
+        )));
+    }
+    let store = PigStore::open(path)?;
+    store.verify_integrity()?;
+    let bus = store.load_bus()?;
+    AppState::from_bus(bus, format!("Opened {}", path.display()))
+}
+
+/// Exports the active [`AppState`] graph snapshot as IFC4.3 ADD2 STEP Part 21 to `path`,
+/// returning the number of bytes written.
+pub fn export_ifc_file(state: &AppState, path: &Path) -> Result<usize, AppError> {
+    let snapshot = state.bus.snapshot();
+    let step = export_pig_to_ifc(&snapshot, &IfcExportConfig::default())?;
+    std::fs::write(path, step.as_bytes())?;
+    Ok(step.len())
+}
+
+/// Imports an IFC4 / IFC4.3 ADD2 STEP Part 21 file from `path` into `state.bus` as a single atomic
+/// undoable transaction, rebuilding scene BVH, BOQ, and verification checks.
+pub fn import_ifc_file(state: &mut AppState, path: &Path) -> Result<IfcImportReport, AppError> {
+    let bytes = std::fs::read(path)?;
+    let ts = state.alloc_timestamp();
+    let (record, report) = import_ifc_into_bus(
+        &bytes,
+        &mut state.bus,
+        ActorId::new("ifc-import"),
+        ts,
+        &IfcImportConfig::default(),
+    )?;
+    let msg = format!(
+        "Imported IFC '{}' ({} node(s), rev {})",
+        path.display(),
+        record.affected_nodes.len(),
+        record.revision.get()
+    );
+    state.finish_external_mutation(&record.affected_nodes, msg)?;
+    Ok(report)
+}
+
+/// Compiles a 2D plan drawing sheet from `state.bus.graph()` via `aecr-draw` and writes the
+/// requested vector [`SheetExportFormat`] to `path`, returning the number of bytes written.
+pub fn export_sheet_file(
+    state: &AppState,
+    path: &Path,
+    format: SheetExportFormat,
+) -> Result<usize, AppError> {
+    let graph = state.bus.graph();
+    let mut brep = BrepModel::new();
+    let mut solids = Vec::new();
+    for node in graph.nodes().values() {
+        match &node.payload {
+            NodePayload::BoxSolid { origin, size } => {
+                if let Ok(sid) = brep.make_box(*origin, *size) {
+                    solids.push(sid);
+                }
+            }
+            NodePayload::CylinderSolid {
+                origin,
+                axis,
+                radius,
+                height,
+            } => {
+                if let Ok(sid) = brep.make_cylinder(*origin, *axis, *radius, *height) {
+                    solids.push(sid);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let cut_z = if state.world_bounds.is_empty() {
+        1.2
+    } else {
+        0.5 * (state.world_bounds.min[2] + state.world_bounds.max[2])
+    };
+    let rev_label = format!("R{}", graph.revision().get());
+    let mut sheet = DrawingSheet::new(
+        PaperSize::IsoA3,
+        PaperOrientation::Landscape,
+        DrawingScale::scale_1_100(),
+        TitleBlockSpec {
+            project_title: "AECR WORKBENCH PROJECT".to_owned(),
+            drawing_title: "PLAN VIEW".to_owned(),
+            drawing_no: "A-101".to_owned(),
+            revision: rev_label,
+            authority: "AECR".to_owned(),
+            designer_name: "AECR AUTHOR".to_owned(),
+            designer_reg_no: "N/A".to_owned(),
+            date_iso: "2026-12-05".to_owned(),
+            client_name: "PROJECT".to_owned(),
+            sheet_index: "1 OF 1".to_owned(),
+        },
+    );
+
+    let view = ViewProjection::plan([0.0, 0.0, 0.0], 25.0).map_err(aecr_draw::DrawError::from)?;
+    let section_plane = SectionPlane::horizontal(cut_z).map_err(aecr_draw::DrawError::from)?;
+    sheet.add_viewport(SheetViewport {
+        id: "plan-main".to_owned(),
+        title: format!("FLOOR PLAN CUT AT {cut_z:+.2}M"),
+        view,
+        section: Some(SectionVolume::half_space(section_plane)),
+        hlr_config: HlrConfig::default(),
+        scale: DrawingScale::scale_1_100(),
+        sheet_origin_mm: [140.0, 110.0],
+        default_hatch: HatchPattern::Diagonal45 { spacing_mm: 3.0 },
+        hatch_by_solid: BTreeMap::new(),
+        layer_by_solid: BTreeMap::new(),
+        walls: Vec::new(),
+    });
+
+    let evaluated = sheet.rebuild(&brep, &solids, Some(graph))?;
+    let bytes = sheet.export(&evaluated, format.to_draw_format())?;
+    std::fs::write(path, &bytes)?;
+    Ok(bytes.len())
+}
+
+/// Exports the compiled 5D Bill of Quantities as RFC 4180 CSV to `path`, returning bytes written.
+pub fn export_boq_csv(state: &AppState, path: &Path) -> Result<usize, AppError> {
+    let boq = state
+        .boq
+        .as_ref()
+        .ok_or_else(|| AppError::InvalidInput("no compiled BOQ available to export".to_owned()))?;
+    let csv = aecr_cost::to_csv(boq)?;
+    std::fs::write(path, csv.as_bytes())?;
+    Ok(csv.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{
+        SheetExportFormat, export_boq_csv, export_ifc_file, export_sheet_file, import_ifc_file,
+        open_project_store, save_project_store,
+    };
+    use crate::error::AppError;
+    use crate::state::AppState;
+
+    static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_file(stem: &str, ext: &str) -> PathBuf {
+        let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        std::env::temp_dir().join(format!("aecr_app_io_{pid}_{id}_{stem}.{ext}"))
+    }
+
+    #[test]
+    fn save_and_open_project_store_preserves_graph_hash_history_and_boq() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let _ = state.create_wall("Store Wall", [1.0, 2.0], [5.0, 2.0], 3.0, 0.2)?;
+        let expected_hash = state.bus.graph().root_hash();
+        let expected_nodes = state.bus.graph().nodes().len();
+        let expected_history = state.bus.history().len();
+
+        let path = temp_file("project", "aecr");
+        let _ = std::fs::remove_file(&path);
+        save_project_store(&state, &path)?;
+
+        let reopened = open_project_store(&path)?;
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(reopened.bus.graph().root_hash(), expected_hash);
+        assert_eq!(reopened.bus.graph().nodes().len(), expected_nodes);
+        assert_eq!(reopened.bus.history().len(), expected_history);
+        assert!(reopened.boq.is_some());
+        assert!(reopened.bvh.triangle_count() > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn ifc_export_and_import_roundtrip_is_single_step_undoable() -> Result<(), AppError> {
+        let state = AppState::with_demo_scene()?;
+        let ifc_path = temp_file("roundtrip", "ifc");
+        let written = export_ifc_file(&state, &ifc_path)?;
+        assert!(written > 0);
+
+        let mut target = AppState::from_bus(aecr_pig::CommandBus::new(), "empty")?;
+        let empty_hash = target.bus.graph().root_hash();
+
+        let report = import_ifc_file(&mut target, &ifc_path)?;
+        let _ = std::fs::remove_file(&ifc_path);
+
+        assert!(report.storeys + report.generic_solids + report.walls + report.slabs > 0);
+        assert!(!target.bus.graph().nodes().is_empty());
+
+        // Single-step atomic undo restores the empty graph bit-for-bit.
+        target.undo()?;
+        assert_eq!(target.bus.graph().root_hash(), empty_hash);
+        Ok(())
+    }
+
+    #[test]
+    fn sheet_exports_svg_pdf_dxf_and_boq_csv_to_temp_files() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let _ = state.create_wall("Plan Wall", [1.0, 1.0], [6.0, 1.0], 3.0, 0.2)?;
+
+        let svg_path = temp_file("plan", "svg");
+        let pdf_path = temp_file("plan", "pdf");
+        let dxf_path = temp_file("plan", "dxf");
+        let csv_path = temp_file("boq", "csv");
+
+        let svg_bytes = export_sheet_file(&state, &svg_path, SheetExportFormat::Svg)?;
+        let pdf_bytes = export_sheet_file(&state, &pdf_path, SheetExportFormat::PdfA2b)?;
+        let dxf_bytes = export_sheet_file(&state, &dxf_path, SheetExportFormat::DxfR2000)?;
+        let csv_bytes = export_boq_csv(&state, &csv_path)?;
+
+        assert!(svg_bytes > 0);
+        assert!(pdf_bytes > 0);
+        assert!(dxf_bytes > 0);
+        assert!(csv_bytes > 0);
+
+        let svg_text = std::fs::read_to_string(&svg_path)?;
+        assert!(svg_text.contains("<svg"));
+        let pdf_raw = std::fs::read(&pdf_path)?;
+        assert!(pdf_raw.starts_with(b"%PDF-"));
+        let dxf_text = std::fs::read_to_string(&dxf_path)?;
+        assert!(dxf_text.contains("SECTION"));
+        let csv_text = std::fs::read_to_string(&csv_path)?;
+        assert!(csv_text.starts_with("item_no,standard,"));
+
+        let _ = std::fs::remove_file(&svg_path);
+        let _ = std::fs::remove_file(&pdf_path);
+        let _ = std::fs::remove_file(&dxf_path);
+        let _ = std::fs::remove_file(&csv_path);
+        Ok(())
+    }
+}

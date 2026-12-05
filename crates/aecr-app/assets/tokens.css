@@ -36,4 +36,7 @@
   --font-size-xs: 11px;
   --font-size-sm: 12px;
   --font-size-md: 13px;
+
+  /* Command bar accent */
+  --bg-command: #0d1117;
 }

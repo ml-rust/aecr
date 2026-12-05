@@ -8,11 +8,14 @@ use dioxus_native::winit::keyboard::ModifiersState;
 use dioxus_native::winit::window::Window;
 
 use crate::components::bottom_dock::BottomDock;
+use crate::components::command_bar::CommandBar;
+use crate::components::create_palette::CreatePalette;
 use crate::components::inspector::Inspector;
 use crate::components::project_tree::ProjectTree;
 use crate::components::status_bar::StatusBar;
 use crate::components::toolbar::Toolbar;
 use crate::components::viewport::Viewport;
+use crate::components::workspace_switcher::WorkspaceSwitcher;
 use crate::shortcuts::{KeyChord, match_shortcut};
 use crate::state::AppState;
 use crate::viewport_bridge::{SharedViewportBridge, new_shared_bridge, sync_bridge};
@@ -61,10 +64,13 @@ pub fn RootApp() -> Element {
         }
         div { class: "workbench-shell",
             Toolbar {}
+            WorkspaceSwitcher {}
+            CreatePalette {}
             ProjectTree {}
             Viewport {}
             Inspector {}
             BottomDock {}
+            CommandBar {}
             StatusBar {}
         }
     }

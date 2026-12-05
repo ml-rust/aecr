@@ -1,12 +1,15 @@
 //! Typed error definitions for the `aecr-app` desktop workbench.
 
+use aecr::AecrIfcError;
 use aecr_ai::AiError;
+use aecr_arch::ArchError;
 use aecr_cost::CostError;
+use aecr_draw::DrawError;
 use aecr_pig::PigError;
 use aecr_view::ViewError;
 use thiserror::Error;
 
-/// Errors returned by `aecr-app` state mutations, scene rebuilds, and viewport operations.
+/// Errors returned by `aecr-app` state mutations, scene rebuilds, file I/O, and viewport operations.
 #[derive(Debug, Error)]
 pub enum AppError {
     /// Parametric Intent Graph or Command Bus error.
@@ -21,7 +24,19 @@ pub enum AppError {
     /// Spatial Diff Staging or AI tool error.
     #[error("AI staging error: {0}")]
     Ai(#[from] AiError),
-    /// Invalid numeric or textual user input in an inspector control.
+    /// Parametric architectural primitive error.
+    #[error("architecture error: {0}")]
+    Arch(#[from] ArchError),
+    /// Associative 2D drawing sheet or vector export error.
+    #[error("drawing error: {0}")]
+    Draw(#[from] DrawError),
+    /// IFC STEP Part 21 import or export error.
+    #[error("IFC error: {0}")]
+    Ifc(#[from] AecrIfcError),
+    /// Filesystem I/O error during save, open, import, or export.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// Invalid numeric or textual user input in an inspector or command bar.
     #[error("invalid input: {0}")]
     InvalidInput(String),
     /// Operation requested on a selected node when no node is selected.

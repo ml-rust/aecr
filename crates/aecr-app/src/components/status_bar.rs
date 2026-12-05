@@ -8,9 +8,10 @@ use crate::state::AppState;
 #[component]
 pub fn StatusBar() -> Element {
     let state = use_context::<Signal<AppState>>();
-    let (rev, short_hash, node_count, (pass, fail, pending), message) = {
+    let (role_code, rev, short_hash, node_count, (pass, fail, pending), message) = {
         let app = state.read();
         (
+            app.workspace_role.short_code(),
             app.bus.graph().revision().get(),
             app.short_root_hash(),
             app.bus.graph().nodes().len(),
@@ -30,6 +31,7 @@ pub fn StatusBar() -> Element {
     rsx! {
         footer { class: "status-bar",
             div { class: "status-group",
+                span { class: "badge badge-selected", "{role_code}" }
                 span { "rev {rev}" }
                 span { "hash {short_hash}" }
                 span { "{node_count} elements" }

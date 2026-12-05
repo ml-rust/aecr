@@ -21,6 +21,8 @@ pub enum ShortcutAction {
     SetRenderMode(RenderMode),
     /// Clear the active element selection (`Escape`).
     ClearSelection,
+    /// Delete the currently selected PIG elements (`Delete` or `Backspace`).
+    DeleteSelected,
 }
 
 /// Normalized keyboard chord decoupled from any windowing or display server.
@@ -52,6 +54,8 @@ impl KeyChord {
         let key = match &event.logical_key {
             Key::Character(ch) => ch.to_ascii_lowercase(),
             Key::Named(NamedKey::Escape) => "escape".to_owned(),
+            Key::Named(NamedKey::Delete) => "delete".to_owned(),
+            Key::Named(NamedKey::Backspace) => "backspace".to_owned(),
             _ => return None,
         };
         let primary_mod = modifiers.control_key() || modifiers.meta_key();
@@ -91,6 +95,7 @@ pub fn match_shortcut(chord: &KeyChord) -> Option<ShortcutAction> {
         "3" => Some(ShortcutAction::SetRenderMode(RenderMode::Wireframe)),
         "4" => Some(ShortcutAction::SetRenderMode(RenderMode::DiffOverlay)),
         "escape" => Some(ShortcutAction::ClearSelection),
+        "delete" | "backspace" => Some(ShortcutAction::DeleteSelected),
         _ => None,
     }
 }
@@ -146,6 +151,14 @@ mod tests {
         assert_eq!(
             match_shortcut(&KeyChord::new(false, false, false, "escape")),
             Some(ShortcutAction::ClearSelection)
+        );
+        assert_eq!(
+            match_shortcut(&KeyChord::new(false, false, false, "delete")),
+            Some(ShortcutAction::DeleteSelected)
+        );
+        assert_eq!(
+            match_shortcut(&KeyChord::new(false, false, false, "backspace")),
+            Some(ShortcutAction::DeleteSelected)
         );
     }
 

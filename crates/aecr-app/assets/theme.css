@@ -226,3 +226,37 @@
   font-size: var(--font-size-sm);
   padding: var(--space-2) 0;
 }
+
+.command-prompt {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+  font-weight: 700;
+  color: var(--accent-primary);
+}
+
+.command-input {
+  flex: 1;
+  min-width: 240px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+}
+
+.command-input:focus {
+  outline: none;
+  border-color: var(--accent-primary);
+}
+
+.command-hint {
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}

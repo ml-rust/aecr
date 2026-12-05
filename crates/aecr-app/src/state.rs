@@ -4,11 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::FRAC_PI_4;
 
 use aecr_ai::{DiffReviewStatus, SpatialDiffSession};
+use aecr_arch::{LayerFunction, WallAssembly, WallLayer, WallSpec};
 use aecr_cost::{BoqCompiler, BoqDocument, RateBook, RegionCode, WorkSection, from_pig_box_node};
+use aecr_draw::extract_walls_from_pig;
+use aecr_pig::physics::{Tier2Config, Tier2Report, register_and_run_tier2_cpu};
 use aecr_pig::{
-    ActorId, CadrGeometryCache, CheckKind, Command, CommandBus, ContentHash, Diagnostic,
-    DiagnosticSeverity, ElementGuid, NodeId, NodeKind, NodePayload, PigNode, RevisionId,
-    VerificationPipeline, VerificationState, VerificationTier,
+    ActorId, CadrGeometryCache, CheckKind, Command, CommandBus, ContentHash, DatumAnchor,
+    Diagnostic, DiagnosticSeverity, ElementGuid, NodeId, NodeKind, NodePayload, PigNode,
+    RevisionId, VerificationPipeline, VerificationState, VerificationTier,
 };
 use aecr_view::{
     OrbitCamera, OverlayState, ProjectionMode, RenderMode, SceneBuilder, SceneBvh, SectionBox,
@@ -21,10 +24,91 @@ use crate::shortcuts::ShortcutAction;
 
 const DEFAULT_RATE_PACK: &str = "iso/generic";
 const DEFAULT_CONCRETE_RATE: &str = "ISO-CONC-C25";
+const DEFAULT_WALL_RATE: &str = "ISO-BRK-115";
 const DEFAULT_VIEWPORT_W: u32 = 960;
 const DEFAULT_VIEWPORT_H: u32 = 600;
 const ORBIT_SENSITIVITY_RAD_PER_PX: f64 = 0.008;
 const PAN_FACTOR: f64 = 0.002;
+
+/// Discipline-focused workbench role adapting default dock focus, palette, and status badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WorkspaceRole {
+    /// Architectural spatial modeling, walls, levels, and AI design staging.
+    #[default]
+    Architecture,
+    /// Structural framing, load paths, and global FEA verification.
+    Structure,
+    /// Civil site, grading, corridors, and earthworks.
+    Civil,
+    /// Mechanical, electrical, and plumbing systems verification.
+    Mep,
+    /// Quantity surveying and live 5D Bill of Quantities takeoff.
+    CostQs,
+    /// Regulatory code compliance and deterministic audit review.
+    CodeReviewer,
+}
+
+impl WorkspaceRole {
+    /// All supported workspace roles in canonical toolbar order.
+    pub const ALL: [Self; 6] = [
+        Self::Architecture,
+        Self::Structure,
+        Self::Civil,
+        Self::Mep,
+        Self::CostQs,
+        Self::CodeReviewer,
+    ];
+
+    /// Human-readable display name for UI tabs and status messages.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Architecture => "Architecture",
+            Self::Structure => "Structure",
+            Self::Civil => "Civil",
+            Self::Mep => "MEP",
+            Self::CostQs => "Cost / QS",
+            Self::CodeReviewer => "Code Reviewer",
+        }
+    }
+
+    /// Short uppercase badge code rendered in the status bar.
+    #[must_use]
+    pub const fn short_code(self) -> &'static str {
+        match self {
+            Self::Architecture => "ARCH",
+            Self::Structure => "STRUCT",
+            Self::Civil => "CIVIL",
+            Self::Mep => "MEP",
+            Self::CostQs => "QS",
+            Self::CodeReviewer => "CODES",
+        }
+    }
+
+    /// Default [`DockTab`] activated when switching into this role.
+    #[must_use]
+    pub const fn default_dock_tab(self) -> DockTab {
+        match self {
+            Self::Architecture => DockTab::AiDiff,
+            Self::Structure | Self::Civil | Self::Mep | Self::CodeReviewer => DockTab::Diagnostics,
+            Self::CostQs => DockTab::CostBoq,
+        }
+    }
+
+    /// Parses a CLI/command-bar role slug (`arch`, `struct`, `civil`, `mep`, `qs`, `codes`).
+    #[must_use]
+    pub fn parse_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "arch" | "architecture" => Some(Self::Architecture),
+            "struct" | "structure" => Some(Self::Structure),
+            "civil" => Some(Self::Civil),
+            "mep" => Some(Self::Mep),
+            "qs" | "cost" | "costqs" => Some(Self::CostQs),
+            "codes" | "code" | "codereviewer" => Some(Self::CodeReviewer),
+            _ => None,
+        }
+    }
+}
 
 /// Active tab displayed in the workbench bottom dock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -73,6 +157,10 @@ pub struct AppState {
     pub world_bounds: Aabb3,
     /// Per-node resolved visual [`OverlayState`] matching `aecr-view` priority order.
     pub overlay_states: BTreeMap<NodeId, OverlayState>,
+    /// Active discipline workspace role.
+    pub workspace_role: WorkspaceRole,
+    /// Latest Tier 2 multi-physics verification report, if executed.
+    pub last_tier2_report: Option<Tier2Report>,
     /// Active bottom dock tab.
     pub active_dock_tab: DockTab,
     /// Human-readable status message shown in the status bar.
@@ -207,14 +295,8 @@ impl AppState {
 
         let rate_book = RateBook::builtin_pack(DEFAULT_RATE_PACK)?;
         let region = RegionCode::default_region();
-
-        let mut verification = VerificationPipeline::new();
-        verification.register_check(CheckKind::BrepRebuild, VerificationTier::Tier1Commit);
-        verification.register_check(CheckKind::GeometricTakeoff, VerificationTier::Tier1Commit);
-        verification.register_check(CheckKind::AlgebraicCodeCheck, VerificationTier::Tier1Commit);
-
         let rev = bus.graph().revision();
-        record_tier1_pass(&mut verification, rev);
+        let mut verification = init_verification_pipeline(rev);
         let _ = verification.record_result(
             CheckKind::AlgebraicCodeCheck,
             rev,
@@ -250,6 +332,48 @@ impl AppState {
             Some(&region),
         )?;
 
+        Self::build_from_bus(
+            bus,
+            rate_book,
+            region,
+            verification,
+            diff_session,
+            "Ready — demo BIM scene loaded",
+        )
+    }
+
+    /// Reconstructs a live [`AppState`] from an existing [`CommandBus`] (for example after loading
+    /// a persisted `.aecr` store), rebuilding CPU BVH, BOQ, and Tier 1 verification state.
+    pub fn from_bus(bus: CommandBus, status_message: impl Into<String>) -> Result<Self, AppError> {
+        let rate_book = RateBook::builtin_pack(DEFAULT_RATE_PACK)?;
+        let region = RegionCode::default_region();
+        let rev = bus.graph().revision();
+        let mut verification = init_verification_pipeline(rev);
+        let _ = verification.record_result(CheckKind::AlgebraicCodeCheck, rev, rev, Vec::new());
+
+        Self::build_from_bus(
+            bus,
+            rate_book,
+            region,
+            verification,
+            SpatialDiffSession::new(),
+            status_message,
+        )
+    }
+
+    fn build_from_bus(
+        bus: CommandBus,
+        rate_book: RateBook,
+        region: RegionCode,
+        verification: VerificationPipeline,
+        diff_session: SpatialDiffSession,
+        status_message: impl Into<String>,
+    ) -> Result<Self, AppError> {
+        let next_ts = bus
+            .history()
+            .last()
+            .map_or(1, |rec| rec.timestamp_utc_ns.saturating_add(1));
+
         let camera = OrbitCamera::new(
             [5.0, 4.0, 1.8],
             FRAC_PI_4,
@@ -276,11 +400,13 @@ impl AppState {
             bvh: SceneBvh::build(Vec::new()),
             world_bounds: Aabb3::empty(),
             overlay_states: BTreeMap::new(),
+            workspace_role: WorkspaceRole::Architecture,
+            last_tier2_report: None,
             active_dock_tab: DockTab::Diagnostics,
-            status_message: "Ready — demo BIM scene loaded".to_owned(),
+            status_message: status_message.into(),
             viewport_size: (DEFAULT_VIEWPORT_W, DEFAULT_VIEWPORT_H),
             scene_revision: 1,
-            next_timestamp_ns: 2,
+            next_timestamp_ns: next_ts,
         };
         state.rebuild_cpu_scene()?;
         if !state.world_bounds.is_empty() {
@@ -288,6 +414,319 @@ impl AppState {
             state.fit_view()?;
         }
         Ok(state)
+    }
+
+    /// Switches the active [`WorkspaceRole`], updating default dock focus and status telemetry.
+    pub fn set_workspace_role(&mut self, role: WorkspaceRole) {
+        self.workspace_role = role;
+        self.active_dock_tab = role.default_dock_tab();
+        self.status_message = format!("Workspace role: {}", role.label());
+        self.bump_scene_revision();
+    }
+
+    /// Allocates the next unused monotonically increasing [`NodeId`] in the active graph.
+    #[must_use]
+    pub fn next_node_id(&self) -> NodeId {
+        self.bus
+            .graph()
+            .nodes()
+            .keys()
+            .next_back()
+            .map_or(NodeId(1), |id| NodeId(id.get().saturating_add(1)))
+    }
+
+    /// Creates a new `Level` datum node at `elevation_m` via [`CommandBus`].
+    pub fn create_level(&mut self, name: &str, elevation_m: f64) -> Result<NodeId, AppError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput(
+                "level name must not be empty".to_owned(),
+            ));
+        }
+        if !elevation_m.is_finite() {
+            return Err(AppError::InvalidInput(format!(
+                "level elevation must be finite (got {elevation_m})"
+            )));
+        }
+        let id = self.next_node_id();
+        let guid_seed = format!("level:{}:{trimmed}:{elevation_m:.6}", id.get());
+        let node = PigNode {
+            id,
+            guid: ElementGuid::from_seed(guid_seed.as_bytes()),
+            name: trimmed.to_owned(),
+            kind: NodeKind::Datum,
+            inputs: Vec::new(),
+            anchors: Vec::new(),
+            payload: NodePayload::Level {
+                elevation_m,
+                name: trimmed.to_owned(),
+            },
+            content_hash: ContentHash::ZERO,
+        };
+        self.apply_command("author", Command::UpsertNode { node })?;
+        self.select_node(Some(id));
+        self.status_message = format!(
+            "Created level '{trimmed}' at {elevation_m:.2} m (#{})",
+            id.get()
+        );
+        Ok(id)
+    }
+
+    /// Creates a new `BoxSolid` node via [`CommandBus`].
+    pub fn create_box_solid(
+        &mut self,
+        name: &str,
+        origin: [f64; 3],
+        size: [f64; 3],
+    ) -> Result<NodeId, AppError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput(
+                "box solid name must not be empty".to_owned(),
+            ));
+        }
+        if !origin.iter().all(|v| v.is_finite()) || !size.iter().all(|v| v.is_finite() && *v > 0.0)
+        {
+            return Err(AppError::InvalidInput(
+                "box origin must be finite and size dimensions must be finite and > 0".to_owned(),
+            ));
+        }
+        let id = self.next_node_id();
+        let guid_seed = format!("box:{}:{trimmed}", id.get());
+        let node = PigNode {
+            id,
+            guid: ElementGuid::from_seed(guid_seed.as_bytes()),
+            name: trimmed.to_owned(),
+            kind: NodeKind::SolidFeature,
+            inputs: Vec::new(),
+            anchors: Vec::new(),
+            payload: NodePayload::BoxSolid { origin, size },
+            content_hash: ContentHash::ZERO,
+        };
+        self.apply_command("author", Command::UpsertNode { node })?;
+        self.select_node(Some(id));
+        self.status_message = format!("Created box '{trimmed}' (#{})", id.get());
+        Ok(id)
+    }
+
+    /// Creates a new vertical `CylinderSolid` node via [`CommandBus`].
+    pub fn create_cylinder_solid(
+        &mut self,
+        name: &str,
+        origin: [f64; 3],
+        radius: f64,
+        height: f64,
+    ) -> Result<NodeId, AppError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput(
+                "cylinder solid name must not be empty".to_owned(),
+            ));
+        }
+        if !origin.iter().all(|v| v.is_finite())
+            || !radius.is_finite()
+            || radius <= 0.0
+            || !height.is_finite()
+            || height <= 0.0
+        {
+            return Err(AppError::InvalidInput(
+                "cylinder origin must be finite and radius/height must be finite and > 0"
+                    .to_owned(),
+            ));
+        }
+        let id = self.next_node_id();
+        let guid_seed = format!("cyl:{}:{trimmed}", id.get());
+        let node = PigNode {
+            id,
+            guid: ElementGuid::from_seed(guid_seed.as_bytes()),
+            name: trimmed.to_owned(),
+            kind: NodeKind::SolidFeature,
+            inputs: Vec::new(),
+            anchors: Vec::new(),
+            payload: NodePayload::CylinderSolid {
+                origin,
+                axis: [0.0, 0.0, 1.0],
+                radius,
+                height,
+            },
+            content_hash: ContentHash::ZERO,
+        };
+        self.apply_command("author", Command::UpsertNode { node })?;
+        self.select_node(Some(id));
+        self.status_message = format!("Created cylinder '{trimmed}' (#{})", id.get());
+        Ok(id)
+    }
+
+    /// Creates a parametric [`WallSpec`] node anchored to the lowest existing `Level` datum (or
+    /// creates a default `Level 01` at `0.0 m` atomically in the same transaction when none exists).
+    pub fn create_wall(
+        &mut self,
+        name: &str,
+        start: [f64; 2],
+        end: [f64; 2],
+        height_m: f64,
+        thickness_m: f64,
+    ) -> Result<NodeId, AppError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput(
+                "wall name must not be empty".to_owned(),
+            ));
+        }
+        if !start.iter().all(|v| v.is_finite())
+            || !end.iter().all(|v| v.is_finite())
+            || !height_m.is_finite()
+            || height_m <= 0.0
+            || !thickness_m.is_finite()
+            || thickness_m <= 0.0
+        {
+            return Err(AppError::InvalidInput(
+                "wall coordinates must be finite and height/thickness must be > 0".to_owned(),
+            ));
+        }
+
+        let mut commands = Vec::new();
+        let mut next_id = self.next_node_id();
+        let (level_id, base_elevation_m) = match self.lowest_level_datum() {
+            Some(found) => found,
+            None => {
+                let lvl_id = next_id;
+                next_id = NodeId(next_id.get().saturating_add(1));
+                commands.push(Command::UpsertNode {
+                    node: PigNode {
+                        id: lvl_id,
+                        guid: ElementGuid::from_seed(
+                            format!("default-level-01:{}", lvl_id.get()).as_bytes(),
+                        ),
+                        name: "Level 01".to_owned(),
+                        kind: NodeKind::Datum,
+                        inputs: Vec::new(),
+                        anchors: Vec::new(),
+                        payload: NodePayload::Level {
+                            elevation_m: 0.0,
+                            name: "Level 01".to_owned(),
+                        },
+                        content_hash: ContentHash::ZERO,
+                    },
+                });
+                (lvl_id, 0.0)
+            }
+        };
+
+        let wall_id = next_id;
+        let guid_seed = format!("wall:{}:{trimmed}", wall_id.get());
+        let spec = WallSpec {
+            id: trimmed.to_owned(),
+            guid: ElementGuid::from_seed(guid_seed.as_bytes()),
+            start,
+            end,
+            base_anchor: DatumAnchor::LevelDatum {
+                level_id,
+                elevation_offset_m: 0.0,
+            },
+            top_anchor: None,
+            start_grid: None,
+            end_grid: None,
+            base_elevation_m,
+            height_m,
+            assembly: WallAssembly {
+                name: format!("Wall {thickness_m:.2}m"),
+                layers: vec![WallLayer::new(
+                    "Core",
+                    LayerFunction::Core,
+                    thickness_m,
+                    "Masonry",
+                )],
+            },
+            openings: Vec::new(),
+            work_section: WorkSection::BrickworkAndBlockwork,
+            rate_code: DEFAULT_WALL_RATE.to_owned(),
+        };
+        let wall_node = spec.to_pig_node(wall_id, vec![level_id])?;
+        commands.push(Command::UpsertNode { node: wall_node });
+
+        let ts = self.next_timestamp();
+        let record = self.bus.apply_batch(ActorId::new("author"), ts, commands)?;
+        self.after_graph_mutation(&record.affected_nodes)?;
+        self.select_node(Some(wall_id));
+        self.status_message = format!("Created wall '{trimmed}' (#{})", wall_id.get());
+        Ok(wall_id)
+    }
+
+    /// Removes all currently selected PIG nodes atomically via `Command::RemoveNode`, clearing
+    /// selection and updating verification checks, scene BVH, and 5D BOQ.
+    pub fn delete_selected(&mut self) -> Result<usize, AppError> {
+        if self.selected.is_empty() {
+            return Err(AppError::NoSelection);
+        }
+        // Remove in reverse topological order (highest id / dependents first) when multiple nodes
+        // are selected simultaneously.
+        let mut to_remove: Vec<NodeId> = self.selected.iter().copied().collect();
+        to_remove.reverse();
+        let count = to_remove.len();
+        let commands: Vec<Command> = to_remove
+            .into_iter()
+            .map(|id| Command::RemoveNode { id })
+            .collect();
+
+        let ts = self.next_timestamp();
+        let record = self.bus.apply_batch(ActorId::new("author"), ts, commands)?;
+        self.selected.clear();
+        self.after_graph_mutation(&record.affected_nodes)?;
+        self.status_message = format!("Deleted {count} element(s)");
+        Ok(count)
+    }
+
+    /// Runs live Tier 2 multi-physics verification (`femr`, `electr`, `mepr`) on the current graph
+    /// snapshot and records discipline results into [`VerificationPipeline`].
+    pub fn run_tier2_verification(&mut self) -> Result<Tier2Report, AppError> {
+        let snapshot = self.bus.snapshot();
+        let current_rev = self.bus.graph().revision();
+        let report = register_and_run_tier2_cpu(
+            &snapshot,
+            current_rev,
+            &mut self.verification,
+            &Tier2Config::default(),
+        )?;
+        let active_count = report.disciplines().iter().filter(|d| d.active).count();
+        let diag_count = report.all_diagnostics().len();
+        let verdict = if report.is_passed() { "PASS" } else { "FAIL" };
+        self.last_tier2_report = Some(report.clone());
+        self.recompute_overlay_states();
+        self.bump_scene_revision();
+        self.status_message = format!(
+            "Tier 2 physics ({verdict}): {active_count} active discipline(s), {diag_count} diagnostic(s)"
+        );
+        Ok(report)
+    }
+
+    fn lowest_level_datum(&self) -> Option<(NodeId, f64)> {
+        let mut best: Option<(NodeId, f64)> = None;
+        for node in self.bus.graph().nodes().values() {
+            if let NodePayload::Level { elevation_m, .. } = node.payload
+                && best.is_none_or(|(best_id, best_elev)| {
+                    elevation_m < best_elev
+                        || ((elevation_m - best_elev).abs() <= 1e-12 && node.id < best_id)
+                })
+            {
+                best = Some((node.id, elevation_m));
+            }
+        }
+        best
+    }
+
+    pub(crate) fn alloc_timestamp(&mut self) -> u64 {
+        self.next_timestamp()
+    }
+
+    pub(crate) fn finish_external_mutation(
+        &mut self,
+        affected_nodes: &[NodeId],
+        message: String,
+    ) -> Result<(), AppError> {
+        self.after_graph_mutation(affected_nodes)?;
+        self.status_message = message;
+        Ok(())
     }
 
     /// Re-evaluates dirty B-Rep solids, rebuilds the CPU [`SceneBvh`], updates overlay badges, and
@@ -537,6 +976,11 @@ impl AppState {
             ShortcutAction::ToggleProjection => self.toggle_projection()?,
             ShortcutAction::SetRenderMode(mode) => self.set_render_mode(mode),
             ShortcutAction::ClearSelection => self.select_node(None),
+            ShortcutAction::DeleteSelected => {
+                if !self.selected.is_empty() {
+                    let _ = self.delete_selected()?;
+                }
+            }
         }
         Ok(())
     }
@@ -617,6 +1061,9 @@ impl AppState {
                 )?);
             }
         }
+        for wall in extract_walls_from_pig(self.bus.graph()) {
+            elements.extend(wall.to_cost_inputs(None));
+        }
         let compiler = BoqCompiler::new(self.rate_book.clone(), self.region.clone());
         self.boq = Some(compiler.compile("aecr Demo Building", &elements)?);
         Ok(())
@@ -668,6 +1115,15 @@ fn apply_overlay(map: &mut BTreeMap<NodeId, OverlayState>, id: NodeId, next: Ove
     map.entry(id)
         .and_modify(|cur| *cur = cur.max_priority(next))
         .or_insert(next);
+}
+
+fn init_verification_pipeline(rev: RevisionId) -> VerificationPipeline {
+    let mut verification = VerificationPipeline::new();
+    verification.register_check(CheckKind::BrepRebuild, VerificationTier::Tier1Commit);
+    verification.register_check(CheckKind::GeometricTakeoff, VerificationTier::Tier1Commit);
+    verification.register_check(CheckKind::AlgebraicCodeCheck, VerificationTier::Tier1Commit);
+    record_tier1_pass(&mut verification, rev);
+    verification
 }
 
 fn record_tier1_pass(verification: &mut VerificationPipeline, rev: RevisionId) {
@@ -784,6 +1240,83 @@ mod tests {
 
         state.execute_shortcut(ShortcutAction::ToggleSectionBox)?;
         assert!(state.section_enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn authoring_level_box_cylinder_wall_and_delete_preserve_undo_redo() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let base_hash = state.bus.graph().root_hash();
+        let base_count = state.bus.graph().nodes().len();
+
+        let lvl_id = state.create_level("Level 02", 3.6)?;
+        let box_id = state.create_box_solid("Plinth", [1.0, 1.0, 0.0], [2.0, 2.0, 0.5])?;
+        let cyl_id = state.create_cylinder_solid("Pier", [3.0, 3.0, 0.0], 0.3, 2.8)?;
+        let wall_id = state.create_wall("Partition W1", [0.0, 4.0], [6.0, 4.0], 3.0, 0.2)?;
+        assert_eq!(state.bus.graph().nodes().len(), base_count + 4);
+        assert!(state.bus.graph().get(lvl_id).is_some());
+        assert!(state.bus.graph().get(box_id).is_some());
+        assert!(state.bus.graph().get(cyl_id).is_some());
+        assert!(state.bus.graph().get(wall_id).is_some());
+
+        // Delete the newly created wall via shortcut.
+        state.select_node(Some(wall_id));
+        let prev_rev = state.scene_revision;
+        state.execute_shortcut(ShortcutAction::DeleteSelected)?;
+        assert!(state.bus.graph().get(wall_id).is_none());
+        assert!(state.selected.is_empty());
+        assert!(state.scene_revision > prev_rev);
+
+        // Undo delete restores wall; undo 4 creations returns bit-exact root hash.
+        state.undo()?;
+        assert!(state.bus.graph().get(wall_id).is_some());
+        for _ in 0..4 {
+            state.undo()?;
+        }
+        assert_eq!(state.bus.graph().root_hash(), base_hash);
+        Ok(())
+    }
+
+    #[test]
+    fn create_wall_on_empty_graph_creates_default_level_01() -> Result<(), AppError> {
+        let mut state = AppState::from_bus(aecr_pig::CommandBus::new(), "empty")?;
+        let wall_id = state.create_wall("First Wall", [0.0, 0.0], [5.0, 0.0], 3.0, 0.25)?;
+        assert_eq!(state.bus.graph().nodes().len(), 2);
+        assert!(state.bus.graph().get(wall_id).is_some());
+
+        // Undo removes both wall and auto-created Level 01 atomically.
+        state.undo()?;
+        assert!(state.bus.graph().nodes().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_role_switching_updates_default_dock_tab_and_slug() -> Result<(), AppError> {
+        use super::{DockTab, WorkspaceRole};
+
+        let mut state = AppState::with_demo_scene()?;
+        assert_eq!(state.workspace_role, WorkspaceRole::Architecture);
+
+        state.set_workspace_role(WorkspaceRole::CostQs);
+        assert_eq!(state.workspace_role, WorkspaceRole::CostQs);
+        assert_eq!(state.active_dock_tab, DockTab::CostBoq);
+        assert_eq!(WorkspaceRole::parse_slug("qs"), Some(WorkspaceRole::CostQs));
+        assert_eq!(
+            WorkspaceRole::parse_slug("codes"),
+            Some(WorkspaceRole::CodeReviewer)
+        );
+
+        state.set_workspace_role(WorkspaceRole::Structure);
+        assert_eq!(state.active_dock_tab, DockTab::Diagnostics);
+        Ok(())
+    }
+
+    #[test]
+    fn run_tier2_verification_records_report() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let report = state.run_tier2_verification()?;
+        assert!(report.is_passed());
+        assert!(state.last_tier2_report.is_some());
         Ok(())
     }
 }

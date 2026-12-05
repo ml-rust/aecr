@@ -17,12 +17,14 @@ body {
 
 .workbench-shell {
   display: grid;
-  grid-template-rows: 42px 1fr 220px 28px;
+  grid-template-rows: 42px 34px 1fr 220px 34px 28px;
   grid-template-columns: 260px 1fr 300px;
   grid-template-areas:
     "toolbar toolbar toolbar"
+    "workspace palette palette"
     "tree viewport inspector"
     "dock dock dock"
+    "command command command"
     "status status status";
   width: 100vw;
   height: 100vh;
@@ -106,6 +108,42 @@ body {
   padding: 0 var(--space-3);
   border-top: 1px solid var(--border-subtle);
   background-color: var(--bg-elevated);
+}
+
+.workspace-switcher {
+  grid-area: workspace;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 0 var(--space-2);
+  overflow-x: auto;
+  border-right: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  background-color: var(--bg-elevated);
+}
+
+.create-palette {
+  grid-area: palette;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 0 var(--space-3);
+  border-bottom: 1px solid var(--border-subtle);
+  background-color: var(--bg-panel);
+}
+
+.command-bar {
+  grid-area: command;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0 var(--space-3);
+  border-top: 1px solid var(--border-subtle);
+  background-color: var(--bg-command);
 }
 
 .panel-scroll {

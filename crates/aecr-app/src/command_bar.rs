@@ -1,0 +1,610 @@
+//! Rhino-style deterministic command-line parser and executor for the `aecr-app` workbench.
+
+use std::path::PathBuf;
+
+use crate::error::AppError;
+use crate::io::{
+    SheetExportFormat, export_boq_csv, export_ifc_file, export_sheet_file, import_ifc_file,
+    open_project_store, save_project_store,
+};
+use crate::state::{AppState, WorkspaceRole};
+
+const DEFAULT_WALL_THICKNESS_M: f64 = 0.2;
+
+const HELP_TEXT: &str = "Commands: help | undo | redo | fit | section | verify | \
+role <arch|struct|civil|mep|qs|codes> | level <name> <elev_m> | \
+box <name> <x,y,z> <dx,dy,dz> | cyl <name> <x,y,z> <r> <h> | \
+wall <name> <x0,y0> <x1,y1> <h> [t] | delete | \
+save <path> | open <path> | export-ifc <path> | import-ifc <path> | \
+export-svg <path> | export-pdf <path> | export-dxf <path> | export-boq <path>";
+
+/// Parsed workbench command emitted by [`parse_command_line`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParsedCommand {
+    /// Display command syntax help.
+    Help,
+    /// Undo the latest committed Command Bus transaction.
+    Undo,
+    /// Redo the most recently undone Command Bus transaction.
+    Redo,
+    /// Fit the orbit camera to active scene bounds.
+    Fit,
+    /// Toggle the 6-face section clipping box.
+    Section,
+    /// Run live Tier 2 multi-physics verification (`femr`/`electr`/`mepr`).
+    Verify,
+    /// Switch the active [`WorkspaceRole`].
+    Role(WorkspaceRole),
+    /// Author a new `Level` datum node.
+    Level {
+        /// Level display name.
+        name: String,
+        /// Level elevation in meters.
+        elevation_m: f64,
+    },
+    /// Author a new `BoxSolid` node.
+    Box {
+        /// Solid name.
+        name: String,
+        /// Box origin `[x, y, z]` in meters.
+        origin: [f64; 3],
+        /// Box extents `[dx, dy, dz]` in meters.
+        size: [f64; 3],
+    },
+    /// Author a new vertical `CylinderSolid` node.
+    Cylinder {
+        /// Solid name.
+        name: String,
+        /// Base center `[x, y, z]` in meters.
+        origin: [f64; 3],
+        /// Cylinder radius in meters.
+        radius: f64,
+        /// Cylinder height in meters.
+        height: f64,
+    },
+    /// Author a new parametric wall anchored to the lowest level datum.
+    Wall {
+        /// Wall name / identifier.
+        name: String,
+        /// Centerline start `[x, y]` in meters.
+        start: [f64; 2],
+        /// Centerline end `[x, y]` in meters.
+        end: [f64; 2],
+        /// Wall height in meters.
+        height_m: f64,
+        /// Wall thickness in meters.
+        thickness_m: f64,
+    },
+    /// Delete the currently selected PIG nodes.
+    Delete,
+    /// Save the active project to an `.aecr` store file.
+    Save(PathBuf),
+    /// Open an `.aecr` project store file, replacing the active workbench state.
+    Open(PathBuf),
+    /// Export the active PIG graph to an IFC4.3 STEP file.
+    ExportIfc(PathBuf),
+    /// Import an IFC4 / IFC4.3 STEP file into the active Command Bus.
+    ImportIfc(PathBuf),
+    /// Export a 2D plan sheet as SVG.
+    ExportSvg(PathBuf),
+    /// Export a 2D plan sheet as PDF/A-2b.
+    ExportPdf(PathBuf),
+    /// Export a 2D plan sheet as AutoCAD DXF R2000.
+    ExportDxf(PathBuf),
+    /// Export the live 5D Bill of Quantities as RFC 4180 CSV.
+    ExportBoq(PathBuf),
+}
+
+/// Parses a single Rhino-style command bar string into a [`ParsedCommand`].
+pub fn parse_command_line(input: &str) -> Result<ParsedCommand, AppError> {
+    let tokens = tokenize(input)?;
+    let Some((verb, args)) = tokens.split_first() else {
+        return Err(AppError::InvalidInput(
+            "empty command; type 'help' for available commands".to_owned(),
+        ));
+    };
+
+    match verb.to_ascii_lowercase().as_str() {
+        "help" | "?" => {
+            expect_args::<0>(verb, args)?;
+            Ok(ParsedCommand::Help)
+        }
+        "undo" => {
+            expect_args::<0>(verb, args)?;
+            Ok(ParsedCommand::Undo)
+        }
+        "redo" => {
+            expect_args::<0>(verb, args)?;
+            Ok(ParsedCommand::Redo)
+        }
+        "fit" => {
+            expect_args::<0>(verb, args)?;
+            Ok(ParsedCommand::Fit)
+        }
+        "section" => {
+            expect_args::<0>(verb, args)?;
+            Ok(ParsedCommand::Section)
+        }
+        "verify" => {
+            expect_args::<0>(verb, args)?;
+            Ok(ParsedCommand::Verify)
+        }
+        "delete" | "del" => {
+            expect_args::<0>(verb, args)?;
+            Ok(ParsedCommand::Delete)
+        }
+        "role" => {
+            let [raw_role] = expect_args(verb, args)?;
+            let role = WorkspaceRole::parse_slug(raw_role).ok_or_else(|| {
+                AppError::InvalidInput(format!(
+                    "unknown workspace role '{raw_role}'; expected arch|struct|civil|mep|qs|codes",
+                ))
+            })?;
+            Ok(ParsedCommand::Role(role))
+        }
+        "level" => {
+            let [name, raw_elev] = expect_args(verb, args)?;
+            let elevation_m = parse_f64(raw_elev, "elevation_m")?;
+            Ok(ParsedCommand::Level {
+                name: name.to_owned(),
+                elevation_m,
+            })
+        }
+        "box" => {
+            let [name, raw_origin, raw_size] = expect_args(verb, args)?;
+            let origin = parse_tuple::<3>(raw_origin, "origin", "x,y,z")?;
+            let size = parse_tuple::<3>(raw_size, "size", "x,y,z")?;
+            Ok(ParsedCommand::Box {
+                name: name.to_owned(),
+                origin,
+                size,
+            })
+        }
+        "cyl" | "cylinder" => {
+            let [name, raw_origin, raw_radius, raw_height] = expect_args(verb, args)?;
+            let origin = parse_tuple::<3>(raw_origin, "origin", "x,y,z")?;
+            let radius = parse_f64(raw_radius, "radius")?;
+            let height = parse_f64(raw_height, "height")?;
+            Ok(ParsedCommand::Cylinder {
+                name: name.to_owned(),
+                origin,
+                radius,
+                height,
+            })
+        }
+        "wall" => {
+            let (name, raw_start, raw_end, raw_height, raw_thickness) = match args {
+                [name, start, end, height] => (name, start, end, height, None),
+                [name, start, end, height, thickness] => {
+                    (name, start, end, height, Some(thickness.as_str()))
+                }
+                _ => {
+                    return Err(AppError::InvalidInput(
+                        "usage: wall <name> <x0>,<y0> <x1>,<y1> <height_m> [thickness_m]"
+                            .to_owned(),
+                    ));
+                }
+            };
+            let start = parse_tuple::<2>(raw_start, "start", "x,y")?;
+            let end = parse_tuple::<2>(raw_end, "end", "x,y")?;
+            let height_m = parse_f64(raw_height, "height_m")?;
+            let thickness_m = match raw_thickness {
+                Some(raw) => parse_f64(raw, "thickness_m")?,
+                None => DEFAULT_WALL_THICKNESS_M,
+            };
+            Ok(ParsedCommand::Wall {
+                name: name.to_owned(),
+                start,
+                end,
+                height_m,
+                thickness_m,
+            })
+        }
+        "save" => {
+            let [path] = expect_args(verb, args)?;
+            Ok(ParsedCommand::Save(PathBuf::from(path)))
+        }
+        "open" => {
+            let [path] = expect_args(verb, args)?;
+            Ok(ParsedCommand::Open(PathBuf::from(path)))
+        }
+        "export-ifc" => {
+            let [path] = expect_args(verb, args)?;
+            Ok(ParsedCommand::ExportIfc(PathBuf::from(path)))
+        }
+        "import-ifc" => {
+            let [path] = expect_args(verb, args)?;
+            Ok(ParsedCommand::ImportIfc(PathBuf::from(path)))
+        }
+        "export-svg" => {
+            let [path] = expect_args(verb, args)?;
+            Ok(ParsedCommand::ExportSvg(PathBuf::from(path)))
+        }
+        "export-pdf" => {
+            let [path] = expect_args(verb, args)?;
+            Ok(ParsedCommand::ExportPdf(PathBuf::from(path)))
+        }
+        "export-dxf" => {
+            let [path] = expect_args(verb, args)?;
+            Ok(ParsedCommand::ExportDxf(PathBuf::from(path)))
+        }
+        "export-boq" => {
+            let [path] = expect_args(verb, args)?;
+            Ok(ParsedCommand::ExportBoq(PathBuf::from(path)))
+        }
+        other => Err(AppError::InvalidInput(format!(
+            "unknown command '{other}'; type 'help' for available commands"
+        ))),
+    }
+}
+
+/// Parses and executes a command bar line against `state`, returning a concise status response.
+pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String, AppError> {
+    let cmd = parse_command_line(input)?;
+    let msg = match cmd {
+        ParsedCommand::Help => HELP_TEXT.to_owned(),
+        ParsedCommand::Undo => {
+            state.undo()?;
+            state.status_message.clone()
+        }
+        ParsedCommand::Redo => {
+            state.redo()?;
+            state.status_message.clone()
+        }
+        ParsedCommand::Fit => {
+            state.fit_view()?;
+            state.status_message.clone()
+        }
+        ParsedCommand::Section => {
+            state.toggle_section_box();
+            state.status_message.clone()
+        }
+        ParsedCommand::Verify => {
+            let _ = state.run_tier2_verification()?;
+            state.status_message.clone()
+        }
+        ParsedCommand::Role(role) => {
+            state.set_workspace_role(role);
+            state.status_message.clone()
+        }
+        ParsedCommand::Level { name, elevation_m } => {
+            let id = state.create_level(&name, elevation_m)?;
+            format!(
+                "Created level '{name}' at {elevation_m:.2} m (#{})",
+                id.get()
+            )
+        }
+        ParsedCommand::Box { name, origin, size } => {
+            let id = state.create_box_solid(&name, origin, size)?;
+            format!("Created box '{name}' (#{})", id.get())
+        }
+        ParsedCommand::Cylinder {
+            name,
+            origin,
+            radius,
+            height,
+        } => {
+            let id = state.create_cylinder_solid(&name, origin, radius, height)?;
+            format!("Created cylinder '{name}' (#{})", id.get())
+        }
+        ParsedCommand::Wall {
+            name,
+            start,
+            end,
+            height_m,
+            thickness_m,
+        } => {
+            let id = state.create_wall(&name, start, end, height_m, thickness_m)?;
+            format!("Created wall '{name}' (#{})", id.get())
+        }
+        ParsedCommand::Delete => {
+            let count = state.delete_selected()?;
+            format!("Deleted {count} element(s)")
+        }
+        ParsedCommand::Save(path) => {
+            save_project_store(state, &path)?;
+            format!("Saved project store to {}", path.display())
+        }
+        ParsedCommand::Open(path) => {
+            let loaded = open_project_store(&path)?;
+            *state = loaded;
+            format!("Opened project store from {}", path.display())
+        }
+        ParsedCommand::ExportIfc(path) => {
+            let bytes = export_ifc_file(state, &path)?;
+            format!("Exported IFC ({bytes} bytes) to {}", path.display())
+        }
+        ParsedCommand::ImportIfc(path) => {
+            let report = import_ifc_file(state, &path)?;
+            let total = report.storeys
+                + report.spaces
+                + report.walls
+                + report.openings
+                + report.doors
+                + report.windows
+                + report.slabs
+                + report.stairs
+                + report.roofs
+                + report.beams
+                + report.columns
+                + report.alignments
+                + report.terrains
+                + report.generic_solids;
+            format!("Imported IFC ({total} element(s)) from {}", path.display())
+        }
+        ParsedCommand::ExportSvg(path) => {
+            let bytes = export_sheet_file(state, &path, SheetExportFormat::Svg)?;
+            format!("Exported SVG sheet ({bytes} bytes) to {}", path.display())
+        }
+        ParsedCommand::ExportPdf(path) => {
+            let bytes = export_sheet_file(state, &path, SheetExportFormat::PdfA2b)?;
+            format!(
+                "Exported PDF/A-2b sheet ({bytes} bytes) to {}",
+                path.display()
+            )
+        }
+        ParsedCommand::ExportDxf(path) => {
+            let bytes = export_sheet_file(state, &path, SheetExportFormat::DxfR2000)?;
+            format!(
+                "Exported DXF R2000 sheet ({bytes} bytes) to {}",
+                path.display()
+            )
+        }
+        ParsedCommand::ExportBoq(path) => {
+            let bytes = export_boq_csv(state, &path)?;
+            format!("Exported BOQ CSV ({bytes} bytes) to {}", path.display())
+        }
+    };
+    state.status_message = msg.clone();
+    Ok(msg)
+}
+
+fn tokenize(input: &str) -> Result<Vec<String>, AppError> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+
+    for ch in input.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token {
+                    tokens.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            c => {
+                current.push(c);
+                has_token = true;
+            }
+        }
+    }
+
+    if in_quotes {
+        return Err(AppError::InvalidInput(
+            "unterminated double quote in command".to_owned(),
+        ));
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
+fn expect_args<'a, const N: usize>(
+    verb: &str,
+    args: &'a [String],
+) -> Result<[&'a str; N], AppError> {
+    if args.len() != N {
+        return Err(AppError::InvalidInput(format!(
+            "command '{verb}' expects {N} argument(s), got {}",
+            args.len()
+        )));
+    }
+    let mut out = [""; N];
+    for (slot, arg) in out.iter_mut().zip(args) {
+        *slot = arg.as_str();
+    }
+    Ok(out)
+}
+
+fn parse_f64(raw: &str, label: &str) -> Result<f64, AppError> {
+    let val: f64 = raw.parse().map_err(|_| {
+        AppError::InvalidInput(format!("invalid numeric value '{raw}' for {label}"))
+    })?;
+    if !val.is_finite() {
+        return Err(AppError::InvalidInput(format!(
+            "non-finite value '{raw}' for {label}"
+        )));
+    }
+    Ok(val)
+}
+
+fn parse_tuple<const N: usize>(
+    raw: &str,
+    label: &str,
+    expected_fmt: &str,
+) -> Result<[f64; N], AppError> {
+    let mut raw_parts = [""; N];
+    let mut iter = raw.split(',');
+    for slot in &mut raw_parts {
+        let Some(part) = iter.next() else {
+            return Err(AppError::InvalidInput(format!(
+                "expected '{expected_fmt}' tuple for {label}, got '{raw}'"
+            )));
+        };
+        *slot = part;
+    }
+    if iter.next().is_some() {
+        return Err(AppError::InvalidInput(format!(
+            "expected '{expected_fmt}' tuple for {label}, got '{raw}'"
+        )));
+    }
+    let mut out = [0.0; N];
+    for (slot, part) in out.iter_mut().zip(raw_parts) {
+        *slot = parse_f64(part, label)?;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{ParsedCommand, execute_command_line, parse_command_line};
+    use crate::error::AppError;
+    use crate::state::{AppState, DockTab, WorkspaceRole};
+
+    static NEXT_CMD_TMP: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_path(stem: &str, ext: &str) -> PathBuf {
+        let id = NEXT_CMD_TMP.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        std::env::temp_dir().join(format!("aecr_app_cmd_{pid}_{id}_{stem}.{ext}"))
+    }
+
+    #[test]
+    fn parses_all_command_variants_including_quoted_names() -> Result<(), AppError> {
+        assert_eq!(parse_command_line("help")?, ParsedCommand::Help);
+        assert_eq!(parse_command_line("undo")?, ParsedCommand::Undo);
+        assert_eq!(parse_command_line("redo")?, ParsedCommand::Redo);
+        assert_eq!(parse_command_line("fit")?, ParsedCommand::Fit);
+        assert_eq!(parse_command_line("section")?, ParsedCommand::Section);
+        assert_eq!(parse_command_line("verify")?, ParsedCommand::Verify);
+        assert_eq!(parse_command_line("delete")?, ParsedCommand::Delete);
+        assert_eq!(
+            parse_command_line("role qs")?,
+            ParsedCommand::Role(WorkspaceRole::CostQs)
+        );
+        assert_eq!(
+            parse_command_line("level \"Level 02\" 3.5")?,
+            ParsedCommand::Level {
+                name: "Level 02".to_owned(),
+                elevation_m: 3.5,
+            }
+        );
+        assert_eq!(
+            parse_command_line("box Pad 1,2,0 3,4,0.5")?,
+            ParsedCommand::Box {
+                name: "Pad".to_owned(),
+                origin: [1.0, 2.0, 0.0],
+                size: [3.0, 4.0, 0.5],
+            }
+        );
+        assert_eq!(
+            parse_command_line("cyl Pier 2,2,0 0.4 3.0")?,
+            ParsedCommand::Cylinder {
+                name: "Pier".to_owned(),
+                origin: [2.0, 2.0, 0.0],
+                radius: 0.4,
+                height: 3.0,
+            }
+        );
+        assert_eq!(
+            parse_command_line("wall W1 0,0 5,0 3.0")?,
+            ParsedCommand::Wall {
+                name: "W1".to_owned(),
+                start: [0.0, 0.0],
+                end: [5.0, 0.0],
+                height_m: 3.0,
+                thickness_m: 0.2,
+            }
+        );
+        assert_eq!(
+            parse_command_line("wall W2 0,0 5,0 3.0 0.35")?,
+            ParsedCommand::Wall {
+                name: "W2".to_owned(),
+                start: [0.0, 0.0],
+                end: [5.0, 0.0],
+                height_m: 3.0,
+                thickness_m: 0.35,
+            }
+        );
+        assert!(parse_command_line("unknown-verb").is_err());
+        assert!(parse_command_line("level \"unterminated").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn executes_authoring_role_verify_delete_and_file_commands() -> Result<(), AppError> {
+        let mut state = AppState::with_demo_scene()?;
+        let base_count = state.bus.graph().nodes().len();
+
+        let help_msg = execute_command_line(&mut state, "help")?;
+        assert!(help_msg.contains("export-boq"));
+
+        let _ = execute_command_line(&mut state, "role qs")?;
+        assert_eq!(state.workspace_role, WorkspaceRole::CostQs);
+        assert_eq!(state.active_dock_tab, DockTab::CostBoq);
+
+        let _ = execute_command_line(&mut state, "level \"Level 02\" 3.6")?;
+        let _ = execute_command_line(&mut state, "box Footing 0,0,-0.5 2,2,0.5")?;
+        let _ = execute_command_line(&mut state, "cyl Column2 4,4,0 0.25 3.2")?;
+        let _ = execute_command_line(&mut state, "wall \"Partition A\" 1,3 7,3 3.0 0.2")?;
+        assert_eq!(state.bus.graph().nodes().len(), base_count + 4);
+
+        // Delete removes the currently selected element (Partition A), then undo restores it.
+        let _ = execute_command_line(&mut state, "delete")?;
+        assert_eq!(state.bus.graph().nodes().len(), base_count + 3);
+        let _ = execute_command_line(&mut state, "undo")?;
+        assert_eq!(state.bus.graph().nodes().len(), base_count + 4);
+        let _ = execute_command_line(&mut state, "redo")?;
+        assert_eq!(state.bus.graph().nodes().len(), base_count + 3);
+
+        let _ = execute_command_line(&mut state, "section")?;
+        assert!(state.section_enabled);
+        let _ = execute_command_line(&mut state, "fit")?;
+        let verify_msg = execute_command_line(&mut state, "verify")?;
+        assert!(verify_msg.contains("Tier 2 physics"));
+
+        // Save, open, export-ifc, export-svg, export-pdf, export-dxf, export-boq via command bar.
+        let store_path = temp_path("cmd_proj", "aecr");
+        let ifc_path = temp_path("cmd_out", "ifc");
+        let svg_path = temp_path("cmd_out", "svg");
+        let pdf_path = temp_path("cmd_out", "pdf");
+        let dxf_path = temp_path("cmd_out", "dxf");
+        let boq_path = temp_path("cmd_out", "csv");
+
+        let _ = execute_command_line(&mut state, &format!("save \"{}\"", store_path.display()))?;
+        let _ = execute_command_line(
+            &mut state,
+            &format!("export-ifc \"{}\"", ifc_path.display()),
+        )?;
+        let _ = execute_command_line(
+            &mut state,
+            &format!("export-svg \"{}\"", svg_path.display()),
+        )?;
+        let _ = execute_command_line(
+            &mut state,
+            &format!("export-pdf \"{}\"", pdf_path.display()),
+        )?;
+        let _ = execute_command_line(
+            &mut state,
+            &format!("export-dxf \"{}\"", dxf_path.display()),
+        )?;
+        let _ = execute_command_line(
+            &mut state,
+            &format!("export-boq \"{}\"", boq_path.display()),
+        )?;
+
+        let saved_hash = state.bus.graph().root_hash();
+        let _ = execute_command_line(&mut state, &format!("open \"{}\"", store_path.display()))?;
+        assert_eq!(state.bus.graph().root_hash(), saved_hash);
+
+        let _ = execute_command_line(
+            &mut state,
+            &format!("import-ifc \"{}\"", ifc_path.display()),
+        )?;
+        assert!(state.bus.graph().nodes().len() > base_count + 3);
+
+        for p in [store_path, ifc_path, svg_path, pdf_path, dxf_path, boq_path] {
+            let _ = std::fs::remove_file(p);
+        }
+        Ok(())
+    }
+}
