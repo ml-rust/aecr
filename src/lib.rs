@@ -1,6 +1,7 @@
 //! Unified pure-Rust open-source AEC/BIM platform facade.
 
 pub mod analytical;
+pub mod coordination;
 pub mod ifc;
 
 pub use aecr_ai as ai;
