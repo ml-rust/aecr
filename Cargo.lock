@@ -95,9 +95,12 @@ dependencies = [
 name = "aecr-draw"
 version = "0.1.0"
 dependencies = [
+ "aecr-arch",
+ "aecr-cost",
  "aecr-pig",
  "cadr",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 
