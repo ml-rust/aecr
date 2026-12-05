@@ -8,6 +8,7 @@ pub mod error;
 pub mod export;
 pub mod export_xlsx;
 pub mod rates;
+pub mod rebar;
 pub mod units;
 
 pub use boq::{
@@ -25,6 +26,11 @@ pub use error::CostError;
 pub use export::{to_csv, to_json};
 pub use export_xlsx::to_xlsx_bytes;
 pub use rates::{RateBook, RateItem, RegionCode};
+pub use rebar::{
+    BarBendingSchedule, BbsLine, Bs8666ShapeCode, MAX_BAR_DIAMETER_MM, MIN_BAR_DIAMETER_MM,
+    RebarEntry, RebarGrade, bbs_to_csv, bbs_to_quantity_items, compile_bbs, cutting_length_mm,
+    generate_beam_cage, generate_column_cage, min_mandrel_radius_mm, nominal_mass_kg_per_m,
+};
 pub use units::{
     CurrencyCode, DEFAULT_OPENING_DEDUCTION_THRESHOLD_M2, MeasureUnit, MeasurementConfig,
     MeasurementStandard, compute_amount_minor, format_minor_units, kg_to_tonne, mm_to_m, mm2_to_m2,
