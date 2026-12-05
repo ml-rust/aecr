@@ -16,10 +16,25 @@ pub struct BorrowLease {
     pub acquired_utc_ns: u64,
 }
 
+/// Pending request from an actor to borrow a node currently leased by another actor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BorrowRequest {
+    /// Actor requesting exclusive edit access.
+    pub requester: ActorId,
+    /// Target PIG node identifier.
+    pub node_id: NodeId,
+    /// UTC timestamp in milliseconds when the request was submitted.
+    pub requested_at_ms: u64,
+    /// Human-readable reason explaining why the borrow is needed.
+    pub reason: String,
+}
+
 /// Registry tracking per-node exclusive borrow leases to enforce single-writer edit discipline.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorksetRegistry {
     leases: BTreeMap<NodeId, BorrowLease>,
+    #[serde(default)]
+    requests: Vec<BorrowRequest>,
 }
 
 impl WorksetRegistry {
@@ -76,14 +91,7 @@ impl WorksetRegistry {
 
     /// Releases `actor`'s borrow lease on `node`, returning an error if owned by another actor.
     pub fn release(&mut self, node: NodeId, actor: &ActorId) -> Result<(), SyncError> {
-        if let Some(existing) = self.leases.get(&node)
-            && existing.owner != *actor
-        {
-            return Err(SyncError::ElementBorrowed {
-                node,
-                owner: existing.owner.clone(),
-            });
-        }
+        self.ensure_node_editable(node, actor)?;
         self.leases.remove(&node);
         Ok(())
     }
@@ -123,16 +131,115 @@ impl WorksetRegistry {
     /// Checks that none of `nodes` is currently borrowed by an actor other than `actor`.
     pub fn check_editable(&self, nodes: &[NodeId], actor: &ActorId) -> Result<(), SyncError> {
         for &node in nodes {
-            if let Some(lease) = self.leases.get(&node)
-                && lease.owner != *actor
-            {
-                return Err(SyncError::ElementBorrowed {
-                    node,
-                    owner: lease.owner.clone(),
-                });
-            }
+            self.ensure_node_editable(node, actor)?;
         }
         Ok(())
+    }
+
+    fn ensure_node_editable(&self, node: NodeId, actor: &ActorId) -> Result<(), SyncError> {
+        if let Some(lease) = self.leases.get(&node)
+            && lease.owner != *actor
+        {
+            return Err(SyncError::ElementBorrowed {
+                node,
+                owner: lease.owner.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Enqueues a [`BorrowRequest`] for `node_id` on behalf of `requester`.
+    ///
+    /// If `requester` already has a pending request for `node_id`, its timestamp and reason are
+    /// updated in place instead of creating a duplicate entry.
+    pub fn request_borrow(
+        &mut self,
+        requester: ActorId,
+        node_id: NodeId,
+        requested_at_ms: u64,
+        reason: impl Into<String>,
+    ) -> Result<BorrowRequest, SyncError> {
+        let reason = reason.into();
+        if let Some(existing) = self
+            .requests
+            .iter_mut()
+            .find(|req| req.requester == requester && req.node_id == node_id)
+        {
+            existing.requested_at_ms = requested_at_ms;
+            existing.reason = reason;
+            return Ok(existing.clone());
+        }
+        let req = BorrowRequest {
+            requester,
+            node_id,
+            requested_at_ms,
+            reason,
+        };
+        self.requests.push(req.clone());
+        Ok(req)
+    }
+
+    /// Returns all pending [`BorrowRequest`] entries in queue order.
+    #[inline]
+    pub fn pending_requests(&self) -> &[BorrowRequest] {
+        &self.requests
+    }
+
+    /// Grants a pending [`BorrowRequest`] from `requester` for `node_id`, transferring the lease.
+    ///
+    /// Succeeds when `node_id` is currently unborrowed or leased by `granter`. Fails with
+    /// [`SyncError::ElementBorrowed`] if another actor owns `node_id`, or
+    /// [`SyncError::BorrowRequestNotFound`] if no matching request is queued.
+    pub fn grant_request(
+        &mut self,
+        granter: &ActorId,
+        requester: &ActorId,
+        node_id: NodeId,
+        timestamp_utc_ns: u64,
+    ) -> Result<BorrowLease, SyncError> {
+        self.ensure_node_editable(node_id, granter)?;
+
+        let Some(pos) = self
+            .requests
+            .iter()
+            .position(|req| req.requester == *requester && req.node_id == node_id)
+        else {
+            return Err(SyncError::BorrowRequestNotFound {
+                node: node_id,
+                requester: requester.clone(),
+            });
+        };
+        self.requests.remove(pos);
+
+        let lease = BorrowLease {
+            owner: requester.clone(),
+            acquired_utc_ns: timestamp_utc_ns,
+        };
+        self.leases.insert(node_id, lease.clone());
+        Ok(lease)
+    }
+
+    /// Forcibly relinquishes any active borrow lease on `node_id` as an administrative override.
+    ///
+    /// Requires a non-empty `admin` actor identifier and non-empty `reason` for auditability.
+    /// Returns the evicted [`BorrowLease`], or `None` if `node_id` was not leased.
+    pub fn admin_force_relinquish(
+        &mut self,
+        admin: &ActorId,
+        node_id: NodeId,
+        reason: &str,
+    ) -> Result<Option<BorrowLease>, SyncError> {
+        if admin.as_str().trim().is_empty() {
+            return Err(SyncError::InvalidAdminAction(
+                "admin actor id must not be empty".to_owned(),
+            ));
+        }
+        if reason.trim().is_empty() {
+            return Err(SyncError::InvalidAdminAction(
+                "force-relinquish reason must not be empty".to_owned(),
+            ));
+        }
+        Ok(self.leases.remove(&node_id))
     }
 }
 
@@ -194,6 +301,73 @@ mod tests {
         let released = registry.release_all_for(&bob);
         assert_eq!(released, vec![NodeId(10), NodeId(11), NodeId(12)]);
         assert!(registry.leases().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn borrow_request_queue_grant_and_admin_force_relinquish() -> Result<(), SyncError> {
+        let mut registry = WorksetRegistry::new();
+        let alice = ActorId::new("alice");
+        let bob = ActorId::new("bob");
+        let carol = ActorId::new("carol");
+        let admin = ActorId::new("bim-admin");
+
+        registry.acquire(NodeId(42), alice.clone(), 1_000)?;
+
+        // Bob queues a borrow request; re-requesting updates in place without duplicating.
+        let req1 = registry.request_borrow(bob.clone(), NodeId(42), 5_000, "resize beam")?;
+        assert_eq!(req1.node_id, NodeId(42));
+        assert_eq!(registry.pending_requests().len(), 1);
+        let req2 = registry.request_borrow(bob.clone(), NodeId(42), 6_000, "resize beam v2")?;
+        assert_eq!(req2.requested_at_ms, 6_000);
+        assert_eq!(req2.reason, "resize beam v2");
+        assert_eq!(registry.pending_requests().len(), 1);
+
+        // Non-owner Carol cannot grant Bob's request.
+        assert!(matches!(
+            registry.grant_request(&carol, &bob, NodeId(42), 7_000),
+            Err(SyncError::ElementBorrowed {
+                node: NodeId(42),
+                ref owner
+            }) if owner == &alice
+        ));
+
+        // Owner Alice grants Bob's request, transferring the lease and removing the queued request.
+        let granted = registry.grant_request(&alice, &bob, NodeId(42), 7_500)?;
+        assert_eq!(granted.owner, bob);
+        assert_eq!(granted.acquired_utc_ns, 7_500);
+        assert_eq!(registry.owner_of(NodeId(42)), Some(&bob));
+        assert!(registry.pending_requests().is_empty());
+
+        // Granting an absent request returns BorrowRequestNotFound.
+        assert!(matches!(
+            registry.grant_request(&bob, &carol, NodeId(42), 8_000),
+            Err(SyncError::BorrowRequestNotFound {
+                node: NodeId(42),
+                ref requester
+            }) if requester == &carol
+        ));
+
+        // Admin force-relinquish rejects empty admin or empty reason.
+        assert!(matches!(
+            registry.admin_force_relinquish(&ActorId::new("  "), NodeId(42), "offline"),
+            Err(SyncError::InvalidAdminAction(_))
+        ));
+        assert!(matches!(
+            registry.admin_force_relinquish(&admin, NodeId(42), "   "),
+            Err(SyncError::InvalidAdminAction(_))
+        ));
+
+        // Valid admin force-relinquish evicts Bob's lease and returns it.
+        let evicted = registry.admin_force_relinquish(&admin, NodeId(42), "actor disconnected")?;
+        assert_eq!(evicted, Some(granted));
+        assert_eq!(registry.owner_of(NodeId(42)), None);
+
+        // Force-relinquish on an unborrowed node succeeds with None.
+        assert_eq!(
+            registry.admin_force_relinquish(&admin, NodeId(42), "cleanup")?,
+            None
+        );
         Ok(())
     }
 }

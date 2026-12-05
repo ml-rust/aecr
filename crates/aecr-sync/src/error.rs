@@ -40,6 +40,19 @@ pub enum SyncError {
         owner: ActorId,
     },
 
+    /// No matching pending borrow request exists for the given requester and node.
+    #[error("borrow request for element {node} by actor '{requester}' not found")]
+    BorrowRequestNotFound {
+        /// Target PIG node identifier.
+        node: NodeId,
+        /// Actor whose pending request was not found.
+        requester: ActorId,
+    },
+
+    /// Administrative workset override failed validation (for example, empty actor or reason).
+    #[error("invalid administrative workset action: {0}")]
+    InvalidAdminAction(String),
+
     /// Delta base root hash does not match any active revision in local Command Bus history.
     #[error("unknown base root hash {0}")]
     UnknownBaseHash(ContentHash),
@@ -96,6 +109,15 @@ mod tests {
         };
         assert!(borrowed.to_string().contains("7"));
         assert!(borrowed.to_string().contains("architect-1"));
+
+        let missing_req = SyncError::BorrowRequestNotFound {
+            node: NodeId(7),
+            requester: ActorId::new("struct-1"),
+        };
+        assert!(missing_req.to_string().contains("struct-1"));
+
+        let bad_admin = SyncError::InvalidAdminAction("reason required".to_owned());
+        assert!(bad_admin.to_string().contains("reason required"));
 
         let unknown = SyncError::UnknownBaseHash(ContentHash::ZERO);
         assert!(unknown.to_string().contains(&ContentHash::ZERO.to_hex()));

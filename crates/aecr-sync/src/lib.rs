@@ -18,4 +18,4 @@ pub use server::{
     PushDeltaResponse, ReleaseWorksetRequest, ReleaseWorksetResponse, RoomStateResponse, SyncEvent,
     SyncRoomState, SyncServerState, router, serve_bound,
 };
-pub use workset::{BorrowLease, WorksetRegistry};
+pub use workset::{BorrowLease, BorrowRequest, WorksetRegistry};

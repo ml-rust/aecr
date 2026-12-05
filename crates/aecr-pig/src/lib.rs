@@ -1,5 +1,6 @@
 //! Parametric Intent Graph (PIG), semantic datum anchors, Command Bus, and 3-tier verification.
 
+pub mod bim_context;
 pub mod bridge;
 pub mod command;
 pub mod datum;
@@ -11,6 +12,12 @@ pub mod physics;
 pub mod store;
 pub mod verify;
 
+pub use bim_context::{
+    DesignOption, DesignOptionFilter, DesignOptionId, DesignOptionSetId, NodeBimMeta, NodePhase,
+    PhaseDefinition, PhaseFilter, PhaseGraphicStatus, PhaseId, ProjectBimContext,
+    SharedCoordinates, ViewBimFilter, WorksetDefinition, WorksetId, WorksetLoadFilter,
+    default_phases, evaluate_phase_status,
+};
 pub use bridge::{CachedSolid, CadrGeometryCache, Mat4, eval_node_world_matrices};
 pub use command::{Command, CommandBus, CommandRecord, ConflictResolution};
 pub use datum::{

@@ -4,6 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::bim_context::{
+    DesignOption, NodeBimMeta, PhaseDefinition, PhaseGraphicStatus, ProjectBimContext,
+    SharedCoordinates, ViewBimFilter, WorksetDefinition, evaluate_phase_status,
+};
 use crate::datum::{DatumAnchor, FaceSignatureRef, SurfaceKindRef};
 use crate::error::PigError;
 use crate::ids::{ContentHash, ElementGuid, NodeId, RevisionId, Sha256Hasher};
@@ -119,6 +123,9 @@ pub struct PigSnapshot {
     pub root_hash: ContentHash,
     /// Ordered node map keyed by [`NodeId`].
     pub nodes: BTreeMap<NodeId, PigNode>,
+    /// Project-wide BIM context (phases, design options, worksets, shared coordinates, node meta).
+    #[serde(default)]
+    pub bim_context: ProjectBimContext,
 }
 
 /// Directed acyclic Parametric Intent Graph with deterministic Merkle content addressing.
@@ -128,6 +135,7 @@ pub struct PigGraph {
     root_hash: ContentHash,
     nodes: BTreeMap<NodeId, PigNode>,
     dirty_set: BTreeSet<NodeId>,
+    bim_context: ProjectBimContext,
 }
 
 impl PigGraph {
@@ -177,6 +185,7 @@ impl PigGraph {
             return Err(PigError::NodeNotFound(id));
         };
         self.dirty_set.remove(&id);
+        self.bim_context.node_meta.remove(&id);
         for dep_id in downstream {
             if dep_id != id && self.nodes.contains_key(&dep_id) {
                 self.dirty_set.insert(dep_id);
@@ -279,7 +288,129 @@ impl PigGraph {
             revision: self.revision,
             root_hash: self.root_hash,
             nodes: self.nodes.clone(),
+            bim_context: self.bim_context.clone(),
         }
+    }
+
+    /// Returns the project-wide [`ProjectBimContext`] for this graph.
+    #[inline]
+    pub fn bim_context(&self) -> &ProjectBimContext {
+        &self.bim_context
+    }
+
+    /// Returns the [`NodeBimMeta`] for `id`, defaulting to [`NodeBimMeta::default`] when unset.
+    #[inline]
+    pub fn node_bim_meta(&self, id: NodeId) -> NodeBimMeta {
+        self.bim_context
+            .node_meta
+            .get(&id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Assigns [`NodeBimMeta`] to existing node `id`, updating hashes and revision.
+    pub fn set_node_bim_meta(&mut self, id: NodeId, meta: NodeBimMeta) -> Result<(), PigError> {
+        if !self.nodes.contains_key(&id) {
+            return Err(PigError::NodeNotFound(id));
+        }
+        if meta == NodeBimMeta::default() {
+            self.bim_context.node_meta.remove(&id);
+        } else {
+            self.bim_context.node_meta.insert(id, meta);
+        }
+        self.mark_dirty_closure(&[id], &[]);
+        self.recompute_hashes();
+        self.revision = self.revision.next();
+        Ok(())
+    }
+
+    /// Returns the project construction [`PhaseDefinition`] list.
+    #[inline]
+    pub fn phases(&self) -> &[PhaseDefinition] {
+        &self.bim_context.phases
+    }
+
+    /// Replaces the project construction [`PhaseDefinition`] list and updates hashes and revision.
+    pub fn set_phases(&mut self, phases: Vec<PhaseDefinition>) {
+        self.bim_context.phases = phases;
+        self.recompute_hashes();
+        self.revision = self.revision.next();
+    }
+
+    /// Returns the project [`DesignOption`] definitions.
+    #[inline]
+    pub fn design_options(&self) -> &[DesignOption] {
+        &self.bim_context.design_options
+    }
+
+    /// Replaces the project [`DesignOption`] definitions and updates hashes and revision.
+    pub fn set_design_options(&mut self, options: Vec<DesignOption>) {
+        self.bim_context.design_options = options;
+        self.recompute_hashes();
+        self.revision = self.revision.next();
+    }
+
+    /// Returns the project named [`WorksetDefinition`] list.
+    #[inline]
+    pub fn worksets(&self) -> &[WorksetDefinition] {
+        &self.bim_context.worksets
+    }
+
+    /// Replaces the project named [`WorksetDefinition`] list and updates hashes and revision.
+    pub fn set_worksets(&mut self, worksets: Vec<WorksetDefinition>) {
+        self.bim_context.worksets = worksets;
+        self.recompute_hashes();
+        self.revision = self.revision.next();
+    }
+
+    /// Returns the project [`SharedCoordinates`] definition.
+    #[inline]
+    pub fn shared_coords(&self) -> &SharedCoordinates {
+        &self.bim_context.shared_coords
+    }
+
+    /// Validates and updates the project [`SharedCoordinates`], updating hashes and revision.
+    pub fn set_shared_coords(&mut self, coords: SharedCoordinates) -> Result<(), PigError> {
+        coords.validate()?;
+        self.bim_context.shared_coords = coords;
+        self.recompute_hashes();
+        self.revision = self.revision.next();
+        Ok(())
+    }
+
+    /// Filters all graph nodes for a phased/optioned/workset-filtered view or BOQ.
+    ///
+    /// Returns visible `(NodeId, PhaseGraphicStatus)` pairs in deterministic [`NodeId`] order.
+    pub fn filter_nodes_for_view(
+        &self,
+        filter: &ViewBimFilter,
+    ) -> Vec<(NodeId, PhaseGraphicStatus)> {
+        let mut visible = Vec::new();
+        for &id in self.nodes.keys() {
+            let meta = self.node_bim_meta(id);
+            if !filter
+                .workset_filter
+                .should_load(meta.workset, &self.bim_context.worksets)
+            {
+                continue;
+            }
+            if !filter
+                .design_options
+                .is_node_active(meta.design_option, &self.bim_context.design_options)
+            {
+                continue;
+            }
+            let status = evaluate_phase_status(
+                &meta.phase,
+                filter.view_phase,
+                filter.phase_filter,
+                &self.bim_context.phases,
+            );
+            if status.is_visible() {
+                visible.push((id, status));
+            }
+        }
+        visible
     }
 
     /// Computes a deterministic Kahn topological evaluation order restricted to `dirty_nodes`.
@@ -301,6 +432,7 @@ impl PigGraph {
         self.revision = snapshot.revision;
         self.root_hash = snapshot.root_hash;
         self.nodes = snapshot.nodes;
+        self.bim_context = snapshot.bim_context;
         self.dirty_set.clear();
         self.mark_dirty_closure(dirty_seeds, &[]);
     }
@@ -311,12 +443,14 @@ impl PigGraph {
         root_hash: ContentHash,
         nodes: BTreeMap<NodeId, PigNode>,
         dirty_set: BTreeSet<NodeId>,
+        bim_context: ProjectBimContext,
     ) -> Self {
         Self {
             revision,
             root_hash,
             nodes,
             dirty_set,
+            bim_context,
         }
     }
 
@@ -408,29 +542,30 @@ impl PigGraph {
     }
 
     fn recompute_hashes(&mut self) {
-        if self.nodes.is_empty() {
-            self.root_hash = ContentHash::ZERO;
-            return;
-        }
+        if !self.nodes.is_empty() {
+            let topo_order = kahn_topo_sort(&self.nodes, None)
+                .unwrap_or_else(|_| self.nodes.keys().copied().collect());
 
-        let topo_order = kahn_topo_sort(&self.nodes, None)
-            .unwrap_or_else(|_| self.nodes.keys().copied().collect());
-
-        for id in topo_order {
-            if let Some(node) = self.nodes.get(&id) {
-                let hash = compute_node_hash(node, &self.nodes);
-                if let Some(mut_node) = self.nodes.get_mut(&id) {
-                    mut_node.content_hash = hash;
+            for id in topo_order {
+                if let Some(node) = self.nodes.get(&id) {
+                    let hash = compute_node_hash(node, &self.nodes);
+                    if let Some(mut_node) = self.nodes.get_mut(&id) {
+                        mut_node.content_hash = hash;
+                    }
                 }
             }
         }
 
-        self.root_hash = compute_root_hash(&self.nodes);
+        self.root_hash = compute_root_hash_with_bim(&self.nodes, &self.bim_context);
     }
 }
 
-pub(crate) fn compute_root_hash(nodes: &BTreeMap<NodeId, PigNode>) -> ContentHash {
-    if nodes.is_empty() {
+pub(crate) fn compute_root_hash_with_bim(
+    nodes: &BTreeMap<NodeId, PigNode>,
+    bim: &ProjectBimContext,
+) -> ContentHash {
+    let bim_is_default = bim.is_default();
+    if nodes.is_empty() && bim_is_default {
         return ContentHash::ZERO;
     }
     let mut root_hasher = Sha256Hasher::new();
@@ -440,7 +575,75 @@ pub(crate) fn compute_root_hash(nodes: &BTreeMap<NodeId, PigNode>) -> ContentHas
         hash_u64(&mut root_hasher, id.0);
         root_hasher.update(node.content_hash.as_bytes());
     }
+    if !bim_is_default {
+        hash_bim_context(&mut root_hasher, bim);
+    }
     root_hasher.finalize()
+}
+
+fn hash_bim_context(hasher: &mut Sha256Hasher, bim: &ProjectBimContext) {
+    hasher.update(b"aecr-pig-bim-v1");
+
+    hash_u64(hasher, bim.node_meta.len() as u64);
+    for (&id, meta) in &bim.node_meta {
+        hash_u64(hasher, id.0);
+        hasher.update(&meta.phase.created.0.to_le_bytes());
+        match meta.phase.demolished {
+            Some(demo) => {
+                hasher.update(&[1]);
+                hasher.update(&demo.0.to_le_bytes());
+            }
+            None => hasher.update(&[0]),
+        }
+        match meta.design_option {
+            Some(opt) => {
+                hasher.update(&[1]);
+                hasher.update(&opt.0.to_le_bytes());
+            }
+            None => hasher.update(&[0]),
+        }
+        hasher.update(&meta.workset.0.to_le_bytes());
+    }
+
+    hash_u64(hasher, bim.phases.len() as u64);
+    for phase in &bim.phases {
+        hasher.update(&phase.id.0.to_le_bytes());
+        hash_str(hasher, &phase.name);
+        hasher.update(&phase.sequence.to_le_bytes());
+    }
+
+    hash_u64(hasher, bim.design_options.len() as u64);
+    for opt in &bim.design_options {
+        hasher.update(&opt.id.0.to_le_bytes());
+        hasher.update(&opt.set_id.0.to_le_bytes());
+        hash_str(hasher, &opt.name);
+        hasher.update(&[u8::from(opt.is_primary)]);
+    }
+
+    hash_u64(hasher, bim.worksets.len() as u64);
+    for ws in &bim.worksets {
+        hasher.update(&ws.id.0.to_le_bytes());
+        hash_str(hasher, &ws.name);
+        hasher.update(&[u8::from(ws.open_by_default)]);
+        match &ws.editable_by {
+            Some(actor) => {
+                hasher.update(&[1]);
+                hash_str(hasher, actor.as_str());
+            }
+            None => hasher.update(&[0]),
+        }
+    }
+
+    match bim.shared_coords.crs_epsg {
+        Some(epsg) => {
+            hasher.update(&[1]);
+            hasher.update(&epsg.to_le_bytes());
+        }
+        None => hasher.update(&[0]),
+    }
+    hash_f64_slice(hasher, &bim.shared_coords.project_base_point_m);
+    hash_f64_slice(hasher, &bim.shared_coords.survey_point_m);
+    hash_f64(hasher, bim.shared_coords.true_north_rad);
 }
 
 pub(crate) fn kahn_topo_sort(
@@ -1015,5 +1218,122 @@ mod tests {
             graph.upsert_node(bad_guid_node),
             Err(PigError::InvalidGuid(_))
         ));
+    }
+
+    #[test]
+    fn bim_context_view_filter_and_root_hash_tracking() -> Result<(), PigError> {
+        use crate::bim_context::{
+            DesignOption, DesignOptionFilter, DesignOptionId, DesignOptionSetId, NodeBimMeta,
+            NodePhase, PhaseFilter, PhaseGraphicStatus, PhaseId, SharedCoordinates, ViewBimFilter,
+            WorksetDefinition, WorksetId, WorksetLoadFilter, default_phases,
+        };
+
+        let mut graph = PigGraph::new();
+        graph.set_phases(default_phases());
+        let set_id = DesignOptionSetId(1);
+        let opt_a = DesignOptionId(10);
+        let opt_b = DesignOptionId(11);
+        graph.set_design_options(vec![
+            DesignOption {
+                id: opt_a,
+                set_id,
+                name: "Option A".to_owned(),
+                is_primary: true,
+            },
+            DesignOption {
+                id: opt_b,
+                set_id,
+                name: "Option B".to_owned(),
+                is_primary: false,
+            },
+        ]);
+        graph.set_worksets(vec![
+            WorksetDefinition {
+                id: WorksetId::DEFAULT,
+                name: "Default".to_owned(),
+                open_by_default: true,
+                editable_by: None,
+            },
+            WorksetDefinition {
+                id: WorksetId(2),
+                name: "Heavy Link".to_owned(),
+                open_by_default: false,
+                editable_by: None,
+            },
+        ]);
+
+        graph.upsert_node(make_param_node(1, 1.0, vec![]))?;
+        graph.upsert_node(make_param_node(2, 2.0, vec![]))?;
+        graph.upsert_node(make_param_node(3, 3.0, vec![]))?;
+        graph.upsert_node(make_param_node(4, 4.0, vec![]))?;
+
+        // Node 1: Existing, Main Model, Default workset
+        graph.set_node_bim_meta(
+            NodeId(1),
+            NodeBimMeta {
+                phase: NodePhase {
+                    created: PhaseId::EXISTING,
+                    demolished: None,
+                },
+                design_option: None,
+                workset: WorksetId::DEFAULT,
+            },
+        )?;
+        // Node 2: Existing -> Demolished in New Construction, Main Model
+        graph.set_node_bim_meta(
+            NodeId(2),
+            NodeBimMeta {
+                phase: NodePhase {
+                    created: PhaseId::EXISTING,
+                    demolished: Some(PhaseId::NEW_CONSTRUCTION),
+                },
+                design_option: None,
+                workset: WorksetId::DEFAULT,
+            },
+        )?;
+        // Node 3: New, Option B, Default workset
+        graph.set_node_bim_meta(
+            NodeId(3),
+            NodeBimMeta {
+                phase: NodePhase::default(),
+                design_option: Some(opt_b),
+                workset: WorksetId::DEFAULT,
+            },
+        )?;
+        // Node 4: New, Main Model, Workset 2 (not open by default)
+        graph.set_node_bim_meta(
+            NodeId(4),
+            NodeBimMeta {
+                phase: NodePhase::default(),
+                design_option: None,
+                workset: WorksetId(2),
+            },
+        )?;
+
+        let filter = ViewBimFilter {
+            view_phase: PhaseId::NEW_CONSTRUCTION,
+            phase_filter: PhaseFilter::ShowAll,
+            design_options: DesignOptionFilter::new().with_active(set_id, opt_b),
+            workset_filter: WorksetLoadFilter::OpenByDefault,
+        };
+        let visible = graph.filter_nodes_for_view(&filter);
+        assert_eq!(
+            visible,
+            vec![
+                (NodeId(1), PhaseGraphicStatus::Existing),
+                (NodeId(2), PhaseGraphicStatus::Demolished),
+                (NodeId(3), PhaseGraphicStatus::New),
+            ]
+        );
+
+        let hash_before = graph.root_hash();
+        graph.set_shared_coords(SharedCoordinates {
+            crs_epsg: Some(32632),
+            project_base_point_m: [10.0, 20.0, 0.0],
+            survey_point_m: [500_000.0, 4_500_000.0, 12.0],
+            true_north_rad: 0.25,
+        })?;
+        assert_ne!(graph.root_hash(), hash_before);
+        Ok(())
     }
 }

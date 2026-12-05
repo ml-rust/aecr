@@ -471,11 +471,14 @@ fn sync_error_response(err: SyncError) -> Response {
     let status = match &err {
         SyncError::ContainerLocked(_) => StatusCode::CONFLICT,
         SyncError::ElementBorrowed { .. } => StatusCode::LOCKED,
-        SyncError::UnknownBaseHash(_) => StatusCode::NOT_FOUND,
+        SyncError::UnknownBaseHash(_) | SyncError::BorrowRequestNotFound { .. } => {
+            StatusCode::NOT_FOUND
+        }
         SyncError::HashMismatch { .. } | SyncError::Pig(_) => StatusCode::UNPROCESSABLE_ENTITY,
         SyncError::InvalidContainerId(_)
         | SyncError::InvalidTransition { .. }
-        | SyncError::PromotionBlocked(_) => StatusCode::BAD_REQUEST,
+        | SyncError::PromotionBlocked(_)
+        | SyncError::InvalidAdminAction(_) => StatusCode::BAD_REQUEST,
     };
     error_response(status, err.to_string())
 }

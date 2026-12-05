@@ -5,12 +5,16 @@ use std::path::Path;
 
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 
+use crate::bim_context::{
+    DesignOption, DesignOptionId, DesignOptionSetId, NodeBimMeta, NodePhase, PhaseDefinition,
+    PhaseId, ProjectBimContext, SharedCoordinates, WorksetDefinition, WorksetId,
+};
 use crate::command::{Command, CommandBus, CommandRecord, ConflictResolution, command_target_id};
 use crate::datum::{DatumAnchor, FaceSignatureRef, SurfaceKindRef, TopoTagRef};
 use crate::error::{PigError, PigStoreError};
 use crate::graph::{
-    NodeKind, NodePayload, PigGraph, PigNode, PigSnapshot, compute_node_hash, compute_root_hash,
-    kahn_topo_sort,
+    NodeKind, NodePayload, PigGraph, PigNode, PigSnapshot, compute_node_hash,
+    compute_root_hash_with_bim, kahn_topo_sort,
 };
 use crate::ids::{ActorId, ContentHash, ElementGuid, NodeId, RevisionId};
 
@@ -29,6 +33,7 @@ const META_HEAD_ROOT_HASH: &str = "head_root_hash";
 const META_NEXT_SEQ: &str = "next_seq";
 const META_LAST_SNAPSHOT_REV: &str = "last_snapshot_rev";
 const META_DIRTY_SET: &str = "dirty_set";
+const META_BIM_CONTEXT: &str = "bim_context";
 
 const META: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("meta");
 const NODES: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("nodes");
@@ -237,6 +242,7 @@ impl PigStore {
                 dirty_set: graph.dirty_nodes().iter().map(|id| id.0).collect(),
             };
             write_meta(&mut meta_tbl, &meta)?;
+            write_bim_context(&mut meta_tbl, graph.bim_context())?;
         }
 
         write_txn.commit()?;
@@ -344,6 +350,7 @@ impl PigStore {
                 dirty_set: graph.dirty_nodes().iter().map(|id| id.0).collect(),
             };
             write_meta(&mut meta_tbl, &updated_meta)?;
+            write_bim_context(&mut meta_tbl, graph.bim_context())?;
         }
 
         write_txn.commit()?;
@@ -354,16 +361,18 @@ impl PigStore {
         let read_txn = self.db.begin_read()?;
         let meta_tbl = read_txn.open_table(META)?;
         let meta = read_meta(&meta_tbl)?;
+        let bim_context = read_bim_context(&meta_tbl)?;
         let nodes = read_all_nodes(&read_txn)?;
-        Ok(graph_from_meta_and_nodes(&meta, nodes))
+        Ok(graph_from_meta_and_nodes(&meta, nodes, bim_context))
     }
 
     fn load_bus_inner(&self) -> Result<CommandBus, PigStoreError> {
         let read_txn = self.db.begin_read()?;
         let meta_tbl = read_txn.open_table(META)?;
         let meta = read_meta(&meta_tbl)?;
+        let bim_context = read_bim_context(&meta_tbl)?;
         let nodes = read_all_nodes(&read_txn)?;
-        let graph = graph_from_meta_and_nodes(&meta, nodes);
+        let graph = graph_from_meta_and_nodes(&meta, nodes, bim_context);
 
         let revisions_tbl = read_txn.open_table(REVISIONS)?;
         let mut history = Vec::new();
@@ -447,9 +456,10 @@ impl PigStore {
         let read_txn = self.db.begin_read()?;
         let meta_tbl = read_txn.open_table(META)?;
         let meta = read_meta(&meta_tbl)?;
+        let bim_context = read_bim_context(&meta_tbl)?;
         let nodes = read_all_nodes(&read_txn)?;
 
-        if nodes.is_empty() {
+        if nodes.is_empty() && bim_context.is_default() {
             if meta.head_root_hash != ContentHash::ZERO.0 {
                 return Err(PigStoreError::CorruptState(format!(
                     "empty NODES table has non-zero head_root_hash {}",
@@ -459,25 +469,27 @@ impl PigStore {
             return Ok(());
         }
 
-        let topo_order = kahn_topo_sort(&nodes, None).map_err(|err| {
-            PigStoreError::CorruptState(format!(
-                "stored graph failed topological validation: {err}"
-            ))
-        })?;
+        if !nodes.is_empty() {
+            let topo_order = kahn_topo_sort(&nodes, None).map_err(|err| {
+                PigStoreError::CorruptState(format!(
+                    "stored graph failed topological validation: {err}"
+                ))
+            })?;
 
-        for id in topo_order {
-            if let Some(node) = nodes.get(&id) {
-                let expected = compute_node_hash(node, &nodes);
-                if expected != node.content_hash {
-                    return Err(PigStoreError::CorruptState(format!(
-                        "node {id} content_hash mismatch: expected {expected}, stored {}",
-                        node.content_hash
-                    )));
+            for id in topo_order {
+                if let Some(node) = nodes.get(&id) {
+                    let expected = compute_node_hash(node, &nodes);
+                    if expected != node.content_hash {
+                        return Err(PigStoreError::CorruptState(format!(
+                            "node {id} content_hash mismatch: expected {expected}, stored {}",
+                            node.content_hash
+                        )));
+                    }
                 }
             }
         }
 
-        let expected_root = compute_root_hash(&nodes);
+        let expected_root = compute_root_hash_with_bim(&nodes, &bim_context);
         if expected_root.0 != meta.head_root_hash {
             return Err(PigStoreError::CorruptState(format!(
                 "head_root_hash mismatch: expected {expected_root}, stored {}",
@@ -529,13 +541,18 @@ impl PigStore {
     }
 }
 
-fn graph_from_meta_and_nodes(meta: &StoreMeta, nodes: BTreeMap<NodeId, PigNode>) -> PigGraph {
+fn graph_from_meta_and_nodes(
+    meta: &StoreMeta,
+    nodes: BTreeMap<NodeId, PigNode>,
+    bim_context: ProjectBimContext,
+) -> PigGraph {
     let dirty_set: BTreeSet<NodeId> = meta.dirty_set.iter().copied().map(NodeId).collect();
     PigGraph::from_persisted_parts(
         RevisionId(meta.head_revision),
         ContentHash(meta.head_root_hash),
         nodes,
         dirty_set,
+        bim_context,
     )
 }
 
@@ -703,6 +720,26 @@ fn write_meta(
     meta_tbl.insert(META_NEXT_SEQ, next_seq.as_slice())?;
     meta_tbl.insert(META_LAST_SNAPSHOT_REV, last_snapshot_rev.as_slice())?;
     meta_tbl.insert(META_DIRTY_SET, dirty_bytes.as_slice())?;
+    Ok(())
+}
+
+fn read_bim_context<T: ReadableTable<&'static str, &'static [u8]>>(
+    meta_tbl: &T,
+) -> Result<ProjectBimContext, PigStoreError> {
+    let Some(guard) = meta_tbl.get(META_BIM_CONTEXT)? else {
+        return Ok(ProjectBimContext::default());
+    };
+    let stored = decode_rkyv::<StoredBimContext>(guard.value())?;
+    Ok(ProjectBimContext::from(stored))
+}
+
+fn write_bim_context(
+    meta_tbl: &mut redb::Table<'_, &'static str, &'static [u8]>,
+    bim: &ProjectBimContext,
+) -> Result<(), PigStoreError> {
+    let stored = StoredBimContext::from(bim);
+    let bytes = encode_rkyv(&stored)?;
+    meta_tbl.insert(META_BIM_CONTEXT, bytes.as_slice())?;
     Ok(())
 }
 
@@ -1397,10 +1434,187 @@ impl TryFrom<StoredCommandRecord> for CommandRecord {
 
 #[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(derive(Debug))]
+struct StoredNodeBimMeta {
+    node_id: u64,
+    created_phase: u32,
+    demolished_phase: Option<u32>,
+    design_option: Option<u32>,
+    workset: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
+struct StoredPhaseDefinition {
+    id: u32,
+    name: String,
+    sequence: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
+struct StoredDesignOption {
+    id: u32,
+    set_id: u32,
+    name: String,
+    is_primary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
+struct StoredWorksetDefinition {
+    id: u32,
+    name: String,
+    open_by_default: bool,
+    editable_by: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
+struct StoredSharedCoordinates {
+    crs_epsg: Option<u32>,
+    project_base_point_m: [f64; 3],
+    survey_point_m: [f64; 3],
+    true_north_rad: f64,
+}
+
+impl Default for StoredSharedCoordinates {
+    fn default() -> Self {
+        Self {
+            crs_epsg: None,
+            project_base_point_m: [0.0; 3],
+            survey_point_m: [0.0; 3],
+            true_north_rad: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
+struct StoredBimContext {
+    node_meta: Vec<StoredNodeBimMeta>,
+    phases: Vec<StoredPhaseDefinition>,
+    design_options: Vec<StoredDesignOption>,
+    worksets: Vec<StoredWorksetDefinition>,
+    shared_coords: StoredSharedCoordinates,
+}
+
+impl From<&ProjectBimContext> for StoredBimContext {
+    fn from(bim: &ProjectBimContext) -> Self {
+        Self {
+            node_meta: bim
+                .node_meta
+                .iter()
+                .map(|(&id, meta)| StoredNodeBimMeta {
+                    node_id: id.0,
+                    created_phase: meta.phase.created.0,
+                    demolished_phase: meta.phase.demolished.map(|p| p.0),
+                    design_option: meta.design_option.map(|o| o.0),
+                    workset: meta.workset.0,
+                })
+                .collect(),
+            phases: bim
+                .phases
+                .iter()
+                .map(|p| StoredPhaseDefinition {
+                    id: p.id.0,
+                    name: p.name.clone(),
+                    sequence: p.sequence,
+                })
+                .collect(),
+            design_options: bim
+                .design_options
+                .iter()
+                .map(|o| StoredDesignOption {
+                    id: o.id.0,
+                    set_id: o.set_id.0,
+                    name: o.name.clone(),
+                    is_primary: o.is_primary,
+                })
+                .collect(),
+            worksets: bim
+                .worksets
+                .iter()
+                .map(|w| StoredWorksetDefinition {
+                    id: w.id.0,
+                    name: w.name.clone(),
+                    open_by_default: w.open_by_default,
+                    editable_by: w.editable_by.as_ref().map(|a| a.0.clone()),
+                })
+                .collect(),
+            shared_coords: StoredSharedCoordinates {
+                crs_epsg: bim.shared_coords.crs_epsg,
+                project_base_point_m: bim.shared_coords.project_base_point_m,
+                survey_point_m: bim.shared_coords.survey_point_m,
+                true_north_rad: bim.shared_coords.true_north_rad,
+            },
+        }
+    }
+}
+
+impl From<StoredBimContext> for ProjectBimContext {
+    fn from(stored: StoredBimContext) -> Self {
+        let mut node_meta = BTreeMap::new();
+        for entry in stored.node_meta {
+            node_meta.insert(
+                NodeId(entry.node_id),
+                NodeBimMeta {
+                    phase: NodePhase {
+                        created: PhaseId(entry.created_phase),
+                        demolished: entry.demolished_phase.map(PhaseId),
+                    },
+                    design_option: entry.design_option.map(DesignOptionId),
+                    workset: WorksetId(entry.workset),
+                },
+            );
+        }
+        Self {
+            node_meta,
+            phases: stored
+                .phases
+                .into_iter()
+                .map(|p| PhaseDefinition {
+                    id: PhaseId(p.id),
+                    name: p.name,
+                    sequence: p.sequence,
+                })
+                .collect(),
+            design_options: stored
+                .design_options
+                .into_iter()
+                .map(|o| DesignOption {
+                    id: DesignOptionId(o.id),
+                    set_id: DesignOptionSetId(o.set_id),
+                    name: o.name,
+                    is_primary: o.is_primary,
+                })
+                .collect(),
+            worksets: stored
+                .worksets
+                .into_iter()
+                .map(|w| WorksetDefinition {
+                    id: WorksetId(w.id),
+                    name: w.name,
+                    open_by_default: w.open_by_default,
+                    editable_by: w.editable_by.map(ActorId),
+                })
+                .collect(),
+            shared_coords: SharedCoordinates {
+                crs_epsg: stored.shared_coords.crs_epsg,
+                project_base_point_m: stored.shared_coords.project_base_point_m,
+                survey_point_m: stored.shared_coords.survey_point_m,
+                true_north_rad: stored.shared_coords.true_north_rad,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
 struct StoredSnapshot {
     revision: u64,
     root_hash: [u8; 32],
     nodes: Vec<StoredNode>,
+    bim_context: StoredBimContext,
 }
 
 impl TryFrom<&PigGraph> for StoredSnapshot {
@@ -1415,6 +1629,7 @@ impl TryFrom<&PigGraph> for StoredSnapshot {
             revision: graph.revision().0,
             root_hash: graph.root_hash().0,
             nodes,
+            bim_context: StoredBimContext::from(graph.bim_context()),
         })
     }
 }
@@ -1438,6 +1653,7 @@ impl TryFrom<StoredSnapshot> for PigSnapshot {
             revision: RevisionId(snapshot.revision),
             root_hash: ContentHash(snapshot.root_hash),
             nodes,
+            bim_context: ProjectBimContext::from(snapshot.bim_context),
         })
     }
 }
@@ -2205,6 +2421,120 @@ mod tests {
         reopened.verify_integrity()?;
         assert_eq!(reopened.load_graph()?.revision(), RevisionId(7));
 
+        Ok(())
+    }
+
+    #[test]
+    fn bim_context_persists_across_store_reopen_and_snapshot_reload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::bim_context::{
+            DesignOption, DesignOptionId, DesignOptionSetId, NodeBimMeta, NodePhase,
+            PhaseDefinition, PhaseId, SharedCoordinates, WorksetDefinition, WorksetId,
+            default_phases,
+        };
+        use crate::graph::PigGraph;
+
+        let tmp = TempStoreDir::create("bim_context")?;
+        let db_path = tmp.db_path("bim_context.redb");
+
+        let mut graph = PigGraph::new();
+        let mut phases = default_phases();
+        phases.push(PhaseDefinition {
+            id: PhaseId(2),
+            name: "Future Fitout".to_owned(),
+            sequence: 2,
+        });
+        graph.set_phases(phases.clone());
+
+        let options = vec![
+            DesignOption {
+                id: DesignOptionId(10),
+                set_id: DesignOptionSetId(1),
+                name: "Option A - Steel".to_owned(),
+                is_primary: true,
+            },
+            DesignOption {
+                id: DesignOptionId(11),
+                set_id: DesignOptionSetId(1),
+                name: "Option B - Mass Timber".to_owned(),
+                is_primary: false,
+            },
+        ];
+        graph.set_design_options(options.clone());
+
+        let worksets = vec![
+            WorksetDefinition {
+                id: WorksetId::DEFAULT,
+                name: "Workset1".to_owned(),
+                open_by_default: true,
+                editable_by: None,
+            },
+            WorksetDefinition {
+                id: WorksetId::SHARED_LEVELS_AND_GRIDS,
+                name: "Shared Levels and Grids".to_owned(),
+                open_by_default: true,
+                editable_by: Some(ActorId::new("coord-lead")),
+            },
+            WorksetDefinition {
+                id: WorksetId(2),
+                name: "MEP Plant".to_owned(),
+                open_by_default: false,
+                editable_by: None,
+            },
+        ];
+        graph.set_worksets(worksets.clone());
+
+        let coords = SharedCoordinates {
+            crs_epsg: Some(32632),
+            project_base_point_m: [15.25, -4.5, 2.0],
+            survey_point_m: [512_345.678, 5_432_109.876, 88.5],
+            true_north_rad: 0.314_159_265,
+        };
+        graph.set_shared_coords(coords)?;
+
+        graph.upsert_node(make_node(
+            1,
+            NodeKind::SolidFeature,
+            vec![],
+            vec![],
+            NodePayload::BoxSolid {
+                origin: [0.0, 0.0, 0.0],
+                size: [4.0, 0.3, 3.0],
+            },
+        ))?;
+        let expected_meta = NodeBimMeta {
+            phase: NodePhase {
+                created: PhaseId::EXISTING,
+                demolished: Some(PhaseId::NEW_CONSTRUCTION),
+            },
+            design_option: Some(DesignOptionId(11)),
+            workset: WorksetId(2),
+        };
+        graph.set_node_bim_meta(NodeId(1), expected_meta)?;
+
+        let expected_rev = graph.revision();
+        let expected_root = graph.root_hash();
+        let bus = CommandBus::with_graph(graph);
+
+        let store = PigStore::open(&db_path)?;
+        store.save_full(&bus)?;
+        drop(store);
+
+        let reopened = PigStore::open(&db_path)?;
+        reopened.verify_integrity()?;
+        let loaded = reopened.load_graph()?;
+        assert_eq!(loaded.revision(), expected_rev);
+        assert_eq!(loaded.root_hash(), expected_root);
+        assert_eq!(loaded.phases(), phases.as_slice());
+        assert_eq!(loaded.design_options(), options.as_slice());
+        assert_eq!(loaded.worksets(), worksets.as_slice());
+        assert_eq!(*loaded.shared_coords(), coords);
+        assert_eq!(loaded.node_bim_meta(NodeId(1)), expected_meta);
+
+        let snap = reopened
+            .load_snapshot(expected_rev)?
+            .ok_or_else(|| PigStoreError::CorruptState("missing snapshot".to_owned()))?;
+        assert_eq!(snap.bim_context, *bus.graph().bim_context());
         Ok(())
     }
 }
