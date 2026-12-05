@@ -10,9 +10,10 @@ pub use electrical::{
     ElectricalEvalConfig, ElectricalReport, ElectricalSummary, verify_electrical,
 };
 pub use mep::{
-    FireSprinklerEvalConfig, FireSprinklerReport, FireSprinklerSummary, MepHydraulicsEvalConfig,
-    MepHydraulicsReport, MepHydraulicsSummary, MepThermalReport, MepThermalSummary,
-    verify_fire_sprinkler, verify_mep_hydraulics, verify_mep_thermal,
+    FireSprinklerEvalConfig, FireSprinklerReport, FireSprinklerSummary, MepDuctEvalConfig,
+    MepDuctReport, MepDuctSummary, MepHydraulicsEvalConfig, MepHydraulicsReport,
+    MepHydraulicsSummary, MepThermalReport, MepThermalSummary, verify_fire_sprinkler,
+    verify_mep_duct_tree, verify_mep_hydraulics, verify_mep_thermal,
 };
 pub use runner::{
     DisciplineRunReport, Tier2Config, Tier2Report, register_and_run_tier2,

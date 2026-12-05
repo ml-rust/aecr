@@ -12,7 +12,10 @@ use femr::design::{
     check_steel_member, design_rc_beam,
 };
 use femr::elements::beam_local_frame;
-use femr::solver::{MassFormulation, PDeltaConfig, SolverConfig, solve_pdelta, solve_static};
+use femr::solver::{
+    MassFormulation, ModalConfig, PDeltaConfig, SolverConfig, solve_modal_analysis, solve_pdelta,
+    solve_static,
+};
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::dtype::DType;
 use numr::ops::{ScalarOps, TensorOps};
@@ -43,6 +46,10 @@ pub struct StructuralEvalConfig {
     pub pdelta_max_iters: usize,
     /// Optional absolute equilibrium residual ceiling; `None` selects a dtype-scaled bound.
     pub equilibrium_residual_tol: Option<f64>,
+    /// Number of lowest vibration modes to compute via modal eigenvalue analysis (`0` disables).
+    pub modal_modes: usize,
+    /// Optional minimum allowable fundamental natural frequency `f_1` in Hz.
+    pub min_fundamental_freq_hz: Option<f64>,
 }
 
 impl Default for StructuralEvalConfig {
@@ -50,9 +57,11 @@ impl Default for StructuralEvalConfig {
         Self {
             dtype: DType::F64,
             default_max_drift_ratio: 1.0 / 300.0,
-            enable_pdelta: true,
+            enable_pdelta: false,
             pdelta_max_iters: 20,
             equilibrium_residual_tol: None,
+            modal_modes: 0,
+            min_fundamental_freq_hz: None,
         }
     }
 }
@@ -72,6 +81,16 @@ pub struct StructuralSummary {
     pub load_cases_evaluated: usize,
     /// Number of beam-column design checks executed per load case.
     pub members_checked: usize,
+    /// P-Delta convergence outcome (`None` when P-Delta was not executed).
+    pub pdelta_converged: Option<bool>,
+    /// Fundamental (lowest positive) natural vibration frequency `f_1` in Hz.
+    pub fundamental_freq_hz: Option<f64>,
+    /// Fundamental natural vibration period `T_1 = 1 / f_1` in seconds.
+    pub fundamental_period_s: Option<f64>,
+    /// Cumulative modal mass participation ratio along global X across extracted modes.
+    pub modal_mass_participation_x: Option<f64>,
+    /// Cumulative modal mass participation ratio along global Y across extracted modes.
+    pub modal_mass_participation_y: Option<f64>,
 }
 
 /// Complete output of [`verify_structural`].
@@ -185,6 +204,13 @@ where
             config.default_max_drift_ratio
         )));
     }
+    if let Some(min_f) = config.min_fundamental_freq_hz
+        && !(min_f.is_finite() && min_f > 0.0)
+    {
+        return Err(PigError::InvalidParameter(format!(
+            "min_fundamental_freq_hz must be finite and > 0, got {min_f}"
+        )));
+    }
 
     let mut watched_nodes = collected.watched_nodes;
     let (pack, pack_drift) = match collected.code_pack {
@@ -238,6 +264,8 @@ where
     let mut max_drift_ratio = 0.0_f64;
     let mut max_utilization_ratio = 0.0_f64;
     let mut solved_cases = 0_usize;
+    let mut pdelta_attempted = false;
+    let mut pdelta_all_converged = true;
 
     let solver_cfg = SolverConfig {
         dtype: config.dtype,
@@ -303,6 +331,7 @@ where
         }
 
         let governing_sol = if config.enable_pdelta && lc_spec.pdelta {
+            pdelta_attempted = true;
             let pd_cfg = PDeltaConfig {
                 dtype: config.dtype,
                 max_iterations: config.pdelta_max_iters,
@@ -313,6 +342,7 @@ where
                     if !pd.static_solution.equilibrium_residual.is_finite()
                         || pd.static_solution.equilibrium_residual > resid_tol
                     {
+                        pdelta_all_converged = false;
                         diagnostics.push(solve_failed_diagnostic(
                             fallback_node,
                             &lc_spec.name,
@@ -321,17 +351,19 @@ where
                                 pd.static_solution.equilibrium_residual, resid_tol
                             ),
                         ));
-                        continue;
+                        static_sol
+                    } else {
+                        pd.static_solution
                     }
-                    pd.static_solution
                 }
                 Err(err) => {
+                    pdelta_all_converged = false;
                     diagnostics.push(solve_failed_diagnostic(
                         fallback_node,
                         &lc_spec.name,
                         &err.to_string(),
                     ));
-                    continue;
+                    static_sol
                 }
             }
         } else {
@@ -376,11 +408,60 @@ where
         }
     }
 
-    for (_, (_, diag)) in drift_failures {
+    for (_, diag) in drift_failures.into_values() {
         diagnostics.push(diag);
     }
-    for (_, (_, diag)) in member_failures {
+    for (_, diag) in member_failures.into_values() {
         diagnostics.push(diag);
+    }
+
+    let mut fundamental_freq_hz = None;
+    let mut fundamental_period_s = None;
+    let mut modal_mass_participation_x = None;
+    let mut modal_mass_participation_y = None;
+
+    if config.modal_modes > 0 {
+        let modal_cfg = ModalConfig {
+            dtype: config.dtype,
+            num_modes: config.modal_modes,
+            mass_formulation: MassFormulation::Consistent,
+        };
+        let modal_fallback_node = records
+            .first()
+            .map(|r| r.pig_id)
+            .or_else(|| collected.nodes.first().map(|n| n.pig_id));
+        match solve_modal_analysis::<R>(client, &model, &modal_cfg) {
+            Ok(modal_sol) => {
+                if let Some(first_mode) = modal_sol.modes.first() {
+                    fundamental_freq_hz = Some(first_mode.frequency_hz);
+                    fundamental_period_s = Some(first_mode.period_s);
+                    modal_mass_participation_x = Some(modal_sol.cumulative_mass_participation[0]);
+                    modal_mass_participation_y = Some(modal_sol.cumulative_mass_participation[1]);
+
+                    if let Some(min_f) = config.min_fundamental_freq_hz
+                        && first_mode.frequency_hz < min_f
+                    {
+                        diagnostics.push(Diagnostic {
+                            node: modal_fallback_node,
+                            code: "FEMR_LOW_FUNDAMENTAL_FREQ".to_owned(),
+                            message: format!(
+                                "fundamental natural frequency {:.3} Hz is below minimum {:.3} Hz (T1 = {:.3} s)",
+                                first_mode.frequency_hz, min_f, first_mode.period_s
+                            ),
+                            severity: DiagnosticSeverity::Warning,
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                diagnostics.push(Diagnostic {
+                    node: modal_fallback_node,
+                    code: "FEMR_MODAL_FAILED".to_owned(),
+                    message: format!("structural modal eigenvalue analysis failed: {err}"),
+                    severity: DiagnosticSeverity::Error,
+                });
+            }
+        }
     }
 
     let summary = if solved_cases > 0 {
@@ -391,6 +472,11 @@ where
             max_utilization_ratio,
             load_cases_evaluated: solved_cases,
             members_checked: records.len(),
+            pdelta_converged: pdelta_attempted.then_some(pdelta_all_converged),
+            fundamental_freq_hz,
+            fundamental_period_s,
+            modal_mass_participation_x,
+            modal_mass_participation_y,
         })
     } else {
         None

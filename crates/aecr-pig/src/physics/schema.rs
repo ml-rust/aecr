@@ -914,6 +914,22 @@ pub enum PigPhysicsSpec {
         #[serde(default)]
         fluid: Option<FluidSpec>,
     },
+    /// Supply HVAC duct tree section for equal-friction or static-regain sizing (`mepr::duct`).
+    MepDuctSection {
+        /// Unique section identifier within the supply duct tree.
+        section_id: String,
+        /// Optional upstream parent section identifier (`None` for the AHU root trunk).
+        #[serde(default)]
+        parent_id: Option<String>,
+        /// Terminal diffuser volumetric airflow discharged at the downstream end (`m^3/s`, `>= 0`).
+        #[serde(default)]
+        terminal_airflow_m3_s: f64,
+        /// Straight duct length in meters (`>= 0`).
+        length_m: f64,
+        /// Local fitting loss coefficients `C_0` (`>= 0`).
+        #[serde(default)]
+        local_loss_coeffs: Vec<f64>,
+    },
 }
 
 impl PigPhysicsSpec {
@@ -1071,21 +1087,17 @@ pub fn resolve_node_position(
                 grid_u,
                 grid_v,
                 level,
-            } => {
-                if grid_xyz.is_none() {
-                    grid_xyz = Some(resolve_grid_intersection_xyz(
-                        snapshot, grid_u, grid_v, level,
-                    )?);
-                }
+            } if grid_xyz.is_none() => {
+                grid_xyz = Some(resolve_grid_intersection_xyz(
+                    snapshot, grid_u, grid_v, level,
+                )?);
             }
             DatumAnchor::LevelDatum {
                 level_id,
                 elevation_offset_m,
-            } => {
-                if level_z.is_none() {
-                    let base = resolve_level_elevation(snapshot, level_id)?;
-                    level_z = Some(base + elevation_offset_m);
-                }
+            } if level_z.is_none() => {
+                let base = resolve_level_elevation(snapshot, level_id)?;
+                level_z = Some(base + elevation_offset_m);
             }
             DatumAnchor::GridLine { grid_id, offset_m } if line_xy.is_none() => {
                 line_xy = Some(resolve_grid_line_offset_xy(snapshot, grid_id, offset_m)?);

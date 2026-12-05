@@ -23,9 +23,10 @@ pub use error::PigStoreError;
 pub use graph::{NodeKind, NodePayload, PigGraph, PigNode, PigSnapshot};
 pub use ids::{ActorId, ContentHash, ElementGuid, NodeId, RevisionId, Sha256Hasher};
 pub use physics::{
-    DisciplineRunReport, PigPhysicsSpec, Tier2Config, Tier2Report, parse_physics_spec,
-    register_and_run_tier2, register_and_run_tier2_cpu, verify_snapshot_tier2,
-    verify_snapshot_tier2_cpu,
+    DisciplineRunReport, MepDuctEvalConfig, MepDuctReport, MepDuctSummary, PigPhysicsSpec,
+    StructuralEvalConfig, StructuralReport, StructuralSummary, Tier2Config, Tier2Report,
+    parse_physics_spec, register_and_run_tier2, register_and_run_tier2_cpu, verify_mep_duct_tree,
+    verify_snapshot_tier2, verify_snapshot_tier2_cpu, verify_structural,
 };
 #[cfg(feature = "store")]
 pub use store::{CompactionPolicy, EDGE_ANCHOR, EDGE_INPUT, EDGE_PLACEMENT_PARENT, PigStore};

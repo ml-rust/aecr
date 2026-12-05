@@ -33,6 +33,10 @@ pub struct Tier2Config {
     pub structural_pdelta_max_iters: usize,
     /// Optional structural equilibrium residual tolerance override (`None` = dtype-scaled).
     pub structural_equilibrium_tol: Option<f64>,
+    /// Number of lowest vibration modes to compute in structural modal analysis (`0` disables).
+    pub structural_modal_modes: usize,
+    /// Optional minimum allowable fundamental natural frequency `f_1` in Hz.
+    pub structural_min_fundamental_freq_hz: Option<f64>,
     /// Fallback electrical system MVA base when no `ElectricalNetworkConfig` node exists.
     pub electrical_base_mva: f64,
     /// Fallback electrical system frequency in Hz when no `ElectricalNetworkConfig` node exists.
@@ -55,6 +59,8 @@ impl Default for Tier2Config {
             structural_pdelta: true,
             structural_pdelta_max_iters: 20,
             structural_equilibrium_tol: None,
+            structural_modal_modes: 0,
+            structural_min_fundamental_freq_hz: None,
             electrical_base_mva: 10.0,
             electrical_freq_hz: 50.0,
             electrical_max_pf_iters: 50,
@@ -165,6 +171,8 @@ where
         enable_pdelta: config.structural_pdelta,
         pdelta_max_iters: config.structural_pdelta_max_iters,
         equilibrium_residual_tol: config.structural_equilibrium_tol,
+        modal_modes: config.structural_modal_modes,
+        min_fundamental_freq_hz: config.structural_min_fundamental_freq_hz,
     };
     let electrical_cfg = ElectricalEvalConfig {
         dtype: config.dtype,

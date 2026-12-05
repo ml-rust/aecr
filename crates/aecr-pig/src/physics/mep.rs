@@ -1,8 +1,12 @@
-//! MEP thermal (`mepr-thermal`), pipe hydraulics (`mepr-fluid`), and fire sprinkler (`mepr-fire`) verification.
+//! MEP thermal (`mepr-thermal`), pipe hydraulics (`mepr-fluid`), HVAC duct sizing (`mepr::duct`),
+//! and fire sprinkler (`mepr-fire`) verification.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use mepr::core::FluidSpec;
+use mepr::duct::{
+    DuctSectionId, DuctSizingMethod, DuctTreeConfig, DuctTreeSection, size_duct_tree,
+};
 use mepr::fire::{
     FireError, FireSolverConfig, HazardClassSpec, HazardPack, SprinklerHead, SprinklerSystem,
     SupplyEvaluation, evaluate_supply_curve, solve_sprinkler_system,
@@ -134,6 +138,82 @@ pub struct FireSprinklerReport {
     pub diagnostics: Vec<Diagnostic>,
     /// Quantitative summary when at least one sprinkler system evaluated cleanly.
     pub summary: Option<FireSprinklerSummary>,
+}
+
+/// Configuration options controlling HVAC supply duct tree sizing and Tier 2 verification.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MepDuctEvalConfig {
+    /// Equal-friction or static-regain duct sizing method.
+    pub method: DuctSizingMethod,
+    /// Absolute duct wall roughness in meters (`>= 0`, default galvanized steel `0.09 mm`).
+    pub roughness_m: f64,
+    /// Optional maximum allowable air velocity in `m/s` checked across all sized sections.
+    pub max_velocity_m_s: Option<f64>,
+    /// Optional maximum allowable critical-path static pressure at the AHU in pascals (`Pa`).
+    pub max_static_pressure_pa: Option<f64>,
+    /// Optional standard sheet-metal sizing increment in meters (e.g. `0.025` or `0.050`).
+    pub size_increment_m: Option<f64>,
+    /// Overall fan + drive + motor total efficiency in `(0.0, 1.0]`.
+    pub fan_total_efficiency: f64,
+    /// Internal AHU coil, filter, and damper static pressure loss in pascals (`>= 0`).
+    pub ahu_internal_loss_pa: f64,
+    /// Supply air thermophysical properties (default standard air at 20 C).
+    pub fluid: FluidSpec,
+}
+
+impl Default for MepDuctEvalConfig {
+    fn default() -> Self {
+        let base = DuctTreeConfig::default();
+        Self {
+            method: base.method,
+            roughness_m: base.roughness_m,
+            max_velocity_m_s: None,
+            max_static_pressure_pa: None,
+            size_increment_m: base.size_increment_m,
+            fan_total_efficiency: base.fan_total_efficiency,
+            ahu_internal_loss_pa: base.ahu_internal_loss_pa,
+            fluid: base.fluid,
+        }
+    }
+}
+
+/// Quantitative summary produced by an HVAC supply duct tree sizing verification pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MepDuctSummary {
+    /// Number of duct tree sections sized.
+    pub sections_checked: usize,
+    /// Total supply airflow at the AHU root trunk in `m^3/s`.
+    pub total_airflow_m3_s: f64,
+    /// Critical-path total static pressure required at the AHU in pascals (`Pa`).
+    pub critical_path_static_pressure_pa: f64,
+    /// Required supply fan input power in watts (`W`).
+    pub fan_power_w: f64,
+    /// Maximum mean air velocity across all sized duct sections in `m/s`.
+    pub max_velocity_m_s: f64,
+    /// `true` when every section satisfies the configured velocity ceiling.
+    pub all_velocity_compliant: bool,
+}
+
+/// Complete output of [`verify_mep_duct_tree`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MepDuctReport {
+    /// `true` when the snapshot contains at least one [`PigPhysicsSpec::MepDuctSection`] node.
+    pub active: bool,
+    /// Sorted PIG [`NodeId`]s watched by duct tree verification.
+    pub watched_nodes: Vec<NodeId>,
+    /// Diagnostics emitted during duct tree velocity and static-pressure checks.
+    pub diagnostics: Vec<Diagnostic>,
+    /// Quantitative summary when the duct tree sized cleanly.
+    pub summary: Option<MepDuctSummary>,
+}
+
+struct ParsedDuctSection {
+    pig_id: NodeId,
+    section_id: String,
+    parent_id: Option<String>,
+    terminal_airflow_m3_s: f64,
+    length_m: f64,
+    local_loss_coeffs: Vec<f64>,
 }
 
 struct ParsedClimate {
@@ -457,42 +537,32 @@ where
 
     let sol = match solve_pipe_network::<R>(client, &network, &gga_cfg) {
         Ok(sol) => sol,
-        Err(FluidError::UnsupportedDType(d)) => {
-            return Err(PigError::MeprFluid(FluidError::UnsupportedDType(d)));
+        Err(err) => {
+            let handled = match &err {
+                FluidError::DisconnectedNode(fid) => {
+                    let node = maps.fluid_to_pig_node.get(fid).copied().or(fallback_node);
+                    Some((node, err.to_string()))
+                }
+                FluidError::ConvergenceFailed { .. }
+                | FluidError::SingularSystem(_)
+                | FluidError::NoFixedHeadNode => Some((fallback_node, err.to_string())),
+                _ => None,
+            };
+            if let Some((node, detail)) = handled {
+                return Ok(MepHydraulicsReport {
+                    active: true,
+                    watched_nodes: watched_nodes.into_iter().collect(),
+                    diagnostics: vec![Diagnostic {
+                        node,
+                        code: "MEPR_LOW_PRESSURE".to_owned(),
+                        message: format!("pipe network hydraulic solve failed: {detail}"),
+                        severity: DiagnosticSeverity::Error,
+                    }],
+                    summary: None,
+                });
+            }
+            return Err(PigError::MeprFluid(err));
         }
-        Err(err @ FluidError::DisconnectedNode(fid)) => {
-            let err_msg = err.to_string();
-            let node = maps.fluid_to_pig_node.get(&fid).copied().or(fallback_node);
-            return Ok(MepHydraulicsReport {
-                active: true,
-                watched_nodes: watched_nodes.into_iter().collect(),
-                diagnostics: vec![Diagnostic {
-                    node,
-                    code: "MEPR_LOW_PRESSURE".to_owned(),
-                    message: format!("pipe network hydraulic solve failed: {err_msg}"),
-                    severity: DiagnosticSeverity::Error,
-                }],
-                summary: None,
-            });
-        }
-        Err(
-            err @ (FluidError::ConvergenceFailed { .. }
-            | FluidError::SingularSystem(_)
-            | FluidError::NoFixedHeadNode),
-        ) => {
-            return Ok(MepHydraulicsReport {
-                active: true,
-                watched_nodes: watched_nodes.into_iter().collect(),
-                diagnostics: vec![Diagnostic {
-                    node: fallback_node,
-                    code: "MEPR_LOW_PRESSURE".to_owned(),
-                    message: format!("pipe network hydraulic solve failed: {err}"),
-                    severity: DiagnosticSeverity::Error,
-                }],
-                summary: None,
-            });
-        }
-        Err(err) => return Err(PigError::MeprFluid(err)),
     };
 
     let mut diagnostics = Vec::new();
@@ -703,57 +773,36 @@ where
             fire_cfg.gga.fluid = fl.clone();
         }
 
-        let eval_opt: Option<SupplyEvaluation> = match sys.supply_head_m {
+        let eval_res: Result<Option<SupplyEvaluation>, FireError> = match sys.supply_head_m {
             Some(h_avail) => {
-                match evaluate_supply_curve::<R>(client, &sprinkler_sys, h_avail, &fire_cfg) {
-                    Ok(eval) => Some(eval),
-                    Err(FireError::Fluid(FluidError::UnsupportedDType(d))) => {
-                        return Err(PigError::MeprFire(FireError::Fluid(
-                            FluidError::UnsupportedDType(d),
-                        )));
-                    }
-                    Err(FireError::InsufficientPressure(msg) | FireError::DidNotConverge(msg)) => {
-                        diagnostics.push(Diagnostic {
-                            node: Some(sys.pig_id),
-                            code: "MEPR_SPRINKLER_PRESSURE_FAIL".to_owned(),
-                            message: msg,
-                            severity: DiagnosticSeverity::Error,
-                        });
-                        None
-                    }
-                    Err(err) => return Err(PigError::MeprFire(err)),
-                }
+                evaluate_supply_curve::<R>(client, &sprinkler_sys, h_avail, &fire_cfg).map(Some)
             }
-            None => match solve_sprinkler_system::<R>(client, &sprinkler_sys, &fire_cfg) {
-                Ok(sol) => {
-                    required_supply_head_m = Some(
-                        required_supply_head_m.map_or(sol.required_supply_head_m, |prev| {
-                            prev.max(sol.required_supply_head_m)
-                        }),
-                    );
-                    systems_evaluated += 1;
-                    max_total_demand_l_min = max_total_demand_l_min.max(sol.total_demand_l_min);
-                    for hr in &sol.head_results {
-                        min_head_pressure_bar = min_head_pressure_bar.min(hr.pressure_bar);
-                    }
-                    None
+            None => solve_sprinkler_system::<R>(client, &sprinkler_sys, &fire_cfg).map(|sol| {
+                required_supply_head_m = Some(
+                    required_supply_head_m.map_or(sol.required_supply_head_m, |prev| {
+                        prev.max(sol.required_supply_head_m)
+                    }),
+                );
+                systems_evaluated += 1;
+                max_total_demand_l_min = max_total_demand_l_min.max(sol.total_demand_l_min);
+                for hr in &sol.head_results {
+                    min_head_pressure_bar = min_head_pressure_bar.min(hr.pressure_bar);
                 }
-                Err(FireError::Fluid(FluidError::UnsupportedDType(d))) => {
-                    return Err(PigError::MeprFire(FireError::Fluid(
-                        FluidError::UnsupportedDType(d),
-                    )));
-                }
-                Err(FireError::InsufficientPressure(msg) | FireError::DidNotConverge(msg)) => {
-                    diagnostics.push(Diagnostic {
-                        node: Some(sys.pig_id),
-                        code: "MEPR_SPRINKLER_PRESSURE_FAIL".to_owned(),
-                        message: msg,
-                        severity: DiagnosticSeverity::Error,
-                    });
-                    None
-                }
-                Err(err) => return Err(PigError::MeprFire(err)),
-            },
+                None
+            }),
+        };
+        let eval_opt = match eval_res {
+            Ok(eval) => eval,
+            Err(FireError::InsufficientPressure(msg) | FireError::DidNotConverge(msg)) => {
+                diagnostics.push(Diagnostic {
+                    node: Some(sys.pig_id),
+                    code: "MEPR_SPRINKLER_PRESSURE_FAIL".to_owned(),
+                    message: msg,
+                    severity: DiagnosticSeverity::Error,
+                });
+                None
+            }
+            Err(err) => return Err(PigError::MeprFire(err)),
         };
 
         if let Some(eval) = eval_opt {
@@ -813,6 +862,195 @@ where
     };
 
     Ok(FireSprinklerReport {
+        active: true,
+        watched_nodes: watched_nodes.into_iter().collect(),
+        diagnostics,
+        summary,
+    })
+}
+
+/// Sizes an HVAC supply duct tree in `snapshot` via [`mepr::duct::size_duct_tree`] and checks
+/// per-section velocity and critical-path static pressure limits.
+pub fn verify_mep_duct_tree(
+    snapshot: &PigSnapshot,
+    config: &MepDuctEvalConfig,
+) -> Result<MepDuctReport, PigError> {
+    let mut watched_nodes = BTreeSet::new();
+    let mut parsed_sections: Vec<ParsedDuctSection> = Vec::new();
+
+    for (&id, node) in &snapshot.nodes {
+        let Some(spec) = parse_physics_spec(node)? else {
+            continue;
+        };
+        if let PigPhysicsSpec::MepDuctSection {
+            section_id,
+            parent_id,
+            terminal_airflow_m3_s,
+            length_m,
+            local_loss_coeffs,
+        } = spec
+        {
+            collect_anchor_target_ids(node, &mut watched_nodes);
+            parsed_sections.push(ParsedDuctSection {
+                pig_id: id,
+                section_id,
+                parent_id,
+                terminal_airflow_m3_s,
+                length_m,
+                local_loss_coeffs,
+            });
+        }
+    }
+
+    if parsed_sections.is_empty() {
+        return Ok(MepDuctReport {
+            active: false,
+            watched_nodes: Vec::new(),
+            diagnostics: Vec::new(),
+            summary: None,
+        });
+    }
+
+    if let Some(max_v) = config.max_velocity_m_s
+        && !(max_v.is_finite() && max_v > 0.0)
+    {
+        return Err(PigError::InvalidParameter(format!(
+            "max_velocity_m_s must be finite and > 0, got {max_v}"
+        )));
+    }
+    if let Some(max_dp) = config.max_static_pressure_pa
+        && !(max_dp.is_finite() && max_dp >= 0.0)
+    {
+        return Err(PigError::InvalidParameter(format!(
+            "max_static_pressure_pa must be finite and >= 0, got {max_dp}"
+        )));
+    }
+
+    let mut str_to_duct_id: BTreeMap<&str, DuctSectionId> = BTreeMap::new();
+    let mut duct_to_pig: BTreeMap<DuctSectionId, NodeId> = BTreeMap::new();
+    let mut duct_to_label: BTreeMap<DuctSectionId, &str> = BTreeMap::new();
+
+    for (idx, sec) in parsed_sections.iter().enumerate() {
+        if sec.section_id.trim().is_empty() {
+            return Err(PigError::InvalidParameter(format!(
+                "duct section node {} has empty section_id",
+                sec.pig_id
+            )));
+        }
+        let duct_id = DuctSectionId::new(u32::try_from(idx + 1).map_err(|_| {
+            PigError::InvalidParameter("MEP duct section count exceeds u32".to_owned())
+        })?);
+        if str_to_duct_id
+            .insert(sec.section_id.as_str(), duct_id)
+            .is_some()
+        {
+            return Err(PigError::InvalidParameter(format!(
+                "duplicate duct section_id '{}'",
+                sec.section_id
+            )));
+        }
+        duct_to_pig.insert(duct_id, sec.pig_id);
+        duct_to_label.insert(duct_id, sec.section_id.as_str());
+    }
+
+    let mut tree_sections = Vec::with_capacity(parsed_sections.len());
+    for sec in &parsed_sections {
+        let duct_id = *str_to_duct_id.get(sec.section_id.as_str()).ok_or_else(|| {
+            PigError::InvalidParameter(format!("missing mapped duct section '{}'", sec.section_id))
+        })?;
+        let parent = match &sec.parent_id {
+            Some(pid) => {
+                let parent_duct_id = *str_to_duct_id.get(pid.as_str()).ok_or_else(|| {
+                    PigError::InvalidParameter(format!(
+                        "duct section '{}' references unknown parent_id '{pid}'",
+                        sec.section_id
+                    ))
+                })?;
+                Some(parent_duct_id)
+            }
+            None => None,
+        };
+        tree_sections.push(DuctTreeSection {
+            id: duct_id,
+            parent,
+            terminal_airflow_m3_s: sec.terminal_airflow_m3_s,
+            length_m: sec.length_m,
+            fitting_loss_coeffs: sec.local_loss_coeffs.clone(),
+            terminal_pressure_drop_pa: 0.0,
+            aspect_ratio: None,
+            max_velocity_m_s: None,
+        });
+    }
+
+    let duct_cfg = DuctTreeConfig {
+        method: config.method,
+        roughness_m: config.roughness_m,
+        default_max_velocity_m_s: None,
+        size_increment_m: config.size_increment_m,
+        fan_total_efficiency: config.fan_total_efficiency,
+        ahu_internal_loss_pa: config.ahu_internal_loss_pa,
+        fluid: config.fluid.clone(),
+    };
+
+    let sol = size_duct_tree(&tree_sections, &duct_cfg)?;
+
+    let mut diagnostics = Vec::new();
+    let mut max_velocity_m_s = 0.0_f64;
+    let mut all_velocity_compliant = sol.all_velocity_compliant;
+
+    for (&duct_id, sized) in &sol.sections {
+        max_velocity_m_s = max_velocity_m_s.max(sized.velocity_m_s);
+        let exceeds_v = config
+            .max_velocity_m_s
+            .is_some_and(|limit| sized.velocity_m_s > limit + 1.0e-9)
+            || !sized.velocity_compliant;
+        if exceeds_v {
+            all_velocity_compliant = false;
+            let limit_v = config
+                .max_velocity_m_s
+                .or(sized.velocity_limit_m_s)
+                .unwrap_or(0.0);
+            let label = duct_to_label.get(&duct_id).copied().unwrap_or("");
+            diagnostics.push(Diagnostic {
+                node: duct_to_pig.get(&duct_id).copied(),
+                code: "MEPR_DUCT_VELOCITY_EXCEEDED".to_owned(),
+                message: format!(
+                    "duct section '{}' velocity {:.3} m/s exceeds maximum {:.3} m/s",
+                    label, sized.velocity_m_s, limit_v
+                ),
+                severity: DiagnosticSeverity::Error,
+            });
+        }
+    }
+
+    if let Some(max_dp) = config.max_static_pressure_pa
+        && sol.critical_path_static_pressure_pa > max_dp
+    {
+        let root_pig = sol
+            .critical_path
+            .first()
+            .and_then(|id| duct_to_pig.get(id).copied());
+        diagnostics.push(Diagnostic {
+            node: root_pig,
+            code: "MEPR_DUCT_PRESSURE_EXCEEDED".to_owned(),
+            message: format!(
+                "duct tree critical path static pressure {:.1} Pa exceeds maximum {:.1} Pa",
+                sol.critical_path_static_pressure_pa, max_dp
+            ),
+            severity: DiagnosticSeverity::Error,
+        });
+    }
+
+    let summary = Some(MepDuctSummary {
+        sections_checked: sol.sections.len(),
+        total_airflow_m3_s: sol.total_airflow_m3_s,
+        critical_path_static_pressure_pa: sol.critical_path_static_pressure_pa,
+        fan_power_w: sol.fan_power_w,
+        max_velocity_m_s,
+        all_velocity_compliant,
+    });
+
+    Ok(MepDuctReport {
         active: true,
         watched_nodes: watched_nodes.into_iter().collect(),
         diagnostics,

@@ -1,11 +1,14 @@
 #![forbid(unsafe_code)]
 //! Integration tests verifying Tier 2 real physics (`femr`, `electr`, `mepr`) wired into `aecr-pig`.
 
-use aecr_pig::physics::PigPhysicsSpec;
 use aecr_pig::physics::schema::{
     ElectricalGeneratorSpec, ElectricalVoltageFactor, FrictionFormulaDto, MepPipeLinkKindDto,
     MepPipeNodeKindDto, PigBeamDistributedLoad, PigNodalLoad, StructuralMaterialSpec,
     StructuralMemberDesign, StructuralSectionSpec,
+};
+use aecr_pig::physics::{
+    MepDuctEvalConfig, PigPhysicsSpec, StructuralEvalConfig, verify_mep_duct_tree,
+    verify_structural,
 };
 use aecr_pig::{
     ActorId, CheckKind, Command, CommandBus, ContentHash, DatumAnchor, DiagnosticSeverity,
@@ -1133,5 +1136,193 @@ fn multi_dtype_f64_vs_f32_cpu_parity() -> Result<(), PigError> {
         },
     );
     assert!(bad.is_err());
+    Ok(())
+}
+
+#[test]
+fn structural_portal_frame_pdelta_and_modal_eigenvalue_analysis() -> Result<(), PigError> {
+    let mut bus = CommandBus::new();
+    let actor = ActorId::new("struct-modal-eng");
+    let _ = bus.apply_batch(actor, 1_000, build_portal_frame_commands(-20_000.0)?)?;
+    let snap = bus.snapshot();
+
+    let device = CpuDevice::new();
+    let client = CpuRuntime::default_client(&device);
+
+    let cfg = StructuralEvalConfig {
+        enable_pdelta: true,
+        modal_modes: 3,
+        min_fundamental_freq_hz: Some(0.5),
+        ..StructuralEvalConfig::default()
+    };
+    let rep = verify_structural::<CpuRuntime>(&client, &snap, &cfg)?;
+    assert!(rep.active);
+    assert!(
+        !rep.diagnostics
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Error),
+        "unexpected structural errors: {:?}",
+        rep.diagnostics
+    );
+
+    let summary = rep
+        .summary
+        .ok_or_else(|| PigError::InvalidParameter("missing structural summary".to_owned()))?;
+    assert_eq!(summary.pdelta_converged, Some(true));
+
+    let f1 = summary
+        .fundamental_freq_hz
+        .ok_or_else(|| PigError::InvalidParameter("missing fundamental_freq_hz".to_owned()))?;
+    let t1 = summary
+        .fundamental_period_s
+        .ok_or_else(|| PigError::InvalidParameter("missing fundamental_period_s".to_owned()))?;
+    let mx = summary.modal_mass_participation_x.ok_or_else(|| {
+        PigError::InvalidParameter("missing modal_mass_participation_x".to_owned())
+    })?;
+    let my = summary.modal_mass_participation_y.ok_or_else(|| {
+        PigError::InvalidParameter("missing modal_mass_participation_y".to_owned())
+    })?;
+
+    assert!(f1.is_finite() && f1 > 0.0, "expected f1 > 0, got {f1}");
+    assert!(t1.is_finite() && t1 > 0.0, "expected T1 > 0, got {t1}");
+    assert!((t1 - 1.0 / f1).abs() < 1.0e-9);
+    assert!(mx.is_finite() && (0.0..=1.0 + 1.0e-6).contains(&mx));
+    assert!(my.is_finite() && (0.0..=1.0 + 1.0e-6).contains(&my));
+
+    // Setting min_fundamental_freq_hz above f1 emits a frequency warning diagnostic.
+    let strict_cfg = StructuralEvalConfig {
+        enable_pdelta: true,
+        modal_modes: 3,
+        min_fundamental_freq_hz: Some(f1 + 10.0),
+        ..StructuralEvalConfig::default()
+    };
+    let strict_rep = verify_structural::<CpuRuntime>(&client, &snap, &strict_cfg)?;
+    assert!(strict_rep.diagnostics.iter().any(|d| {
+        d.code == "FEMR_LOW_FUNDAMENTAL_FREQ" && d.severity == DiagnosticSeverity::Warning
+    }));
+    Ok(())
+}
+
+#[test]
+fn mep_duct_tree_sizing_reports_pressure_fan_power_and_velocity_limits() -> Result<(), PigError> {
+    let mut bus = CommandBus::new();
+    let actor = ActorId::new("hvac-eng");
+
+    let trunk = spec_node(
+        301,
+        "AHU Main Trunk",
+        NodeKind::Assembly,
+        vec![],
+        vec![],
+        &PigPhysicsSpec::MepDuctSection {
+            section_id: "AHU-MAIN".to_owned(),
+            parent_id: None,
+            terminal_airflow_m3_s: 0.0,
+            length_m: 12.0,
+            local_loss_coeffs: vec![0.45],
+        },
+    )?;
+    let branch_north = spec_node(
+        302,
+        "North Branch",
+        NodeKind::Assembly,
+        vec![NodeId(301)],
+        vec![],
+        &PigPhysicsSpec::MepDuctSection {
+            section_id: "BRANCH-NORTH".to_owned(),
+            parent_id: Some("AHU-MAIN".to_owned()),
+            terminal_airflow_m3_s: 0.6,
+            length_m: 15.0,
+            local_loss_coeffs: vec![0.35, 0.25],
+        },
+    )?;
+    let branch_south = spec_node(
+        303,
+        "South Branch",
+        NodeKind::Assembly,
+        vec![NodeId(301)],
+        vec![],
+        &PigPhysicsSpec::MepDuctSection {
+            section_id: "BRANCH-SOUTH".to_owned(),
+            parent_id: Some("AHU-MAIN".to_owned()),
+            terminal_airflow_m3_s: 0.4,
+            length_m: 10.0,
+            local_loss_coeffs: vec![0.30],
+        },
+    )?;
+    let branch_north_end = spec_node(
+        304,
+        "North Terminal Run",
+        NodeKind::Assembly,
+        vec![NodeId(302)],
+        vec![],
+        &PigPhysicsSpec::MepDuctSection {
+            section_id: "BRANCH-NORTH-END".to_owned(),
+            parent_id: Some("BRANCH-NORTH".to_owned()),
+            terminal_airflow_m3_s: 0.5,
+            length_m: 8.0,
+            local_loss_coeffs: vec![0.50],
+        },
+    )?;
+
+    let _ = bus.apply_batch(
+        actor,
+        1_000,
+        vec![
+            Command::UpsertNode { node: trunk },
+            Command::UpsertNode { node: branch_north },
+            Command::UpsertNode { node: branch_south },
+            Command::UpsertNode {
+                node: branch_north_end,
+            },
+        ],
+    )?;
+    let snap = bus.snapshot();
+
+    let pass_cfg = MepDuctEvalConfig {
+        max_velocity_m_s: Some(12.0),
+        max_static_pressure_pa: Some(500.0),
+        ..MepDuctEvalConfig::default()
+    };
+    let pass_rep = verify_mep_duct_tree(&snap, &pass_cfg)?;
+    assert!(pass_rep.active);
+    assert!(
+        pass_rep.diagnostics.is_empty(),
+        "unexpected duct diagnostics: {:?}",
+        pass_rep.diagnostics
+    );
+    assert_eq!(pass_rep.watched_nodes.len(), 4);
+
+    let summary = pass_rep
+        .summary
+        .ok_or_else(|| PigError::InvalidParameter("missing duct summary".to_owned()))?;
+    assert_eq!(summary.sections_checked, 4);
+    assert!((summary.total_airflow_m3_s - 1.5).abs() < 1.0e-9);
+    assert!(
+        summary.critical_path_static_pressure_pa.is_finite()
+            && summary.critical_path_static_pressure_pa > 0.0
+    );
+    assert!(summary.fan_power_w.is_finite() && summary.fan_power_w > 0.0);
+    assert!(summary.max_velocity_m_s.is_finite() && summary.max_velocity_m_s > 0.0);
+    assert!(summary.all_velocity_compliant);
+
+    // Tight velocity and static pressure limits trigger actionable error diagnostics.
+    let fail_cfg = MepDuctEvalConfig {
+        max_velocity_m_s: Some(2.0),
+        max_static_pressure_pa: Some(1.0),
+        ..MepDuctEvalConfig::default()
+    };
+    let fail_rep = verify_mep_duct_tree(&snap, &fail_cfg)?;
+    assert!(fail_rep.active);
+    assert!(fail_rep.diagnostics.iter().any(|d| {
+        d.code == "MEPR_DUCT_VELOCITY_EXCEEDED" && d.severity == DiagnosticSeverity::Error
+    }));
+    assert!(fail_rep.diagnostics.iter().any(|d| {
+        d.code == "MEPR_DUCT_PRESSURE_EXCEEDED" && d.severity == DiagnosticSeverity::Error
+    }));
+    let fail_summary = fail_rep
+        .summary
+        .ok_or_else(|| PigError::InvalidParameter("missing duct fail summary".to_owned()))?;
+    assert!(!fail_summary.all_velocity_compliant);
     Ok(())
 }
