@@ -13,6 +13,10 @@ pub enum DrawError {
     #[error("parametric intent graph error: {0}")]
     Pig(#[from] aecr_pig::PigError),
 
+    /// Underlying `aecr-arch` parametric building element error.
+    #[error("architectural element error: {0}")]
+    Arch(#[from] aecr_arch::ArchError),
+
     /// Drawing scale denominator is non-finite or non-positive.
     #[error("invalid drawing scale denominator 1:{0}; expected finite value > 0")]
     InvalidScale(f64),
@@ -36,6 +40,7 @@ pub enum DrawError {
 
 #[cfg(test)]
 mod tests {
+    use aecr_arch::ArchError;
     use aecr_pig::{NodeId, PigError};
     use cadr::hlr::HlrError;
 
@@ -50,6 +55,10 @@ mod tests {
         let pig_err: DrawError = PigError::NodeNotFound(NodeId(7)).into();
         assert!(matches!(pig_err, DrawError::Pig(_)));
         assert!(pig_err.to_string().contains("7"));
+
+        let arch_err: DrawError = ArchError::InvalidDimensions("bad wall".to_owned()).into();
+        assert!(matches!(arch_err, DrawError::Arch(_)));
+        assert!(arch_err.to_string().contains("bad wall"));
 
         let scale_err = DrawError::InvalidScale(-50.0);
         assert!(scale_err.to_string().contains("-50"));
