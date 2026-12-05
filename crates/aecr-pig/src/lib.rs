@@ -1,13 +1,18 @@
 //! Parametric Intent Graph (PIG), semantic datum anchors, Command Bus, and 3-tier verification.
 
+#![forbid(unsafe_code)]
+
 pub mod bim_context;
 pub mod bridge;
 pub mod command;
 pub mod datum;
 pub mod error;
+pub mod family;
 pub mod graph;
 pub mod ids;
+pub mod modify;
 pub mod physics;
+pub mod snap;
 #[cfg(feature = "store")]
 pub mod store;
 pub mod verify;
@@ -27,13 +32,27 @@ pub use datum::{
 pub use error::PigError;
 #[cfg(feature = "store")]
 pub use error::PigStoreError;
+pub use family::{
+    ElementGroup, FamilyCatalog, FamilyCategory, FamilyDefinition, FamilyInstance, FamilyParamKind,
+    FamilyParamSpec, FamilyParamValue, FamilyType, GroupInstance, PlaceInstanceSpec,
+    TypePropagationReport,
+};
 pub use graph::{NodeKind, NodePayload, PigGraph, PigNode, PigSnapshot};
 pub use ids::{ActorId, ContentHash, ElementGuid, NodeId, RevisionId, Sha256Hasher};
+pub use modify::{
+    AlignAxis, AlignmentConstraint, PinRegistry, align_nodes, copy_nodes, linear_array,
+    match_wall_properties, mirror_nodes, move_nodes, offset_wall, radial_array, rotate_nodes,
+    split_wall_at, trim_extend_wall_to_line,
+};
 pub use physics::{
     DisciplineRunReport, MepDuctEvalConfig, MepDuctReport, MepDuctSummary, PigPhysicsSpec,
     StructuralEvalConfig, StructuralReport, StructuralSummary, Tier2Config, Tier2Report,
     parse_physics_spec, register_and_run_tier2, register_and_run_tier2_cpu, verify_mep_duct_tree,
     verify_snapshot_tier2, verify_snapshot_tier2_cpu, verify_structural,
+};
+pub use snap::{
+    MeasureResult, SnapCandidate, SnapEngine, SnapKind, SnapMask, SnapQuery, measure_angle_deg,
+    measure_between,
 };
 #[cfg(feature = "store")]
 pub use store::{
