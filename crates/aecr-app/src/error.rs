@@ -46,6 +46,15 @@ pub enum AppError {
     /// Analytical exchange (`SAF`, `EPANET`, `SWMM`) error.
     #[error("analytical exchange error: {0}")]
     Analytical(#[from] aecr::analytical::AnalyticalError),
+    /// Electrical network modeling error (`electr`).
+    #[error("electrical network error: {0}")]
+    Electr(#[from] electr::core::ElectrError),
+    /// Electrical protection or Single-Line Diagram export error (`electr`).
+    #[error("electrical protection/SLD error: {0}")]
+    ElectrProtect(#[from] electr::protect::ProtectError),
+    /// MEP HVAC duct or fluid network sizing error (`mepr`).
+    #[error("MEP fluid/duct error: {0}")]
+    MeprFluid(#[from] mepr::fluid::FluidError),
     /// Filesystem I/O error during save, open, import, or export.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

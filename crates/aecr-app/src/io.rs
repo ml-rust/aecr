@@ -23,6 +23,10 @@ use aecr_pig::store::PigStore;
 use aecr_pig::{ActorId, NodePayload, VerificationState};
 use cadr::brep::BrepModel;
 use cadr::hlr::{HlrConfig, SectionPlane, SectionVolume, ViewProjection};
+use electr::core::{Branch, BranchId, BranchKind, Bus, BusId, BusKind, Load, LoadId, PowerNetwork};
+use mepr::duct::{
+    DuctSectionId, DuctSizingMethod, DuctTreeConfig, DuctTreeSection, size_duct_tree,
+};
 
 use crate::error::AppError;
 use crate::state::AppState;
@@ -309,6 +313,23 @@ pub fn export_sheet_file(
     Ok(bytes.len())
 }
 
+/// Runs `export_fn` to a deterministic temp file `<temp_dir>/<stem>.<ext>` and writes the
+/// resulting export or error message into `state.status_message`.
+pub(crate) fn export_to_temp_status(
+    state: &mut AppState,
+    stem: &str,
+    ext: &str,
+    ok_label: &str,
+    err_label: &str,
+    export_fn: impl FnOnce(&AppState, &Path) -> Result<usize, AppError>,
+) {
+    let path = std::env::temp_dir().join(format!("{stem}.{ext}"));
+    state.status_message = match export_fn(state, &path) {
+        Ok(bytes) => format!("Exported {ok_label} ({bytes} B) -> {}", path.display()),
+        Err(err) => format!("{err_label} export error: {err}"),
+    };
+}
+
 /// Exports the compiled 5D Bill of Quantities as RFC 4180 CSV to `path`, returning bytes written.
 pub fn export_boq_csv(state: &AppState, path: &Path) -> Result<usize, AppError> {
     let boq = state
@@ -521,6 +542,166 @@ pub fn export_epanet_file(state: &AppState, path: &Path) -> Result<usize, AppErr
     Ok(inp.len())
 }
 
+/// Summary readout from `mepr::duct::size_duct_tree` for the pavilion's 3-branch supply duct tree.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PavilionDuctSummary {
+    /// Total AHU supply airflow in `m^3/s`.
+    pub total_airflow_m3_s: f64,
+    /// Critical-path total static pressure required at the AHU in pascals (`Pa`).
+    pub critical_path_static_pressure_pa: f64,
+    /// Estimated fan input power in watts (`W`).
+    pub fan_power_w: f64,
+    /// Number of sized duct sections (root trunk + diffuser branches).
+    pub section_count: usize,
+    /// `true` when every duct section satisfies its velocity compliance limit.
+    pub all_velocity_compliant: bool,
+}
+
+/// Builds the pavilion's 11 kV / 0.4 kV distribution [`PowerNetwork`] (Utility Grid -> 11 kV HV
+/// Bus -> 500 kVA Dyn11 Transformer -> 0.4 kV MSB -> DB-Lighting & DB-ACMV) and exports a crisp
+/// IEC 60617 Single-Line Diagram SVG via [`electr::export_sld_svg`] to `path`.
+pub fn export_sld_svg_file(state: &AppState, path: &Path) -> Result<usize, AppError> {
+    let rev = state.bus.graph().revision().get();
+    let mut net = PowerNetwork::new(format!("AECR Studio Pavilion R{rev}"), 1.0, 50.0);
+
+    net.add_bus(Bus::new(BusId(1), "11 kV HV Bus", BusKind::Slack, 11.0))?;
+    net.add_bus(Bus::new(BusId(2), "0.4 kV MSB", BusKind::Pq, 0.4))?;
+    net.add_bus(Bus::new(BusId(3), "DB-Lighting", BusKind::Pq, 0.4))?;
+    net.add_bus(Bus::new(BusId(4), "DB-ACMV", BusKind::Pq, 0.4))?;
+
+    net.add_branch(Branch {
+        id: BranchId(1),
+        from: BusId(1),
+        to: BusId(2),
+        kind: BranchKind::Transformer {
+            r_pu: 0.012,
+            x_pu: 0.045,
+            r0_pu: 0.012,
+            x0_pu: 0.045,
+            tap_ratio: 1.0,
+            phase_shift_rad: 0.0,
+            rating_mva: 0.5,
+            vector_group: "Dyn11".to_owned(),
+        },
+        in_service: true,
+    })?;
+    net.add_branch(Branch {
+        id: BranchId(2),
+        from: BusId(2),
+        to: BusId(3),
+        kind: BranchKind::Line {
+            r_pu: 0.018,
+            x_pu: 0.012,
+            b_charging_pu: 0.0,
+            r0_pu: 0.054,
+            x0_pu: 0.036,
+            rating_mva: 0.15,
+        },
+        in_service: true,
+    })?;
+    net.add_branch(Branch {
+        id: BranchId(3),
+        from: BusId(2),
+        to: BusId(4),
+        kind: BranchKind::Line {
+            r_pu: 0.015,
+            x_pu: 0.010,
+            b_charging_pu: 0.0,
+            r0_pu: 0.045,
+            x0_pu: 0.030,
+            rating_mva: 0.25,
+        },
+        in_service: true,
+    })?;
+
+    net.add_load(Load {
+        id: LoadId(1),
+        bus: BusId(3),
+        p_mw: 0.085,
+        q_mvar: 0.025,
+        diversity_factor: 0.9,
+    })?;
+    net.add_load(Load {
+        id: LoadId(2),
+        bus: BusId(4),
+        p_mw: 0.180,
+        q_mvar: 0.085,
+        diversity_factor: 0.85,
+    })?;
+
+    let svg = electr::export_sld_svg(&net, "AECR Studio Pavilion — Main SLD")?;
+    std::fs::write(path, svg.as_bytes())?;
+    Ok(svg.len())
+}
+
+/// Runs [`mepr::duct::size_duct_tree`] on the pavilion's 3-branch supply duct tree (AHU Main
+/// trunk feeding North, South, and Atrium diffusers) and returns the sizing summary.
+pub fn pavilion_duct_summary() -> Result<PavilionDuctSummary, AppError> {
+    let ahu_main = DuctSectionId::new(1);
+    let sections = [
+        DuctTreeSection {
+            id: ahu_main,
+            parent: None,
+            terminal_airflow_m3_s: 0.0,
+            length_m: 10.0,
+            fitting_loss_coeffs: vec![0.35],
+            terminal_pressure_drop_pa: 0.0,
+            aspect_ratio: Some(1.5),
+            max_velocity_m_s: Some(7.5),
+        },
+        DuctTreeSection {
+            id: DuctSectionId::new(2),
+            parent: Some(ahu_main),
+            terminal_airflow_m3_s: 0.45,
+            length_m: 12.0,
+            fitting_loss_coeffs: vec![0.45, 0.25],
+            terminal_pressure_drop_pa: 25.0,
+            aspect_ratio: Some(1.5),
+            max_velocity_m_s: Some(5.0),
+        },
+        DuctTreeSection {
+            id: DuctSectionId::new(3),
+            parent: Some(ahu_main),
+            terminal_airflow_m3_s: 0.40,
+            length_m: 10.0,
+            fitting_loss_coeffs: vec![0.45, 0.25],
+            terminal_pressure_drop_pa: 25.0,
+            aspect_ratio: Some(1.5),
+            max_velocity_m_s: Some(5.0),
+        },
+        DuctTreeSection {
+            id: DuctSectionId::new(4),
+            parent: Some(ahu_main),
+            terminal_airflow_m3_s: 0.65,
+            length_m: 14.0,
+            fitting_loss_coeffs: vec![0.50, 0.30],
+            terminal_pressure_drop_pa: 30.0,
+            aspect_ratio: Some(1.5),
+            max_velocity_m_s: Some(5.5),
+        },
+    ];
+
+    let config = DuctTreeConfig {
+        method: DuctSizingMethod::EqualFriction {
+            target_friction_rate_pa_per_m: 0.9,
+        },
+        default_max_velocity_m_s: Some(7.5),
+        size_increment_m: Some(0.025),
+        fan_total_efficiency: 0.65,
+        ahu_internal_loss_pa: 180.0,
+        ..DuctTreeConfig::default()
+    };
+
+    let sol = size_duct_tree(&sections, &config)?;
+    Ok(PavilionDuctSummary {
+        total_airflow_m3_s: sol.total_airflow_m3_s,
+        critical_path_static_pressure_pa: sol.critical_path_static_pressure_pa,
+        fan_power_w: sol.fan_power_w,
+        section_count: sol.sections.len(),
+        all_velocity_compliant: sol.all_velocity_compliant,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -529,7 +710,8 @@ mod tests {
     use super::{
         SheetExportFormat, compile_pavilion_bbs, export_bbs_csv, export_boq_csv, export_boq_xlsx,
         export_dossier_pdf, export_epanet_file, export_ifc_file, export_saf_file,
-        export_sheet_file, import_ifc_file, open_project_store, save_project_store,
+        export_sheet_file, export_sld_svg_file, import_ifc_file, open_project_store,
+        pavilion_duct_summary, save_project_store,
     };
     use crate::error::AppError;
     use crate::state::AppState;
@@ -672,6 +854,34 @@ mod tests {
         let _ = std::fs::remove_file(&bbs_path);
         let _ = std::fs::remove_file(&saf_path);
         let _ = std::fs::remove_file(&epanet_path);
+        Ok(())
+    }
+
+    #[test]
+    fn pavilion_sld_svg_export_and_duct_summary_succeed() -> Result<(), AppError> {
+        let state = AppState::with_demo_scene()?;
+        let sld_path = temp_file("pavilion_sld", "svg");
+
+        let sld_bytes = export_sld_svg_file(&state, &sld_path)?;
+        assert!(sld_bytes > 0);
+        let svg_text = std::fs::read_to_string(&sld_path)?;
+        let _ = std::fs::remove_file(&sld_path);
+
+        assert!(svg_text.starts_with("<svg"));
+        assert!(svg_text.contains("AECR Studio Pavilion"));
+        assert!(svg_text.contains("11 kV HV Bus"));
+        assert!(svg_text.contains("0.4 kV MSB"));
+        assert!(svg_text.contains("DB-Lighting"));
+        assert!(svg_text.contains("DB-ACMV"));
+        assert!(svg_text.contains("Dyn11"));
+        assert!(svg_text.contains("IEC 60617 SLD"));
+
+        let duct = pavilion_duct_summary()?;
+        assert_eq!(duct.section_count, 4);
+        assert!((duct.total_airflow_m3_s - 1.50).abs() < 1.0e-6);
+        assert!(duct.critical_path_static_pressure_pa > 180.0);
+        assert!(duct.fan_power_w > 0.0);
+        assert!(duct.all_velocity_compliant);
         Ok(())
     }
 }

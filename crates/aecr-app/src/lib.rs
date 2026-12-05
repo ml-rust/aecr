@@ -25,8 +25,9 @@ pub use command_bar::{ParsedCommand, execute_command_line, parse_command_line};
 pub use components::{RootApp, StudioRoot, StudioRootProps};
 pub use error::AppError;
 pub use io::{
-    SheetExportFormat, compile_plan_sheet_bytes, export_boq_csv, export_ifc_file,
-    export_sheet_file, import_ifc_file, open_project_store, save_project_store,
+    PavilionDuctSummary, SheetExportFormat, compile_plan_sheet_bytes, export_boq_csv,
+    export_ifc_file, export_sheet_file, export_sld_svg_file, import_ifc_file, open_project_store,
+    pavilion_duct_summary, save_project_store,
 };
 pub use shortcuts::{KeyChord, ShortcutAction, match_shortcut};
 pub use state::{AppState, DockTab, StudioView, ThemeMode, WorkspaceRole};

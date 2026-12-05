@@ -3,7 +3,6 @@
 
 use std::f64::consts::{PI, TAU};
 use std::fmt::Write as _;
-use std::path::PathBuf;
 
 use aecr_ai::DiffReviewStatus;
 use aecr_cost::format_minor_units;
@@ -20,7 +19,8 @@ use crate::components::icons::{IconPlay, IconRedo, IconUndo};
 use crate::components::viewport::Viewport;
 use crate::io::{
     SheetExportFormat, compile_pavilion_bbs, export_bbs_csv, export_boq_csv, export_boq_xlsx,
-    export_dossier_pdf, export_saf_file, export_sheet_file,
+    export_dossier_pdf, export_saf_file, export_sheet_file, export_sld_svg_file,
+    export_to_temp_status, pavilion_duct_summary,
 };
 use crate::state::AppState;
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
@@ -587,6 +587,20 @@ pub fn CodeAuditView() -> Element {
                         onclick: move |_| {
                             export_to_temp(
                                 state,
+                                "aecr_sld",
+                                "svg",
+                                "Electrical SLD SVG",
+                                "SLD SVG",
+                                export_sld_svg_file,
+                            );
+                        },
+                        "Export SLD SVG"
+                    }
+                    button {
+                        class: "btn",
+                        onclick: move |_| {
+                            export_to_temp(
+                                state,
                                 "aecr_structural",
                                 "saf.json",
                                 "SAF JSON",
@@ -644,6 +658,8 @@ pub fn CodeAuditView() -> Element {
             }
 
             {render_beam_diagram_card()}
+
+            {render_multi_discipline_telemetry_strip()}
 
             div { class: "studio-card table-card",
                 div { class: "card-header",
@@ -1064,6 +1080,74 @@ fn render_beam_diagram_card() -> Element {
     }
 }
 
+fn render_multi_discipline_telemetry_strip() -> Element {
+    let duct = pavilion_duct_summary().ok();
+    let (airflow_label, dp_label, fan_label, sections_label, duct_badge_class, duct_badge_text) =
+        match duct {
+            Some(summary) => (
+                format!("{:.2} m³/s", summary.total_airflow_m3_s),
+                format!("{:.0} Pa", summary.critical_path_static_pressure_pa),
+                format!("{:.0} W", summary.fan_power_w),
+                format!("{} sections", summary.section_count),
+                if summary.all_velocity_compliant {
+                    "pill-badge badge-success"
+                } else {
+                    "pill-badge badge-danger"
+                },
+                if summary.all_velocity_compliant {
+                    "Equal-Friction PASS"
+                } else {
+                    "Velocity FAIL"
+                },
+            ),
+            None => (
+                "—".to_owned(),
+                "—".to_owned(),
+                "—".to_owned(),
+                "0 sections".to_owned(),
+                "pill-badge badge-muted",
+                "Unavailable",
+            ),
+        };
+
+    rsx! {
+        div { class: "kpi-grid kpi-grid-2",
+            div { class: "studio-card",
+                div { class: "card-header",
+                    span { class: "card-title", "MEP HVAC Supply Duct Tree (mepr 0.2)" }
+                    span { class: "{duct_badge_class}", "{duct_badge_text}" }
+                }
+                div { class: "card-body",
+                    div { class: "plan-sheet-meta",
+                        span { class: "field-value-mono tabular-nums",
+                            "Total Airflow {airflow_label} · ΔP {dp_label} · Fan {fan_label}"
+                        }
+                        span { class: "field-label tabular-nums",
+                            "AHU Main -> North / South / Atrium ({sections_label})"
+                        }
+                    }
+                }
+            }
+            div { class: "studio-card",
+                div { class: "card-header",
+                    span { class: "card-title", "Electrical Distribution SLD (electr 0.2)" }
+                    span { class: "pill-badge badge-success", "IEC 60617 SLD Ready" }
+                }
+                div { class: "card-body",
+                    div { class: "plan-sheet-meta",
+                        span { class: "field-value-mono tabular-nums",
+                            "11 / 0.4 kV · 500 kVA Dyn11 · 4 Buses"
+                        }
+                        span { class: "field-label",
+                            "11 kV HV Bus -> 0.4 kV MSB -> DB-Lighting & DB-ACMV"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn build_svg_curve(
     stations: &[f64],
     values: &[f64],
@@ -1138,13 +1222,5 @@ fn export_to_temp(
     export_fn: impl FnOnce(&AppState, &std::path::Path) -> Result<usize, crate::error::AppError>,
 ) {
     let mut app = state.write();
-    let path = temp_export_path(stem, ext);
-    app.status_message = match export_fn(&app, &path) {
-        Ok(bytes) => format!("Exported {ok_label} ({bytes} B) -> {}", path.display()),
-        Err(err) => format!("{err_label} export error: {err}"),
-    };
-}
-
-fn temp_export_path(stem: &str, ext: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("{stem}.{ext}"))
+    export_to_temp_status(&mut app, stem, ext, ok_label, err_label, export_fn);
 }

@@ -1,16 +1,16 @@
 //! Commercial-grade `Cmd+K` Command Palette modal with categorized fuzzy-filtered actions,
 //! crisp inline SVG icons, right-aligned shortcut chips, and live workbench dispatch.
 
-use std::path::Path;
-
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{
     IconCompass, IconCube, IconGitBranch, IconLayers, IconMoon, IconPlay, IconRedo, IconSearch,
     IconShield, IconSparkles, IconSun, IconTable, IconTerminal, IconUndo,
 };
-use crate::error::AppError;
-use crate::io::{export_bbs_csv, export_boq_xlsx, export_dossier_pdf, export_saf_file};
+use crate::io::{
+    export_bbs_csv, export_boq_xlsx, export_dossier_pdf, export_saf_file, export_sld_svg_file,
+    export_to_temp_status,
+};
 use crate::state::{AppState, StudioView, ThemeMode};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
@@ -67,6 +67,7 @@ enum PaletteAction {
     ExportBbsCsv,
     ExportDossierPdf,
     ExportSafJson,
+    ExportSldSvg,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -207,6 +208,14 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         shortcut: None,
         icon: PaletteIcon::Terminal,
         action: PaletteAction::ExportSafJson,
+    },
+    PaletteEntry {
+        id: "eng-export-sld-svg",
+        category: PaletteCategory::EngineeringAndExports,
+        label: "Export Electrical Single-Line Diagram (SLD SVG)",
+        shortcut: None,
+        icon: PaletteIcon::Shield,
+        action: PaletteAction::ExportSldSvg,
     },
 ];
 
@@ -405,21 +414,6 @@ fn fuzzy_matches(query: &str, candidate: &str) -> bool {
         .all(|q_ch| cand_chars.any(|c_ch| c_ch == q_ch))
 }
 
-fn export_to_temp(
-    app: &mut AppState,
-    stem: &str,
-    ext: &str,
-    ok_label: &str,
-    err_label: &str,
-    export_fn: impl FnOnce(&AppState, &Path) -> Result<usize, AppError>,
-) {
-    let path = std::env::temp_dir().join(format!("{stem}.{ext}"));
-    app.status_message = match export_fn(app, &path) {
-        Ok(bytes) => format!("Exported {ok_label} ({bytes} B) -> {}", path.display()),
-        Err(err) => format!("{err_label} export error: {err}"),
-    };
-}
-
 fn execute_palette_action(app: &mut AppState, action: PaletteAction) {
     match action {
         PaletteAction::Navigate(view) => {
@@ -453,13 +447,13 @@ fn execute_palette_action(app: &mut AppState, action: PaletteAction) {
             }
         }
         PaletteAction::ExportBoqXlsx => {
-            export_to_temp(app, "aecr_boq", "xlsx", "BOQ XLSX", "XLSX", export_boq_xlsx);
+            export_to_temp_status(app, "aecr_boq", "xlsx", "BOQ XLSX", "XLSX", export_boq_xlsx);
         }
         PaletteAction::ExportBbsCsv => {
-            export_to_temp(app, "aecr_bbs", "csv", "BBS CSV", "BBS", export_bbs_csv);
+            export_to_temp_status(app, "aecr_bbs", "csv", "BBS CSV", "BBS", export_bbs_csv);
         }
         PaletteAction::ExportDossierPdf => {
-            export_to_temp(
+            export_to_temp_status(
                 app,
                 "aecr_dossier",
                 "pdf",
@@ -469,13 +463,23 @@ fn execute_palette_action(app: &mut AppState, action: PaletteAction) {
             );
         }
         PaletteAction::ExportSafJson => {
-            export_to_temp(
+            export_to_temp_status(
                 app,
                 "aecr_structural",
                 "saf.json",
                 "SAF JSON",
                 "SAF",
                 export_saf_file,
+            );
+        }
+        PaletteAction::ExportSldSvg => {
+            export_to_temp_status(
+                app,
+                "aecr_sld",
+                "svg",
+                "Electrical SLD SVG",
+                "SLD",
+                export_sld_svg_file,
             );
         }
     }
@@ -501,8 +505,8 @@ mod tests {
     }
 
     #[test]
-    fn palette_entries_cover_all_sixteen_commands() {
-        assert_eq!(PALETTE_ENTRIES.len(), 16);
+    fn palette_entries_cover_all_seventeen_commands() {
+        assert_eq!(PALETTE_ENTRIES.len(), 17);
     }
 
     #[test]
@@ -536,6 +540,13 @@ mod tests {
 
         execute_palette_action(&mut state, PaletteAction::ExportSafJson);
         assert!(state.status_message.starts_with("Exported SAF JSON"));
+
+        execute_palette_action(&mut state, PaletteAction::ExportSldSvg);
+        assert!(
+            state
+                .status_message
+                .starts_with("Exported Electrical SLD SVG")
+        );
         Ok(())
     }
 }

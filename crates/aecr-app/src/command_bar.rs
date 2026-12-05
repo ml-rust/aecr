@@ -9,8 +9,8 @@ use crate::ai_bridge::{list_mcp_tools, run_ai_boq_summary, run_ai_tool_call, run
 use crate::error::AppError;
 use crate::io::{
     SheetExportFormat, export_bbs_csv, export_boq_csv, export_boq_xlsx, export_dossier_pdf,
-    export_ifc_file, export_saf_file, export_sheet_file, import_ifc_file, open_project_store,
-    save_project_store,
+    export_ifc_file, export_saf_file, export_sheet_file, export_sld_svg_file, import_ifc_file,
+    open_project_store, save_project_store,
 };
 use crate::state::{AppState, WorkspaceRole};
 
@@ -24,7 +24,8 @@ borrow | release | promote <shared|published> [waiver] | sync-url <url> | \
 ai-tools | ai-failing | ai-boq | ai-endpoint <url> [model] | ai <json> | \
 save <path> | open <path> | export-ifc <path> | import-ifc <path> | \
 export-svg <path> | export-pdf <path> | export-dxf <path> | export-boq <path> | \
-export-xlsx <path> | export-dossier <path> | export-bbs <path> | export-saf <path>";
+export-xlsx <path> | export-dossier <path> | export-bbs <path> | export-saf <path> | \
+export-sld <path>";
 
 /// Parsed workbench command emitted by [`parse_command_line`].
 #[derive(Debug, Clone, PartialEq)]
@@ -137,6 +138,8 @@ pub enum ParsedCommand {
     ExportBbs(PathBuf),
     /// Export the structural analytical model as SAF 2.x JSON.
     ExportSaf(PathBuf),
+    /// Export the electrical distribution Single-Line Diagram as IEC 60617 SVG.
+    ExportSld(PathBuf),
 }
 
 /// Parses a single Rhino-style command bar string into a [`ParsedCommand`].
@@ -361,6 +364,10 @@ pub fn parse_command_line(input: &str) -> Result<ParsedCommand, AppError> {
             let [path] = expect_args(verb, args)?;
             Ok(ParsedCommand::ExportSaf(PathBuf::from(path)))
         }
+        "export-sld" => {
+            let [path] = expect_args(verb, args)?;
+            Ok(ParsedCommand::ExportSld(PathBuf::from(path)))
+        }
         other => Err(AppError::InvalidInput(format!(
             "unknown command '{other}'; type 'help' for available commands"
         ))),
@@ -552,6 +559,13 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
             let bytes = export_saf_file(state, &path)?;
             format!("Exported SAF JSON ({bytes} bytes) to {}", path.display())
         }
+        ParsedCommand::ExportSld(path) => {
+            let bytes = export_sld_svg_file(state, &path)?;
+            format!(
+                "Exported IEC 60617 SLD SVG ({bytes} bytes) to {}",
+                path.display()
+            )
+        }
     };
     state.status_message = msg.clone();
     Ok(msg)
@@ -736,6 +750,10 @@ mod tests {
                 thickness_m: 0.35,
             }
         );
+        assert_eq!(
+            parse_command_line("export-sld pavilion.svg")?,
+            ParsedCommand::ExportSld(PathBuf::from("pavilion.svg"))
+        );
         assert!(parse_command_line("unknown-verb").is_err());
         assert!(parse_command_line("level \"unterminated").is_err());
         Ok(())
@@ -750,6 +768,7 @@ mod tests {
         assert!(help_msg.contains("export-boq"));
         assert!(help_msg.contains("export-bbs"));
         assert!(help_msg.contains("export-saf"));
+        assert!(help_msg.contains("export-sld"));
 
         let _ = execute_command_line(&mut state, "role qs")?;
         assert_eq!(state.workspace_role, WorkspaceRole::CostQs);
@@ -786,6 +805,7 @@ mod tests {
         let dossier_path = temp_path("cmd_out", "pdf");
         let bbs_path = temp_path("cmd_out", "bbs.csv");
         let saf_path = temp_path("cmd_out", "saf.json");
+        let sld_path = temp_path("cmd_out", "sld.svg");
 
         let _ = execute_command_line(&mut state, &format!("save \"{}\"", store_path.display()))?;
         let _ = execute_command_line(
@@ -824,6 +844,11 @@ mod tests {
             &mut state,
             &format!("export-saf \"{}\"", saf_path.display()),
         )?;
+        let sld_msg = execute_command_line(
+            &mut state,
+            &format!("export-sld \"{}\"", sld_path.display()),
+        )?;
+        assert!(sld_msg.contains("IEC 60617 SLD SVG"));
 
         let saved_hash = state.bus.graph().root_hash();
         let _ = execute_command_line(&mut state, &format!("open \"{}\"", store_path.display()))?;
@@ -846,6 +871,7 @@ mod tests {
             dossier_path,
             bbs_path,
             saf_path,
+            sld_path,
         ] {
             let _ = std::fs::remove_file(p);
         }

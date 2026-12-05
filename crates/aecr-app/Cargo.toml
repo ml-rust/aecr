@@ -32,7 +32,9 @@ blitz-paint = { version = "=0.3.0-beta.6", features = ["custom-widget"] }
 blitz-traits = "=0.3.0-beta.6"
 cadr = { workspace = true }
 dioxus-native = { version = "0.8.0-alpha.4", features = ["prelude"] }
+electr = { workspace = true }
 kurbo = "0.13"
+mepr = { workspace = true }
 numr = { workspace = true, features = ["wgpu", "wgpu-raw-interop"] }
 peniko = "0.6"
 png = "0.18"
