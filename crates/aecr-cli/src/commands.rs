@@ -799,6 +799,7 @@ pub fn cmd_draw(
         default_hatch: HatchPattern::Diagonal45 { spacing_mm: 3.0 },
         hatch_by_solid: BTreeMap::new(),
         layer_by_solid: BTreeMap::<u32, DrawingLayer>::new(),
+        walls: Vec::new(),
     });
 
     let evaluated = sheet.rebuild(&geometry.brep, &geometry.solids, Some(graph))?;

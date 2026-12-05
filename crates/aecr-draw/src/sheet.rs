@@ -2,10 +2,12 @@
 
 use std::collections::BTreeMap;
 
+use aecr_arch::WallSpec;
 use aecr_pig::{PigGraph, RevisionId};
 use cadr::brep::{BrepModel, SolidId};
 use cadr::hlr::{
-    Aabb2, EdgeOrigin, HlrConfig, SectionVolume, SegmentVisibility, ViewProjection, compute_hlr,
+    Aabb2, EdgeOrigin, HlrConfig, ProjectedDrawing, SectionVolume, SegmentVisibility,
+    ViewProjection, compute_hlr,
 };
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +15,7 @@ use crate::dimension::{DimensionChain, project_dimension_chain, project_grid_axe
 use crate::error::DrawError;
 use crate::export_dxf::{DxfVersion, to_dxf};
 use crate::export_pdf::to_pdf;
+use crate::export_pdf_a::{PdfA2bOptions, to_pdf_a2b};
 use crate::export_svg::to_svg;
 use crate::hatch::{HatchPattern, hatch_cut_loops};
 use crate::layers::{DrawingLayer, classify_segment_layer};
@@ -20,6 +23,7 @@ use crate::paper::{
     DrawingScale, PaperOrientation, PaperSize, SheetPrimitive, TextAlign, TitleBlockSpec,
     generate_scale_bar, generate_title_block, world_2d_to_sheet_mm,
 };
+use crate::symbolic::{collect_symbolic_walls, emit_symbolic_walls};
 
 /// Supported 2D drawing sheet vector export formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -28,6 +32,8 @@ pub enum SheetFormat {
     Svg,
     /// Pure-Rust vector PDF 1.4 binary document.
     Pdf14,
+    /// Pure-Rust ISO 19005-2 PDF/A-2b archival vector document.
+    PdfA2b,
     /// Pure-ASCII AutoCAD DXF Release 12 (`AC1009`).
     DxfR12,
     /// Pure-ASCII AutoCAD DXF Release 2000 (`AC1015`).
@@ -57,6 +63,17 @@ pub struct SheetViewport {
     pub hatch_by_solid: BTreeMap<u32, HatchPattern>,
     /// Per-solid drawing layer overrides keyed by `SolidId::index()`.
     pub layer_by_solid: BTreeMap<u32, DrawingLayer>,
+    /// Optional parametric walls rendered symbolically (composite layers + door/window symbols).
+    pub walls: Vec<WallSpec>,
+}
+
+impl SheetViewport {
+    /// Attaches parametric [`WallSpec`] entries for symbolic 2D plan/section rendering.
+    #[must_use]
+    pub fn with_walls(mut self, walls: Vec<WallSpec>) -> Self {
+        self.walls = walls;
+        self
+    }
 }
 
 /// Dimension chain associated with a named [`SheetViewport`].
@@ -158,7 +175,7 @@ impl DrawingSheet {
         solids: &[SolidId],
         pig: Option<&PigGraph>,
     ) -> Result<EvaluatedSheet, DrawError> {
-        if self.viewports.is_empty() || solids.is_empty() {
+        if self.viewports.is_empty() {
             return Err(DrawError::EmptyDrawing);
         }
 
@@ -196,8 +213,24 @@ impl DrawingSheet {
                 )));
             }
 
-            let drawing = compute_hlr(brep, solids, &vp.view, vp.section.as_ref(), &vp.hlr_config)?;
-            total_hlr_items += drawing.segments.len() + drawing.cut_loops.len();
+            let drawing = if solids.is_empty() {
+                ProjectedDrawing {
+                    cut_loops: Vec::new(),
+                    segments: Vec::new(),
+                    bounds: Aabb2::EMPTY,
+                }
+            } else {
+                compute_hlr(brep, solids, &vp.view, vp.section.as_ref(), &vp.hlr_config)?
+            };
+            let symbolic_walls = collect_symbolic_walls(&vp.walls, pig);
+            let sym_prims = emit_symbolic_walls(
+                &symbolic_walls,
+                &vp.view,
+                vp.section.as_ref(),
+                vp.scale,
+                vp.sheet_origin_mm,
+            )?;
+            total_hlr_items += drawing.segments.len() + drawing.cut_loops.len() + sym_prims.len();
 
             // 1. Project structural grid axes from PigGraph when supplied.
             if let Some(graph) = pig {
@@ -237,7 +270,7 @@ impl DrawingSheet {
                 }
             }
 
-            // 3. Emit classified HLR vector line segments in sheet mm.
+            // 3. Emit classified HLR vector line segments in sheet mm and symbolic wall symbols.
             let mut vp_min_y = f64::INFINITY;
             let mut vp_min_x = f64::INFINITY;
             let mut vp_max_x = f64::NEG_INFINITY;
@@ -254,6 +287,22 @@ impl DrawingSheet {
                     layer,
                 });
             }
+            for prim in &sym_prims {
+                match prim {
+                    SheetPrimitive::Line { a, b, .. } => {
+                        vp_min_x = vp_min_x.min(a[0]).min(b[0]);
+                        vp_max_x = vp_max_x.max(a[0]).max(b[0]);
+                        vp_min_y = vp_min_y.min(a[1]).min(b[1]);
+                    }
+                    SheetPrimitive::Arc { center, radius, .. } => {
+                        vp_min_x = vp_min_x.min(center[0] - radius);
+                        vp_max_x = vp_max_x.max(center[0] + radius);
+                        vp_min_y = vp_min_y.min(center[1] - radius);
+                    }
+                    _ => {}
+                }
+            }
+            primitives.extend(sym_prims);
 
             // 4. Emit associative dimension chains bound to this viewport.
             for dim in &self.dimensions {
@@ -326,6 +375,9 @@ impl DrawingSheet {
         match format {
             SheetFormat::Svg => to_svg(evaluated).map(String::into_bytes),
             SheetFormat::Pdf14 => to_pdf(evaluated),
+            SheetFormat::PdfA2b => {
+                to_pdf_a2b(evaluated, &PdfA2bOptions::default()).map(|a| a.bytes)
+            }
             SheetFormat::DxfR12 => to_dxf(evaluated, DxfVersion::R12).map(String::into_bytes),
             SheetFormat::DxfR2000 => to_dxf(evaluated, DxfVersion::R2000).map(String::into_bytes),
         }
@@ -410,6 +462,24 @@ pub(crate) fn validate_evaluated_sheet(sheet: &EvaluatedSheet) -> Result<(), Dra
                 if !is_finite2(*center) || !radius.is_finite() || *radius <= 0.0 {
                     return Err(DrawError::Export(format!(
                         "circle primitive has invalid center or radius {radius}"
+                    )));
+                }
+            }
+            SheetPrimitive::Arc {
+                center,
+                radius,
+                start_angle_rad,
+                end_angle_rad,
+                ..
+            } => {
+                if !is_finite2(*center)
+                    || !radius.is_finite()
+                    || *radius <= 0.0
+                    || !start_angle_rad.is_finite()
+                    || !end_angle_rad.is_finite()
+                {
+                    return Err(DrawError::Export(format!(
+                        "arc primitive has invalid center, radius {radius}, or angles"
                     )));
                 }
             }
@@ -578,6 +648,7 @@ mod tests {
             default_hatch: HatchPattern::Diagonal45 { spacing_mm: 3.0 },
             hatch_by_solid,
             layer_by_solid: BTreeMap::new(),
+            walls: Vec::new(),
         });
 
         sheet.add_dimension(
@@ -688,6 +759,108 @@ mod tests {
 
         let dxf2000 = sheet.export(&evaluated, SheetFormat::DxfR2000)?;
         assert!(std::str::from_utf8(&dxf2000).is_ok_and(|s| s.contains("AC1015")));
+
+        let pdfa = sheet.export(&evaluated, SheetFormat::PdfA2b)?;
+        assert!(pdfa.starts_with(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn viewport_walls_rebuild_symbolically_and_reject_invalid_arc() -> Result<(), DrawError> {
+        use aecr_arch::{
+            DoorSwing, LayerFunction, OpeningKind, OpeningSpec, WallAssembly, WallLayer, WallSpec,
+        };
+        use aecr_cost::WorkSection;
+        use aecr_pig::DatumAnchor;
+
+        let wall = WallSpec {
+            id: "W-SYM".to_owned(),
+            guid: ElementGuid::from_seed(b"w-sym-sheet"),
+            start: [0.0, 0.0],
+            end: [4.0, 0.0],
+            base_anchor: DatumAnchor::LevelDatum {
+                level_id: NodeId(1),
+                elevation_offset_m: 0.0,
+            },
+            top_anchor: None,
+            start_grid: None,
+            end_grid: None,
+            base_elevation_m: 0.0,
+            height_m: 3.0,
+            assembly: WallAssembly {
+                name: "Composite".to_owned(),
+                layers: vec![
+                    WallLayer::new("Brick", LayerFunction::FinishExterior, 0.10, "Brick"),
+                    WallLayer::new("Insul", LayerFunction::Insulation, 0.05, "MineralWool"),
+                ],
+            },
+            openings: vec![OpeningSpec {
+                id: "D-SYM".to_owned(),
+                guid: ElementGuid::from_seed(b"d-sym-sheet"),
+                host_wall_id: "W-SYM".to_owned(),
+                kind: OpeningKind::Door {
+                    swing: DoorSwing::LeftIn,
+                    is_main_entrance: false,
+                    leaf_clear_width_mm: 900.0,
+                },
+                offset_along_m: 1.0,
+                width_m: 0.9,
+                sill_m: 0.0,
+                head_m: 2.1,
+                frame_depth_m: 0.15,
+                rate_code: "ISO-DR".to_owned(),
+            }],
+            work_section: WorkSection::BrickworkAndBlockwork,
+            rate_code: "ISO-BRK".to_owned(),
+        };
+
+        let mut sheet = DrawingSheet::new(
+            PaperSize::IsoA3,
+            PaperOrientation::Landscape,
+            DrawingScale::scale_1_100(),
+            TitleBlockSpec::default(),
+        );
+        sheet.add_viewport(
+            SheetViewport {
+                id: "vp-sym".to_owned(),
+                title: "SYMBOLIC WALL".to_owned(),
+                view: ViewProjection::plan([0.0, 0.0, 0.0], 20.0)?,
+                section: Some(SectionVolume::half_space(SectionPlane::horizontal(1.2)?)),
+                hlr_config: HlrConfig::default(),
+                scale: DrawingScale::scale_1_100(),
+                sheet_origin_mm: [100.0, 100.0],
+                default_hatch: HatchPattern::SolidFill,
+                hatch_by_solid: BTreeMap::new(),
+                layer_by_solid: BTreeMap::new(),
+                walls: Vec::new(),
+            }
+            .with_walls(vec![wall]),
+        );
+
+        let brep = BrepModel::new();
+        let mut evaluated = sheet.rebuild(&brep, &[], None)?;
+        assert!(evaluated.primitives.iter().any(|p| {
+            matches!(
+                p,
+                SheetPrimitive::Arc {
+                    layer: DrawingLayer::DoorWind,
+                    ..
+                }
+            )
+        }));
+
+        // Invalid non-positive arc radius must fail validation.
+        evaluated.primitives.push(SheetPrimitive::Arc {
+            center: [50.0, 50.0],
+            radius: 0.0,
+            start_angle_rad: 0.0,
+            end_angle_rad: 1.0,
+            layer: DrawingLayer::DoorWind,
+        });
+        assert!(matches!(
+            super::validate_evaluated_sheet(&evaluated),
+            Err(DrawError::Export(_))
+        ));
         Ok(())
     }
 
