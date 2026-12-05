@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- `workspace`: upgrade `femr`, `electr`, and `mepr` dependencies to `0.2`.
+- `aecr-pig`: add P-Delta convergence tracking, modal eigenvalue analysis with 6-DOF mass participation (`StructuralEvalConfig`), and supply duct tree sizing (`verify_mep_duct_tree`) to Tier 2 verification.
+- `aecr-app`: add sovereign `blazr` / OpenAI-compatible AI client (`ai_client`), live HTTP sync client (`sync_http`) for `aecr-sync` Push/Pull, IEC 60617 SLD SVG export, and MEP HVAC supply duct telemetry in `Code Audit`.
+
 ## 0.3.0
 
 - `aecr`: add `aecr::analytical` bidirectional bridges for SAF (Structural Analytical Format), EPANET 2.2 `.inp`, and EPA SWMM 5.x `.inp`.
