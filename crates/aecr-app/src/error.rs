@@ -46,6 +46,9 @@ pub enum AppError {
     /// Analytical exchange (`SAF`, `EPANET`, `SWMM`) error.
     #[error("analytical exchange error: {0}")]
     Analytical(#[from] aecr::analytical::AnalyticalError),
+    /// Multi-discipline linked-model coordination, clash detection, or BCF 3.0 error.
+    #[error("coordination error: {0}")]
+    Coordination(#[from] aecr::coordination::CoordinationError),
     /// Electrical network modeling error (`electr`).
     #[error("electrical network error: {0}")]
     Electr(#[from] electr::core::ElectrError),

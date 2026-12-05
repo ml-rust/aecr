@@ -8,7 +8,10 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aecr::analytical::{SwmmModel, export_pig_to_epanet_inp, export_saf_json, export_swmm_inp};
-use aecr::ifc::{IfcExportConfig, export_pig_to_ifc};
+use aecr::coordination::{
+    ClashKind, ClashRule, ClashSession, DisciplineTag, LinkedModel, export_clashes_to_bcf3_zip,
+};
+use aecr::ifc::{IfcExportConfig, IfcImportConfig, export_pig_to_ifc};
 use aecr_ai::{McpContext, McpRouter, SpatialDiffSession, parse_tool_call_json};
 use aecr_codes::{
     BuildingComplianceInput, CodeError, ComplianceEngine, JurisdictionId, Severity,
@@ -29,8 +32,8 @@ use aecr_draw::{
 };
 use aecr_pig::{
     ActorId, CheckKind, Command, ContentHash, Diagnostic, DiagnosticSeverity, NodePayload,
-    PigGraph, PigNode, RevisionId, Sha256Hasher, VerificationPipeline, VerificationState,
-    VerificationTier,
+    PigGraph, PigNode, RevisionId, Sha256Hasher, SharedCoordinates, VerificationPipeline,
+    VerificationState, VerificationTier,
 };
 use aecr_sync::{ContainerId, ContainerMetadata, SuitabilityCode, SyncError, promote_to_shared};
 use cadr::brep::{BrepModel, SolidId};
@@ -1360,6 +1363,198 @@ fn apply_ai_tool(
         exit_code: ExitCode::Success.as_u8(),
         stdout: json_pretty_line(&payload)?,
     })
+}
+
+/// Runs 3D multi-discipline clash detection across architectural, structural, and optional MEP
+/// IFC4/4.3 models, optionally exporting a buildingSMART BCF 3.0 `.bcfzip` archive.
+pub fn cmd_clash(
+    arch_path: &Path,
+    struct_path: &Path,
+    mep_path: Option<&Path>,
+    clearance_m: f64,
+    bcf_out: Option<&Path>,
+    json: bool,
+) -> Result<CommandOutput, CliError> {
+    if !clearance_m.is_finite() || clearance_m < 0.0 {
+        return Err(CliError::Usage(format!(
+            "clash --clearance must be a finite non-negative number in meters, got {clearance_m}"
+        )));
+    }
+
+    let import_cfg = IfcImportConfig::default();
+    let host_coords = SharedCoordinates::default();
+
+    let arch_link = load_ifc_link(
+        "LINK-ARCH",
+        arch_path,
+        "Architecture",
+        DisciplineTag::Architecture,
+        &import_cfg,
+        host_coords,
+    )?;
+    let struct_link = load_ifc_link(
+        "LINK-STRUCT",
+        struct_path,
+        "Structure",
+        DisciplineTag::Structure,
+        &import_cfg,
+        host_coords,
+    )?;
+
+    let mut links = vec![arch_link, struct_link];
+    let mut rules = vec![ClashRule {
+        name: "Arch vs Struct".to_owned(),
+        discipline_a: DisciplineTag::Architecture,
+        discipline_b: DisciplineTag::Structure,
+        clearance_m,
+        tolerance_m: 0.005,
+    }];
+
+    if let Some(mep_file) = mep_path {
+        let mep_link = load_ifc_link(
+            "LINK-MEP",
+            mep_file,
+            "MEP",
+            DisciplineTag::Mechanical,
+            &import_cfg,
+            host_coords,
+        )?;
+        links.push(mep_link);
+        rules.push(ClashRule {
+            name: "Struct vs MEP".to_owned(),
+            discipline_a: DisciplineTag::Structure,
+            discipline_b: DisciplineTag::Mechanical,
+            clearance_m,
+            tolerance_m: 0.005,
+        });
+        rules.push(ClashRule {
+            name: "Arch vs MEP".to_owned(),
+            discipline_a: DisciplineTag::Architecture,
+            discipline_b: DisciplineTag::Mechanical,
+            clearance_m,
+            tolerance_m: 0.005,
+        });
+    }
+
+    let mut session = ClashSession::new();
+    let report = session.detect_and_reconcile(&links, &rules, &BTreeMap::new(), 1);
+
+    let mut bcf_bytes_written: Option<usize> = None;
+    if let Some(out_path) = bcf_out {
+        ensure_parent_dir(out_path)?;
+        let zip_bytes = export_clashes_to_bcf3_zip(
+            session.clashes(),
+            "AECR Clash Coordination",
+            "aecr-cli",
+            "2026-12-05T00:00:00Z",
+        )?;
+        std::fs::write(out_path, &zip_bytes)?;
+        bcf_bytes_written = Some(zip_bytes.len());
+    }
+
+    let stdout = if json {
+        let link_summaries: Vec<Value> = links
+            .iter()
+            .map(|l| {
+                json!({
+                    "id": l.id,
+                    "name": l.name,
+                    "discipline": l.discipline.to_string(),
+                    "revision": l.revision,
+                    "element_count": l.elements.len(),
+                })
+            })
+            .collect();
+        let payload = json!({
+            "clearance_m": clearance_m,
+            "links": link_summaries,
+            "report": report,
+            "clashes": session.clashes(),
+            "bcf_out": bcf_out.map(|p| p.display().to_string()),
+            "bcf_bytes": bcf_bytes_written,
+        });
+        json_pretty_line(&payload)?
+    } else {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "Clash Coordination Summary ({} linked models, clearance: {:.3} m)",
+            links.len(),
+            clearance_m
+        );
+        for link in &links {
+            let _ = writeln!(
+                out,
+                "  Link {} [{}] '{}' — {} elements",
+                link.id,
+                link.discipline,
+                link.name,
+                link.elements.len()
+            );
+        }
+        let _ = writeln!(
+            out,
+            "Detected {} clash(es) ({} new, {} persisting, {} resolved)",
+            report.active_total,
+            report.new_clashes,
+            report.persisting_clashes,
+            report.resolved_clashes
+        );
+        for c in session.clashes() {
+            let kind_str = match c.kind {
+                ClashKind::Hard { penetration_m } => format!("Hard ({penetration_m:.3} m)"),
+                ClashKind::Clearance {
+                    distance_m,
+                    required_clearance_m,
+                } => format!("Clearance ({distance_m:.3} < {required_clearance_m:.3} m)"),
+                ClashKind::Duplicate => "Duplicate".to_owned(),
+            };
+            let [cx, cy, cz] = c.clash_point;
+            let _ = writeln!(
+                out,
+                "  {} | {} | {} | ({:.2}, {:.2}, {:.2}) | {}",
+                c.id, c.rule_name, kind_str, cx, cy, cz, c.status
+            );
+        }
+        if let (Some(path), Some(bytes)) = (bcf_out, bcf_bytes_written) {
+            let _ = writeln!(
+                out,
+                "Exported BCF 3.0 ({bytes} bytes) -> {}",
+                path.display()
+            );
+        }
+        out
+    };
+
+    Ok(CommandOutput {
+        exit_code: ExitCode::Success.as_u8(),
+        stdout,
+    })
+}
+
+fn load_ifc_link(
+    id: &str,
+    path: &Path,
+    fallback_name: &str,
+    discipline: DisciplineTag,
+    import_cfg: &IfcImportConfig,
+    host_coords: SharedCoordinates,
+) -> Result<LinkedModel, CliError> {
+    let bytes = std::fs::read(path)?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(fallback_name);
+    Ok(LinkedModel::from_ifc_bytes(
+        id,
+        name,
+        discipline,
+        1,
+        &bytes,
+        import_cfg,
+        host_coords,
+        &host_coords,
+    )?)
 }
 
 const fn ids_status_label(status: IdsStatus) -> &'static str {

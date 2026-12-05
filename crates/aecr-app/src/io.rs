@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use aecr::analytical::{export_pig_to_epanet_inp, export_saf_json};
+use aecr::coordination::export_clashes_to_bcf3_zip;
 use aecr::ifc::{
     IfcExportConfig, IfcImportConfig, IfcImportReport, export_pig_to_ifc, import_ifc_into_bus,
 };
@@ -542,6 +543,19 @@ pub fn export_epanet_file(state: &AppState, path: &Path) -> Result<usize, AppErr
     Ok(inp.len())
 }
 
+/// Exports all clashes tracked in `state.clash_session` as a buildingSMART BCF 3.0 `.bcfzip`
+/// archive to `path`, returning the number of bytes written.
+pub fn export_bcf3_file(state: &AppState, path: &Path) -> Result<usize, AppError> {
+    let bytes = export_clashes_to_bcf3_zip(
+        state.clash_session.clashes(),
+        "AECR Studio Pavilion",
+        state.cde.actor.as_str(),
+        "2026-12-05T00:00:00Z",
+    )?;
+    std::fs::write(path, &bytes)?;
+    Ok(bytes.len())
+}
+
 /// Summary readout from `mepr::duct::size_duct_tree` for the pavilion's 3-branch supply duct tree.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PavilionDuctSummary {
@@ -708,8 +722,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        SheetExportFormat, compile_pavilion_bbs, export_bbs_csv, export_boq_csv, export_boq_xlsx,
-        export_dossier_pdf, export_epanet_file, export_ifc_file, export_saf_file,
+        SheetExportFormat, compile_pavilion_bbs, export_bbs_csv, export_bcf3_file, export_boq_csv,
+        export_boq_xlsx, export_dossier_pdf, export_epanet_file, export_ifc_file, export_saf_file,
         export_sheet_file, export_sld_svg_file, import_ifc_file, open_project_store,
         pavilion_duct_summary, save_project_store,
     };
@@ -882,6 +896,23 @@ mod tests {
         assert!(duct.critical_path_static_pressure_pa > 180.0);
         assert!(duct.fan_power_w > 0.0);
         assert!(duct.all_velocity_compliant);
+        Ok(())
+    }
+
+    #[test]
+    fn export_bcf3_file_writes_valid_bcf3_archive() -> Result<(), AppError> {
+        let state = AppState::with_demo_scene()?;
+        let bcf_path = temp_file("pavilion_clashes", "bcfzip");
+
+        let written = export_bcf3_file(&state, &bcf_path)?;
+        assert!(written > 0);
+        let bytes = std::fs::read(&bcf_path)?;
+        let _ = std::fs::remove_file(&bcf_path);
+
+        assert!(bytes.starts_with(b"PK\x03\x04"));
+        let topics = aecr::coordination::import_bcf3_zip(&bytes)?;
+        assert_eq!(topics.len(), state.clash_session.clashes().len());
+        assert_eq!(topics.len(), 3);
         Ok(())
     }
 }

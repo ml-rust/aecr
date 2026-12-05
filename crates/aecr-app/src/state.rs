@@ -3,6 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_PI_4, PI};
 
+use aecr::coordination::{
+    ClashReconcileReport, ClashRule, ClashSession, ClashStatus, DisciplineTag, LinkedElement,
+    LinkedModel,
+};
 use aecr_ai::{DiffReviewStatus, SpatialDiffSession};
 use aecr_arch::{LayerFunction, WallAssembly, WallLayer, WallSpec};
 use aecr_cost::{
@@ -14,7 +18,7 @@ use aecr_pig::physics::{Tier2Config, Tier2Report, register_and_run_tier2_cpu};
 use aecr_pig::{
     ActorId, CadrGeometryCache, CheckKind, Command, CommandBus, ContentHash, DatumAnchor,
     Diagnostic, DiagnosticSeverity, ElementGuid, NodeId, NodeKind, NodePayload, PigNode,
-    RevisionId, VerificationPipeline, VerificationState, VerificationTier,
+    RevisionId, SharedCoordinates, VerificationPipeline, VerificationState, VerificationTier,
 };
 use aecr_sync::CdeState;
 use aecr_view::{
@@ -176,19 +180,22 @@ pub enum StudioView {
     AiDiff,
     /// ISO 19650 Common Data Environment lifecycle stepper, promotion gate, and workset locks.
     SyncCde,
+    /// Multi-discipline linked models, 3D clash matrix, issue decisions, and BCF 3.0 export.
+    ClashCoord,
     /// Immutable transactional Command Bus audit trail with revision hashes and undo/redo.
     CommandLog,
 }
 
 impl StudioView {
     /// All supported studio views in canonical navigation order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Model3D,
         Self::PlanSheet2D,
         Self::CostBoq5D,
         Self::CodeAudit,
         Self::AiDiff,
         Self::SyncCde,
+        Self::ClashCoord,
         Self::CommandLog,
     ];
 
@@ -202,6 +209,7 @@ impl StudioView {
             Self::CodeAudit => "Code Audit",
             Self::AiDiff => "AI Spatial Diff",
             Self::SyncCde => "Sync & CDE",
+            Self::ClashCoord => "Clash & Links",
             Self::CommandLog => "Command Log",
         }
     }
@@ -216,6 +224,7 @@ impl StudioView {
             Self::CodeAudit => "code-audit",
             Self::AiDiff => "ai-diff",
             Self::SyncCde => "sync-cde",
+            Self::ClashCoord => "clash-coord",
             Self::CommandLog => "command-log",
         }
     }
@@ -250,6 +259,10 @@ pub struct AppState {
     pub diff_session: SpatialDiffSession,
     /// ISO 19650 Common Data Environment session, workset borrow locks, and promotion gate.
     pub cde: CdeSession,
+    /// Federated multi-discipline linked models transformed into host project coordinates.
+    pub linked_models: Vec<LinkedModel>,
+    /// Stateful 3D clash detection and revision-reconciliation session.
+    pub clash_session: ClashSession,
     /// Chronological log of Sovereign AI MCP tool invocations and results.
     pub ai_log: Vec<AiLogEntry>,
     /// Active Sovereign AI (`blazr` / OpenAI-compatible) endpoint configuration.
@@ -658,6 +671,7 @@ impl AppState {
             diff_session,
             "Ready — AECR Studio pavilion loaded",
         )?;
+        state.init_demo_federation()?;
         state.select_node(Some(NodeId(14)));
         state.status_message =
             "Ready — AECR Studio pavilion loaded (Column C1 selected)".to_owned();
@@ -721,6 +735,8 @@ impl AppState {
             verification,
             diff_session,
             cde,
+            linked_models: Vec::new(),
+            clash_session: ClashSession::new(),
             ai_log: Vec::new(),
             ai_endpoint: AiEndpointConfig::default(),
             rate_book,
@@ -796,6 +812,151 @@ impl AppState {
     /// Explicitly opens or closes the `Cmd+K` command palette modal.
     pub fn set_command_palette_open(&mut self, open: bool) {
         self.command_palette_open = open;
+    }
+
+    /// Populates the federated 3-discipline demo (`Host Architecture`, `Linked Structure Rev 1`,
+    /// `Linked MEP Rev 1`) and runs initial clash reconciliation so realistic hard and clearance
+    /// clashes are ready on load.
+    fn init_demo_federation(&mut self) -> Result<(), AppError> {
+        let host_coords = SharedCoordinates::default();
+        let snapshot = self.bus.snapshot();
+        let host_arch = LinkedModel::from_pig_snapshot(
+            "LINK-ARCH",
+            "Host Architecture",
+            DisciplineTag::Architecture,
+            1,
+            &snapshot,
+            &host_coords,
+        )?;
+
+        let linked_struct = LinkedModel {
+            id: "LINK-STRUCT".to_owned(),
+            name: "Linked Structure Rev 1".to_owned(),
+            discipline: DisciplineTag::Structure,
+            revision: 1,
+            shared_coords: host_coords,
+            elements: vec![
+                linked_box_element(
+                    b"demo-link-struct-girder-sb1",
+                    "Transfer Girder S-B1",
+                    [4.20, 4.40, 2.85],
+                    [11.10, 4.70, 3.15],
+                ),
+                linked_box_element(
+                    b"demo-link-struct-pier-sc1",
+                    "East Structural Pier S-C1",
+                    [10.60, 5.20, 0.32],
+                    [11.00, 5.60, 3.16],
+                ),
+                linked_box_element(
+                    b"demo-link-struct-tie-sb2",
+                    "Roof Bracing Tie S-B2",
+                    [4.20, 1.80, 2.90],
+                    [7.60, 2.05, 3.12],
+                ),
+            ],
+        };
+
+        let linked_mep = LinkedModel {
+            id: "LINK-MEP".to_owned(),
+            name: "Linked MEP Rev 1".to_owned(),
+            discipline: DisciplineTag::Mechanical,
+            revision: 1,
+            shared_coords: host_coords,
+            elements: vec![
+                linked_box_element(
+                    b"demo-link-mep-supply-md1",
+                    "AHU Main Supply Duct M-D1",
+                    [5.40, 4.10, 2.92],
+                    [6.20, 5.00, 3.15],
+                ),
+                linked_box_element(
+                    b"demo-link-mep-riser-mp1",
+                    "Chilled Water Riser M-P1",
+                    [10.37, 5.32, 0.35],
+                    [10.53, 5.48, 3.10],
+                ),
+                linked_box_element(
+                    b"demo-link-mep-exhaust-md2",
+                    "South Exhaust Duct M-D2",
+                    [1.60, -0.05, 2.80],
+                    [2.40, 0.45, 3.15],
+                ),
+            ],
+        };
+
+        self.linked_models = vec![host_arch, linked_struct, linked_mep];
+        let _ = self.run_clash_detection();
+        Ok(())
+    }
+
+    /// Refreshes the host architectural link from the active PIG graph and runs 3D clash
+    /// detection and reconciliation across all [`Self::linked_models`].
+    pub fn run_clash_detection(&mut self) -> ClashReconcileReport {
+        let host_coords = SharedCoordinates::default();
+        let rev_u32 = u32::try_from(self.bus.graph().revision().get()).unwrap_or(u32::MAX);
+        let snapshot = self.bus.snapshot();
+        if let Ok(host_arch) = LinkedModel::from_pig_snapshot(
+            "LINK-ARCH",
+            "Host Architecture",
+            DisciplineTag::Architecture,
+            rev_u32.max(1),
+            &snapshot,
+            &host_coords,
+        ) {
+            if let Some(existing) = self.linked_models.iter_mut().find(|m| m.id == "LINK-ARCH") {
+                *existing = host_arch;
+            } else {
+                self.linked_models.insert(0, host_arch);
+            }
+        }
+
+        let rules = default_clash_rules();
+        let report = self.clash_session.detect_and_reconcile(
+            &self.linked_models,
+            &rules,
+            &BTreeMap::new(),
+            rev_u32.max(1),
+        );
+        self.status_message = format!(
+            "Clash check rev {}: {} active ({} new, {} persisting, {} resolved)",
+            report.revision,
+            self.active_clash_count(),
+            report.new_clashes,
+            report.persisting_clashes,
+            report.resolved_clashes,
+        );
+        self.bump_scene_revision();
+        report
+    }
+
+    /// Records a persistent engineering decision (`status`, optional `comment`) on clash `id`.
+    pub fn set_clash_decision(
+        &mut self,
+        id: &str,
+        status: ClashStatus,
+        comment: Option<String>,
+    ) -> Result<(), AppError> {
+        let assignee = self
+            .clash_session
+            .get(id)
+            .and_then(|c| c.assignee.clone())
+            .or_else(|| Some(self.cde.actor.as_str().to_owned()));
+        self.clash_session
+            .set_decision(id, status, assignee, comment)?;
+        self.status_message = format!("Clash {id} marked {status}");
+        self.bump_scene_revision();
+        Ok(())
+    }
+
+    /// Returns the number of clashes currently in [`ClashStatus::Active`] status.
+    #[must_use]
+    pub fn active_clash_count(&self) -> usize {
+        self.clash_session
+            .clashes()
+            .iter()
+            .filter(|c| c.status == ClashStatus::Active)
+            .count()
     }
 
     /// Builds a configured 2D architectural plan [`DrawingSheet`] from `self.bus.graph()`.
@@ -1690,6 +1851,56 @@ fn record_tier1_pass(verification: &mut VerificationPipeline, rev: RevisionId) {
     let _ = verification.record_result(CheckKind::GeometricTakeoff, rev, rev, Vec::new());
 }
 
+fn default_clash_rules() -> Vec<ClashRule> {
+    vec![
+        ClashRule {
+            name: "Struct vs MEP (Hard + 150mm Clearance)".to_owned(),
+            discipline_a: DisciplineTag::Structure,
+            discipline_b: DisciplineTag::Mechanical,
+            clearance_m: 0.15,
+            tolerance_m: 0.005,
+        },
+        ClashRule {
+            name: "Arch vs MEP (Hard)".to_owned(),
+            discipline_a: DisciplineTag::Architecture,
+            discipline_b: DisciplineTag::Mechanical,
+            clearance_m: 0.0,
+            tolerance_m: 0.005,
+        },
+        ClashRule {
+            name: "Arch vs Struct (Hard)".to_owned(),
+            discipline_a: DisciplineTag::Architecture,
+            discipline_b: DisciplineTag::Structure,
+            clearance_m: 0.0,
+            tolerance_m: 0.005,
+        },
+    ]
+}
+
+fn linked_box_element(
+    seed: &[u8],
+    name: &str,
+    aabb_min: [f64; 3],
+    aabb_max: [f64; 3],
+) -> LinkedElement {
+    let dx = (aabb_max[0] - aabb_min[0]).max(0.0);
+    let dy = (aabb_max[1] - aabb_min[1]).max(0.0);
+    let dz = (aabb_max[2] - aabb_min[2]).max(0.0);
+    LinkedElement {
+        guid: ElementGuid::from_seed(seed),
+        name: name.to_owned(),
+        kind: NodeKind::SolidFeature,
+        aabb_min,
+        aabb_max,
+        volume_m3: dx * dy * dz,
+        centroid: [
+            0.5 * (aabb_min[0] + aabb_max[0]),
+            0.5 * (aabb_min[1] + aabb_max[1]),
+            0.5 * (aabb_min[2] + aabb_max[2]),
+        ],
+    }
+}
+
 fn fallback_empty_plan_svg() -> String {
     r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 297"><rect width="420" height="297" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/><text x="210" y="148" text-anchor="middle" font-family="monospace" font-size="10" fill="#64748b">No 2D plan geometry available</text></svg>"##.to_owned()
 }
@@ -1890,6 +2101,43 @@ mod tests {
         let report = state.run_tier2_verification()?;
         assert!(report.is_passed());
         assert!(state.last_tier2_report.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn demo_federation_populates_three_discipline_links_and_clashes() -> Result<(), AppError> {
+        use aecr::coordination::{ClashKind, ClashStatus};
+
+        let mut state = AppState::with_demo_scene()?;
+        assert_eq!(state.linked_models.len(), 3);
+        assert_eq!(state.active_clash_count(), 3);
+
+        let hard_count = state
+            .clash_session
+            .clashes()
+            .iter()
+            .filter(|c| matches!(c.kind, ClashKind::Hard { .. }))
+            .count();
+        let clearance_count = state
+            .clash_session
+            .clashes()
+            .iter()
+            .filter(|c| matches!(c.kind, ClashKind::Clearance { .. }))
+            .count();
+        assert_eq!(hard_count, 2);
+        assert_eq!(clearance_count, 1);
+
+        let first_id = state.clash_session.clashes()[0].id.clone();
+        state.set_clash_decision(
+            &first_id,
+            ClashStatus::Reviewed,
+            Some("Route duct below girder".to_owned()),
+        )?;
+        assert_eq!(state.active_clash_count(), 2);
+        assert_eq!(
+            state.clash_session.get(&first_id).map(|c| c.status),
+            Some(ClashStatus::Reviewed)
+        );
         Ok(())
     }
 }

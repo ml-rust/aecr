@@ -8,7 +8,7 @@ use aecr_draw::SheetFormat;
 
 use crate::commands::{
     BbsFormat, BoqFormat, CommandOutput, ExitCode, ExportFormat, cmd_apply, cmd_bbs, cmd_boq,
-    cmd_check, cmd_dossier, cmd_draw, cmd_export, cmd_info, cmd_init, cmd_validate,
+    cmd_check, cmd_clash, cmd_dossier, cmd_draw, cmd_export, cmd_info, cmd_init, cmd_validate,
 };
 use crate::error::CliError;
 use crate::project::DEFAULT_RATE_PACK;
@@ -17,7 +17,7 @@ const DEFAULT_CONTAINER_CODE: &str = "PRJ1-ARC-ZZ-01-M3-A-0001";
 const DEFAULT_ACTOR: &str = "aecr-cli";
 
 /// Parsed CLI subcommand and validated arguments.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CliCommand {
     /// Initialize a new `.aecr` project file.
     Init {
@@ -123,6 +123,21 @@ pub enum CliCommand {
         /// Actor identifier recorded on Command Bus transactions.
         actor: String,
     },
+    /// Run 3D multi-discipline clash detection across linked IFC4/4.3 models with optional BCF 3.0 export.
+    Clash {
+        /// Architectural IFC4 / IFC4.3 file path (`--arch`).
+        arch_path: PathBuf,
+        /// Structural IFC4 / IFC4.3 file path (`--struct`).
+        struct_path: PathBuf,
+        /// Optional MEP IFC4 / IFC4.3 file path (`--mep`).
+        mep_path: Option<PathBuf>,
+        /// Required clearance threshold in meters (`--clearance`, default `0.0`).
+        clearance_m: f64,
+        /// Optional output BCF 3.0 `.bcfzip` archive path (`--bcf-out`).
+        bcf_out: Option<PathBuf>,
+        /// Emit machine-readable JSON output when `true`.
+        json: bool,
+    },
     /// Run a synchronous JSON-RPC 2.0 MCP server over standard input and output.
     McpStdio {
         /// Optional `.aecr` project file path to load and persist committed edits.
@@ -158,6 +173,7 @@ Commands:
   check <COMPLIANCE.json> [--jurisdiction <ID>] [--rule-pack <ID|JSON>] [--promote-shared]
   draw <PROJECT.aecr> [--format svg|pdf|dxf-r12|dxf-r2000] --out <OUT_FILE>
   apply <PROJECT.aecr> (--commands <CMDS.json> | --ai-tool <CALL.json>) [--commit] [--actor <ID>]
+  clash --arch <ARCH.ifc> --struct <STRUCT.ifc> [--mep <MEP.ifc>] [--clearance <M>] [--bcf-out <OUT.bcfzip>] [--json]
   mcp-stdio [--project <PROJECT.aecr>] [--actor <ID>] [--auto-commit]
 
 Options:
@@ -206,6 +222,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand,
         "check" => parse_check(iter),
         "draw" => parse_draw(iter),
         "apply" => parse_apply(iter),
+        "clash" => parse_clash(iter),
         "mcp-stdio" => parse_mcp_stdio(iter),
         other => Err(CliError::Usage(format!(
             "unknown subcommand '{other}'\n\n{}",
@@ -295,6 +312,21 @@ pub fn run_command(cmd: CliCommand) -> Result<CommandOutput, CliError> {
             ai_tool_json_path.as_deref(),
             commit,
             &actor,
+        ),
+        CliCommand::Clash {
+            arch_path,
+            struct_path,
+            mep_path,
+            clearance_m,
+            bcf_out,
+            json,
+        } => cmd_clash(
+            &arch_path,
+            &struct_path,
+            mep_path.as_deref(),
+            clearance_m,
+            bcf_out.as_deref(),
+            json,
         ),
         CliCommand::McpStdio {
             project_path,
@@ -844,6 +876,82 @@ fn parse_apply(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, Cli
         ai_tool_json_path,
         commit,
         actor,
+    })
+}
+
+fn parse_clash(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
+    let mut arch_path: Option<PathBuf> = None;
+    let mut struct_path: Option<PathBuf> = None;
+    let mut mep_path: Option<PathBuf> = None;
+    let mut clearance_m: f64 = 0.0;
+    let mut bcf_out: Option<PathBuf> = None;
+    let mut json = false;
+    let mut positional_only = false;
+
+    while let Some(arg) = iter.next() {
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            continue;
+        }
+        if !positional_only && (arg == "-h" || arg == "--help") {
+            return Ok(CliCommand::Help);
+        }
+        if !positional_only && arg.starts_with('-') && arg != "-" {
+            let (flag, inline) = split_flag(&arg);
+            match flag {
+                "--arch" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    set_once(&mut arch_path, PathBuf::from(val), flag)?;
+                }
+                "--struct" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    set_once(&mut struct_path, PathBuf::from(val), flag)?;
+                }
+                "--mep" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    set_once(&mut mep_path, PathBuf::from(val), flag)?;
+                }
+                "--clearance" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    let parsed: f64 = val.parse().map_err(|_| {
+                        CliError::Usage(format!("invalid numeric value '{val}' for --clearance"))
+                    })?;
+                    if !parsed.is_finite() || parsed < 0.0 {
+                        return Err(CliError::Usage(format!(
+                            "--clearance must be finite and >= 0.0, got '{val}'"
+                        )));
+                    }
+                    clearance_m = parsed;
+                }
+                "--bcf-out" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    set_once(&mut bcf_out, PathBuf::from(val), flag)?;
+                }
+                "--json" => {
+                    reject_inline_value(flag, inline)?;
+                    json = true;
+                }
+                _ => return Err(CliError::Usage(format!("unknown flag '{arg}' for clash"))),
+            }
+        } else {
+            return Err(CliError::Usage(format!(
+                "unexpected positional argument '{arg}' for clash (use --arch, --struct, --mep)"
+            )));
+        }
+    }
+
+    let arch_path =
+        arch_path.ok_or_else(|| CliError::Usage("clash requires --arch <ARCH.ifc>".to_owned()))?;
+    let struct_path = struct_path
+        .ok_or_else(|| CliError::Usage("clash requires --struct <STRUCT.ifc>".to_owned()))?;
+
+    Ok(CliCommand::Clash {
+        arch_path,
+        struct_path,
+        mep_path,
+        clearance_m,
+        bcf_out,
+        json,
     })
 }
 
@@ -1994,6 +2102,136 @@ mod tests {
             "export", &proj_str, "--format", "swmm", "--out", &swmm_str,
         ])?)?;
         assert!(std::fs::read_to_string(&swmm_path)?.contains("[SUBCATCHMENTS]"));
+        Ok(())
+    }
+
+    #[test]
+    fn clash_command_detects_ifc_clashes_and_writes_bcf3_zip() -> Result<(), CliError> {
+        let dir = TempTestDir::create("clash")?;
+        let arch_proj = dir.path().join("arch.aecr");
+        let struct_proj = dir.path().join("struct.aecr");
+        let arch_cmds = dir.path().join("arch_cmds.json");
+        let struct_cmds = dir.path().join("struct_cmds.json");
+        let arch_ifc = dir.path().join("arch.ifc");
+        let struct_ifc = dir.path().join("struct.ifc");
+        let bcf_out = dir.path().join("clashes.bcfzip");
+
+        let arch_proj_s = arch_proj.to_string_lossy().into_owned();
+        let struct_proj_s = struct_proj.to_string_lossy().into_owned();
+        let arch_cmds_s = arch_cmds.to_string_lossy().into_owned();
+        let struct_cmds_s = struct_cmds.to_string_lossy().into_owned();
+        let arch_ifc_s = arch_ifc.to_string_lossy().into_owned();
+        let struct_ifc_s = struct_ifc.to_string_lossy().into_owned();
+        let bcf_out_s = bcf_out.to_string_lossy().into_owned();
+
+        let _ = run_command(parse(&["init", &arch_proj_s, "--name", "Arch Model"])?)?;
+        let _ = run_command(parse(&["init", &struct_proj_s, "--name", "Struct Model"])?)?;
+
+        let arch_nodes = vec![Command::UpsertNode {
+            node: PigNode {
+                id: NodeId(1),
+                guid: ElementGuid::from_seed(b"cli-clash-arch-wall"),
+                name: "Arch Partition Wall".to_owned(),
+                kind: NodeKind::SolidFeature,
+                inputs: Vec::new(),
+                anchors: Vec::new(),
+                payload: NodePayload::BoxSolid {
+                    origin: [0.0, 0.0, 0.0],
+                    size: [6.0, 0.30, 3.0],
+                },
+                content_hash: ContentHash::ZERO,
+            },
+        }];
+        std::fs::write(&arch_cmds, serde_json::to_string_pretty(&arch_nodes)?)?;
+        let _ = run_command(parse(&["apply", &arch_proj_s, "--commands", &arch_cmds_s])?)?;
+        let _ = run_command(parse(&[
+            "export",
+            &arch_proj_s,
+            "--format",
+            "ifc",
+            "--out",
+            &arch_ifc_s,
+        ])?)?;
+
+        let struct_nodes = vec![Command::UpsertNode {
+            node: PigNode {
+                id: NodeId(1),
+                guid: ElementGuid::from_seed(b"cli-clash-struct-beam"),
+                name: "Struct Transfer Beam".to_owned(),
+                kind: NodeKind::SolidFeature,
+                inputs: Vec::new(),
+                anchors: Vec::new(),
+                payload: NodePayload::BoxSolid {
+                    origin: [2.0, -0.5, 2.2],
+                    size: [0.4, 2.0, 0.5],
+                },
+                content_hash: ContentHash::ZERO,
+            },
+        }];
+        std::fs::write(&struct_cmds, serde_json::to_string_pretty(&struct_nodes)?)?;
+        let _ = run_command(parse(&[
+            "apply",
+            &struct_proj_s,
+            "--commands",
+            &struct_cmds_s,
+        ])?)?;
+        let _ = run_command(parse(&[
+            "export",
+            &struct_proj_s,
+            "--format",
+            "ifc",
+            "--out",
+            &struct_ifc_s,
+        ])?)?;
+
+        let clash_cmd = parse(&[
+            "clash",
+            "--arch",
+            &arch_ifc_s,
+            "--struct",
+            &struct_ifc_s,
+            "--clearance",
+            "0.05",
+            "--bcf-out",
+            &bcf_out_s,
+            "--json",
+        ])?;
+        assert_eq!(
+            clash_cmd,
+            CliCommand::Clash {
+                arch_path: arch_ifc.clone(),
+                struct_path: struct_ifc.clone(),
+                mep_path: None,
+                clearance_m: 0.05,
+                bcf_out: Some(bcf_out.clone()),
+                json: true,
+            }
+        );
+
+        let out = run_command(clash_cmd)?;
+        assert_eq!(out.exit_code, ExitCode::Success.as_u8());
+        let val: Value = serde_json::from_str(&out.stdout)?;
+        assert_eq!(val["report"]["active_total"].as_u64(), Some(1));
+        assert_eq!(val["clashes"].as_array().map(Vec::len), Some(1));
+
+        let bcf_bytes = std::fs::read(&bcf_out)?;
+        assert!(bcf_bytes.starts_with(b"PK\x03\x04"));
+        let topics = aecr::coordination::import_bcf3_zip(&bcf_bytes)?;
+        assert_eq!(topics.len(), 1);
+        assert_eq!(topics[0].status, "Active");
+        assert!(topics[0].clash_point.is_some());
+
+        // Also check human-readable summary output without --json.
+        let human_out = run_command(parse(&[
+            "clash",
+            "--arch",
+            &arch_ifc_s,
+            "--struct",
+            &struct_ifc_s,
+        ])?)?;
+        assert_eq!(human_out.exit_code, ExitCode::Success.as_u8());
+        assert!(human_out.stdout.contains("Clash Coordination Summary"));
+        assert!(human_out.stdout.contains("CLASH-0001"));
         Ok(())
     }
 }

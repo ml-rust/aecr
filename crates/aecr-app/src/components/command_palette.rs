@@ -8,8 +8,8 @@ use crate::components::icons::{
     IconShield, IconSparkles, IconSun, IconTable, IconTerminal, IconUndo,
 };
 use crate::io::{
-    export_bbs_csv, export_boq_xlsx, export_dossier_pdf, export_saf_file, export_sld_svg_file,
-    export_to_temp_status,
+    export_bbs_csv, export_bcf3_file, export_boq_xlsx, export_dossier_pdf, export_saf_file,
+    export_sld_svg_file, export_to_temp_status,
 };
 use crate::state::{AppState, StudioView, ThemeMode};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
@@ -68,6 +68,7 @@ enum PaletteAction {
     ExportDossierPdf,
     ExportSafJson,
     ExportSldSvg,
+    ExportBcfZip,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -128,6 +129,14 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         shortcut: None,
         icon: PaletteIcon::GitBranch,
         action: PaletteAction::Navigate(StudioView::SyncCde),
+    },
+    PaletteEntry {
+        id: "nav-clash-coord",
+        category: PaletteCategory::Navigation,
+        label: "Clash & Linked Models",
+        shortcut: None,
+        icon: PaletteIcon::Compass,
+        action: PaletteAction::Navigate(StudioView::ClashCoord),
     },
     PaletteEntry {
         id: "act-undo",
@@ -216,6 +225,14 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         shortcut: None,
         icon: PaletteIcon::Shield,
         action: PaletteAction::ExportSldSvg,
+    },
+    PaletteEntry {
+        id: "eng-export-bcf-zip",
+        category: PaletteCategory::EngineeringAndExports,
+        label: "Export BCF 3.0 Issues (.bcfzip)",
+        shortcut: None,
+        icon: PaletteIcon::Compass,
+        action: PaletteAction::ExportBcfZip,
     },
 ];
 
@@ -482,6 +499,16 @@ fn execute_palette_action(app: &mut AppState, action: PaletteAction) {
                 export_sld_svg_file,
             );
         }
+        PaletteAction::ExportBcfZip => {
+            export_to_temp_status(
+                app,
+                "aecr_clashes",
+                "bcfzip",
+                "BCF 3.0 Issues",
+                "BCF",
+                export_bcf3_file,
+            );
+        }
     }
 }
 
@@ -505,8 +532,8 @@ mod tests {
     }
 
     #[test]
-    fn palette_entries_cover_all_seventeen_commands() {
-        assert_eq!(PALETTE_ENTRIES.len(), 17);
+    fn palette_entries_cover_all_nineteen_commands() {
+        assert_eq!(PALETTE_ENTRIES.len(), 19);
     }
 
     #[test]
@@ -547,6 +574,12 @@ mod tests {
                 .status_message
                 .starts_with("Exported Electrical SLD SVG")
         );
+
+        execute_palette_action(&mut state, PaletteAction::Navigate(StudioView::ClashCoord));
+        assert_eq!(state.studio_view, StudioView::ClashCoord);
+
+        execute_palette_action(&mut state, PaletteAction::ExportBcfZip);
+        assert!(state.status_message.starts_with("Exported BCF 3.0 Issues"));
         Ok(())
     }
 }

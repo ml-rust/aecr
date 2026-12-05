@@ -5,7 +5,8 @@ use aecr_sync::CdeState;
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{
-    IconCube, IconGitBranch, IconLayers, IconShield, IconSparkles, IconTable, IconTerminal,
+    IconCompass, IconCube, IconGitBranch, IconLayers, IconShield, IconSparkles, IconTable,
+    IconTerminal,
 };
 use crate::state::{AppState, StudioView, WorkspaceRole};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
@@ -16,7 +17,15 @@ pub fn Sidebar() -> Element {
     let mut state = use_context::<Signal<AppState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
 
-    let (active_view, active_role, audit_badge, pending_diffs, cde_state, node_count) = {
+    let (
+        active_view,
+        active_role,
+        audit_badge,
+        pending_diffs,
+        active_clashes,
+        cde_state,
+        node_count,
+    ) = {
         let app = state.read();
         let (_, fail, pending) = app.verification_summary();
         let diff_count = app
@@ -30,6 +39,7 @@ pub fn Sidebar() -> Element {
             app.workspace_role,
             fail + pending,
             diff_count,
+            app.active_clash_count(),
             app.cde.state(),
             app.bus.graph().nodes().len(),
         )
@@ -156,6 +166,17 @@ pub fn Sidebar() -> Element {
                             span { "Sync & CDE" }
                         }
                         span { class: "{cde_dot_class}" }
+                    }
+                    button {
+                        class: nav_item_class(active_view == StudioView::ClashCoord),
+                        onclick: move |_| select_view(StudioView::ClashCoord),
+                        span { class: "nav-item-main",
+                            IconCompass {}
+                            span { "Clash & Links" }
+                        }
+                        if active_clashes > 0 {
+                            span { class: "rail-badge badge-danger", "{active_clashes}" }
+                        }
                     }
                     button {
                         class: nav_item_class(active_view == StudioView::CommandLog),

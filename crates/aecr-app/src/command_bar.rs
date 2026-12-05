@@ -8,9 +8,9 @@ use aecr_sync::CdeState;
 use crate::ai_bridge::{list_mcp_tools, run_ai_boq_summary, run_ai_tool_call, run_ai_tool_json};
 use crate::error::AppError;
 use crate::io::{
-    SheetExportFormat, export_bbs_csv, export_boq_csv, export_boq_xlsx, export_dossier_pdf,
-    export_ifc_file, export_saf_file, export_sheet_file, export_sld_svg_file, import_ifc_file,
-    open_project_store, save_project_store,
+    SheetExportFormat, export_bbs_csv, export_bcf3_file, export_boq_csv, export_boq_xlsx,
+    export_dossier_pdf, export_ifc_file, export_saf_file, export_sheet_file, export_sld_svg_file,
+    import_ifc_file, open_project_store, save_project_store,
 };
 use crate::state::{AppState, WorkspaceRole};
 
@@ -25,7 +25,7 @@ ai-tools | ai-failing | ai-boq | ai-endpoint <url> [model] | ai <json> | \
 save <path> | open <path> | export-ifc <path> | import-ifc <path> | \
 export-svg <path> | export-pdf <path> | export-dxf <path> | export-boq <path> | \
 export-xlsx <path> | export-dossier <path> | export-bbs <path> | export-saf <path> | \
-export-sld <path>";
+export-sld <path> | clash-run | export-bcf <path>";
 
 /// Parsed workbench command emitted by [`parse_command_line`].
 #[derive(Debug, Clone, PartialEq)]
@@ -140,6 +140,10 @@ pub enum ParsedCommand {
     ExportSaf(PathBuf),
     /// Export the electrical distribution Single-Line Diagram as IEC 60617 SVG.
     ExportSld(PathBuf),
+    /// Run 3D multi-discipline clash detection and revision reconciliation.
+    ClashRun,
+    /// Export tracked clashes as a buildingSMART BCF 3.0 `.bcfzip` archive.
+    ExportBcf(PathBuf),
 }
 
 /// Parses a single Rhino-style command bar string into a [`ParsedCommand`].
@@ -368,6 +372,14 @@ pub fn parse_command_line(input: &str) -> Result<ParsedCommand, AppError> {
             let [path] = expect_args(verb, args)?;
             Ok(ParsedCommand::ExportSld(PathBuf::from(path)))
         }
+        "clash-run" => {
+            expect_args::<0>(verb, args)?;
+            Ok(ParsedCommand::ClashRun)
+        }
+        "export-bcf" => {
+            let [path] = expect_args(verb, args)?;
+            Ok(ParsedCommand::ExportBcf(PathBuf::from(path)))
+        }
         other => Err(AppError::InvalidInput(format!(
             "unknown command '{other}'; type 'help' for available commands"
         ))),
@@ -566,6 +578,17 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
                 path.display()
             )
         }
+        ParsedCommand::ClashRun => {
+            let _ = state.run_clash_detection();
+            state.status_message.clone()
+        }
+        ParsedCommand::ExportBcf(path) => {
+            let bytes = export_bcf3_file(state, &path)?;
+            format!(
+                "Exported BCF 3.0 archive ({bytes} bytes) to {}",
+                path.display()
+            )
+        }
     };
     state.status_message = msg.clone();
     Ok(msg)
@@ -754,6 +777,11 @@ mod tests {
             parse_command_line("export-sld pavilion.svg")?,
             ParsedCommand::ExportSld(PathBuf::from("pavilion.svg"))
         );
+        assert_eq!(parse_command_line("clash-run")?, ParsedCommand::ClashRun);
+        assert_eq!(
+            parse_command_line("export-bcf issues.bcfzip")?,
+            ParsedCommand::ExportBcf(PathBuf::from("issues.bcfzip"))
+        );
         assert!(parse_command_line("unknown-verb").is_err());
         assert!(parse_command_line("level \"unterminated").is_err());
         Ok(())
@@ -806,6 +834,7 @@ mod tests {
         let bbs_path = temp_path("cmd_out", "bbs.csv");
         let saf_path = temp_path("cmd_out", "saf.json");
         let sld_path = temp_path("cmd_out", "sld.svg");
+        let bcf_path = temp_path("cmd_out", "bcfzip");
 
         let _ = execute_command_line(&mut state, &format!("save \"{}\"", store_path.display()))?;
         let _ = execute_command_line(
@@ -850,6 +879,17 @@ mod tests {
         )?;
         assert!(sld_msg.contains("IEC 60617 SLD SVG"));
 
+        let clash_msg = execute_command_line(&mut state, "clash-run")?;
+        assert!(clash_msg.contains("Clash check rev"));
+
+        let bcf_msg = execute_command_line(
+            &mut state,
+            &format!("export-bcf \"{}\"", bcf_path.display()),
+        )?;
+        assert!(bcf_msg.contains("BCF 3.0 archive"));
+        let bcf_bytes = std::fs::read(&bcf_path)?;
+        assert!(bcf_bytes.starts_with(b"PK\x03\x04"));
+
         let saved_hash = state.bus.graph().root_hash();
         let _ = execute_command_line(&mut state, &format!("open \"{}\"", store_path.display()))?;
         assert_eq!(state.bus.graph().root_hash(), saved_hash);
@@ -872,6 +912,7 @@ mod tests {
             bbs_path,
             saf_path,
             sld_path,
+            bcf_path,
         ] {
             let _ = std::fs::remove_file(p);
         }

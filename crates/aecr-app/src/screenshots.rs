@@ -37,8 +37,8 @@ pub struct ScreenshotSpec {
     pub open_command_palette: bool,
 }
 
-/// Returns the default matrix of 7 `AECR Studio` presets across both `Dark` and `Light`
-/// themes at `1440 x 900` (14 PNGs total).
+/// Returns the default matrix of 8 `AECR Studio` presets across both `Dark` and `Light`
+/// themes at `1440 x 900` (16 PNGs total).
 #[must_use]
 pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
     const VIEWS: &[(&str, StudioView, bool)] = &[
@@ -48,6 +48,7 @@ pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
         ("studio-code-audit", StudioView::CodeAudit, false),
         ("studio-ai-diff", StudioView::AiDiff, false),
         ("studio-sync-cde", StudioView::SyncCde, false),
+        ("studio-clash-coord", StudioView::ClashCoord, false),
         ("studio-command-palette", StudioView::Model3D, true),
     ];
 
@@ -200,18 +201,23 @@ mod tests {
     use crate::state::{StudioView, ThemeMode};
 
     #[test]
-    fn default_studio_shots_covers_seven_views_in_both_themes() {
+    fn default_studio_shots_covers_eight_views_in_both_themes() {
         let shots = default_studio_shots();
-        assert_eq!(shots.len(), 14);
+        assert_eq!(shots.len(), 16);
         let dark_count = shots.iter().filter(|s| s.theme == ThemeMode::Dark).count();
         let light_count = shots.iter().filter(|s| s.theme == ThemeMode::Light).count();
-        assert_eq!(dark_count, 7);
-        assert_eq!(light_count, 7);
+        assert_eq!(dark_count, 8);
+        assert_eq!(light_count, 8);
         let palette_shots = shots
             .iter()
             .filter(|s| s.slug == "studio-command-palette" && s.open_command_palette)
             .count();
         assert_eq!(palette_shots, 2);
+        let clash_shots = shots
+            .iter()
+            .filter(|s| s.slug == "studio-clash-coord" && s.view == StudioView::ClashCoord)
+            .count();
+        assert_eq!(clash_shots, 2);
     }
 
     #[test]

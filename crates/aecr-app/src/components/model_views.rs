@@ -4,6 +4,7 @@
 use std::f64::consts::{PI, TAU};
 use std::fmt::Write as _;
 
+use aecr::coordination::{ClashKind, ClashStatus, DisciplineTag};
 use aecr_ai::DiffReviewStatus;
 use aecr_cost::format_minor_units;
 use aecr_draw::dossier::BeamDiagramSeries;
@@ -18,8 +19,8 @@ use crate::components::cde_panel::CdePanel;
 use crate::components::icons::{IconPlay, IconRedo, IconUndo};
 use crate::components::viewport::Viewport;
 use crate::io::{
-    SheetExportFormat, compile_pavilion_bbs, export_bbs_csv, export_boq_csv, export_boq_xlsx,
-    export_dossier_pdf, export_saf_file, export_sheet_file, export_sld_svg_file,
+    SheetExportFormat, compile_pavilion_bbs, export_bbs_csv, export_bcf3_file, export_boq_csv,
+    export_boq_xlsx, export_dossier_pdf, export_saf_file, export_sheet_file, export_sld_svg_file,
     export_to_temp_status, pavilion_duct_summary,
 };
 use crate::state::AppState;
@@ -855,6 +856,261 @@ pub fn SyncCdeView() -> Element {
                 }
                 div { class: "card-scroll",
                     CdePanel {}
+                }
+            }
+        }
+    }
+}
+
+/// Full-canvas multi-discipline Linked Models, 3D Clash Matrix, issue decisions, and BCF 3.0 export.
+#[component]
+pub fn ClashCoordView() -> Element {
+    let mut state = use_context::<Signal<AppState>>();
+    let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+
+    let (links, clashes, active_n, reviewed_n, approved_n, resolved_n) = {
+        let app = state.read();
+        let all = app.clash_session.clashes();
+        let mut active = 0_usize;
+        let mut reviewed = 0_usize;
+        let mut approved = 0_usize;
+        let mut resolved = 0_usize;
+        for c in all {
+            match c.status {
+                ClashStatus::Active => active += 1,
+                ClashStatus::Reviewed => reviewed += 1,
+                ClashStatus::Approved => approved += 1,
+                ClashStatus::Resolved => resolved += 1,
+            }
+        }
+        (
+            app.linked_models.clone(),
+            all.to_vec(),
+            active,
+            reviewed,
+            approved,
+            resolved,
+        )
+    };
+
+    let link_count = links.len();
+    let total_clashes = clashes.len();
+
+    rsx! {
+        div { class: "studio-view-canvas",
+            div { class: "view-header-bar",
+                div { class: "view-title-block",
+                    h2 { class: "view-title", "Clash & Linked Models" }
+                    span { class: "view-subtitle tabular-nums",
+                        "Federated 3D sweep-and-prune coordination · {link_count} linked model(s) · {total_clashes} tracked clash(es)"
+                    }
+                }
+                div { class: "view-actions",
+                    button {
+                        class: "btn",
+                        onclick: move |_| {
+                            export_to_temp(
+                                state,
+                                "aecr_clashes",
+                                "bcfzip",
+                                "BCF 3.0 Issues",
+                                "BCF 3.0",
+                                export_bcf3_file,
+                            );
+                        },
+                        "Export BCF 3.0"
+                    }
+                    button {
+                        class: "btn-primary-pill",
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            let _ = app.run_clash_detection();
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        IconPlay {}
+                        span { "Run Clash Check" }
+                    }
+                }
+            }
+
+            div { class: "kpi-grid kpi-grid-4",
+                div { class: "kpi-card",
+                    span { class: "kpi-label", "Active Clashes" }
+                    span { class: "kpi-value kpi-value-danger tabular-nums", "{active_n}" }
+                    span { class: "kpi-meta", "Unresolved interferences" }
+                }
+                div { class: "kpi-card",
+                    span { class: "kpi-label", "Reviewed" }
+                    span { class: "kpi-value kpi-value-warning tabular-nums", "{reviewed_n}" }
+                    span { class: "kpi-meta", "Queued for design fix" }
+                }
+                div { class: "kpi-card",
+                    span { class: "kpi-label", "Approved" }
+                    span { class: "kpi-value kpi-value-accent tabular-nums", "{approved_n}" }
+                    span { class: "kpi-meta", "Accepted / sleeved" }
+                }
+                div { class: "kpi-card",
+                    span { class: "kpi-label", "Resolved" }
+                    span { class: "kpi-value kpi-value-success tabular-nums", "{resolved_n}" }
+                    span { class: "kpi-meta", "Cleared in latest rev" }
+                }
+            }
+
+            div { class: "studio-card",
+                div { class: "card-header",
+                    span { class: "card-title", "Linked Discipline Models" }
+                    span { class: "pill-badge badge-muted tabular-nums", "{link_count} federated" }
+                }
+                div { class: "card-body",
+                    table { class: "studio-table",
+                        thead {
+                            tr {
+                                th { "Link ID" }
+                                th { "Model Name" }
+                                th { "Discipline" }
+                                th { class: "num-col", "Revision" }
+                                th { class: "num-col", "Elements" }
+                                th { "CRS / Shared Coords" }
+                            }
+                        }
+                        tbody {
+                            for link in links {
+                                {
+                                    let disc_badge = match link.discipline {
+                                        DisciplineTag::Architecture => "badge-accent",
+                                        DisciplineTag::Structure => "badge-warning",
+                                        DisciplineTag::Mechanical
+                                        | DisciplineTag::Electrical
+                                        | DisciplineTag::Plumbing
+                                        | DisciplineTag::Fire => "badge-success",
+                                        DisciplineTag::Civil | DisciplineTag::Other(_) => {
+                                            "badge-muted"
+                                        }
+                                    };
+                                    let coords = link.shared_coords;
+                                    let crs_tag = coords
+                                        .crs_epsg
+                                        .map_or_else(|| "Project Local".to_owned(), |code| format!("EPSG:{code}"));
+                                    let [se, sn, sz] = coords.survey_point_m;
+                                    let crs_label = format!(
+                                        "{crs_tag} · E {se:.1}, N {sn:.1}, Z {sz:.1} m"
+                                    );
+                                    rsx! {
+                                        tr { key: "{link.id}",
+                                            td { class: "field-value-mono", "{link.id}" }
+                                            td { "{link.name}" }
+                                            td { span { class: "pill-badge {disc_badge}", "{link.discipline}" } }
+                                            td { class: "num-col tabular-nums", "Rev {link.revision}" }
+                                            td { class: "num-col tabular-nums", "{link.elements.len()}" }
+                                            td { class: "field-value-mono tabular-nums", "{crs_label}" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            div { class: "studio-card table-card",
+                div { class: "card-header",
+                    span { class: "card-title", "Clash Matrix & Issue Decisions" }
+                    span { class: "pill-badge badge-muted tabular-nums", "{total_clashes} records" }
+                }
+                div { class: "card-scroll",
+                    if clashes.is_empty() {
+                        div { class: "empty-hint", "No spatial clashes detected across linked models." }
+                    } else {
+                        table { class: "studio-table",
+                            thead {
+                                tr {
+                                    th { "Clash ID" }
+                                    th { "Rule" }
+                                    th { "Kind / Penetration" }
+                                    th { "Clash Point (m)" }
+                                    th { "Status" }
+                                    th { "Decisions" }
+                                }
+                            }
+                            tbody {
+                                for rec in clashes {
+                                    {
+                                        let kind_label = match rec.kind {
+                                            ClashKind::Hard { penetration_m } => {
+                                                format!("Hard · {penetration_m:.3} m")
+                                            }
+                                            ClashKind::Clearance {
+                                                distance_m,
+                                                required_clearance_m,
+                                            } => {
+                                                format!(
+                                                    "Clearance · {distance_m:.3} < {required_clearance_m:.3} m"
+                                                )
+                                            }
+                                            ClashKind::Duplicate => "Duplicate".to_owned(),
+                                        };
+                                        let status_badge = match rec.status {
+                                            ClashStatus::Active => "badge-danger",
+                                            ClashStatus::Reviewed => "badge-warning",
+                                            ClashStatus::Approved => "badge-accent",
+                                            ClashStatus::Resolved => "badge-success",
+                                        };
+                                        let [cx, cy, cz] = rec.clash_point;
+                                        let point_label = format!("({cx:.2}, {cy:.2}, {cz:.2})");
+                                        let id_review = rec.id.clone();
+                                        let id_approve = rec.id.clone();
+                                        let is_reviewed = rec.status == ClashStatus::Reviewed;
+                                        let is_approved = rec.status == ClashStatus::Approved;
+                                        rsx! {
+                                            tr { key: "{rec.id}",
+                                                td { class: "field-value-mono", "{rec.id}" }
+                                                td { "{rec.rule_name}" }
+                                                td { class: "tabular-nums", "{kind_label}" }
+                                                td { class: "field-value-mono tabular-nums", "{point_label}" }
+                                                td { span { class: "pill-badge {status_badge}", "{rec.status}" } }
+                                                td {
+                                                    div { class: "view-actions",
+                                                        button {
+                                                            class: "btn",
+                                                            disabled: is_reviewed,
+                                                            onclick: move |_| {
+                                                                let mut app = state.write();
+                                                                if let Err(err) = app.set_clash_decision(
+                                                                    &id_review,
+                                                                    ClashStatus::Reviewed,
+                                                                    Some("Queued for coordination fix".to_owned()),
+                                                                ) {
+                                                                    app.status_message = format!("Clash decision error: {err}");
+                                                                }
+                                                                sync_bridge(&bridge.read(), &app);
+                                                            },
+                                                            "Review"
+                                                        }
+                                                        button {
+                                                            class: "btn btn-accept",
+                                                            disabled: is_approved,
+                                                            onclick: move |_| {
+                                                                let mut app = state.write();
+                                                                if let Err(err) = app.set_clash_decision(
+                                                                    &id_approve,
+                                                                    ClashStatus::Approved,
+                                                                    Some("Approved penetration / sleeve".to_owned()),
+                                                                ) {
+                                                                    app.status_message = format!("Clash decision error: {err}");
+                                                                }
+                                                                sync_bridge(&bridge.read(), &app);
+                                                            },
+                                                            "Approve"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

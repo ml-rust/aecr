@@ -12,7 +12,8 @@ use crate::components::command_palette::CommandPalette;
 use crate::components::header::Header;
 use crate::components::inspector::Inspector;
 use crate::components::model_views::{
-    AiDiffView, CodeAuditView, CommandLogView, CostBoq5DView, PlanSheet2DView, SyncCdeView,
+    AiDiffView, ClashCoordView, CodeAuditView, CommandLogView, CostBoq5DView, PlanSheet2DView,
+    SyncCdeView,
 };
 use crate::components::project_tree::ProjectTree;
 use crate::components::sidebar::Sidebar;
@@ -130,6 +131,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                         StudioView::CodeAudit => rsx! { CodeAuditView {} },
                         StudioView::AiDiff => rsx! { AiDiffView {} },
                         StudioView::SyncCde => rsx! { SyncCdeView {} },
+                        StudioView::ClashCoord => rsx! { ClashCoordView {} },
                         StudioView::CommandLog => rsx! { CommandLogView {} },
                     }
                 }
