@@ -824,6 +824,7 @@ enum StoredSurfaceKind {
     Cone,
     Sphere,
     Torus,
+    Nurbs,
 }
 
 impl From<SurfaceKindRef> for StoredSurfaceKind {
@@ -834,6 +835,7 @@ impl From<SurfaceKindRef> for StoredSurfaceKind {
             SurfaceKindRef::Cone => Self::Cone,
             SurfaceKindRef::Sphere => Self::Sphere,
             SurfaceKindRef::Torus => Self::Torus,
+            SurfaceKindRef::Nurbs => Self::Nurbs,
         }
     }
 }
@@ -846,6 +848,7 @@ impl From<StoredSurfaceKind> for SurfaceKindRef {
             StoredSurfaceKind::Cone => Self::Cone,
             StoredSurfaceKind::Sphere => Self::Sphere,
             StoredSurfaceKind::Torus => Self::Torus,
+            StoredSurfaceKind::Nurbs => Self::Nurbs,
         }
     }
 }

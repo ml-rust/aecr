@@ -200,22 +200,28 @@ pub fn make_prism_at(
         let tp0 = vertex_point(model, top_v[i])?;
         let tp1 = vertex_point(model, top_v[next])?;
 
+        let b_dir = sub3(bp1, bp0);
+        let t_dir = sub3(tp1, tp0);
+        let s_dir = sub3(tp0, bp0);
         bot_e.push(model.edges.insert(Edge {
             start: bot_v[i],
             end: bot_v[next],
-            curve: Curve::line(bp0, sub3(bp1, bp0))?,
+            curve: Curve::line(bp0, b_dir)?,
+            t_range: (0.0, vec3_len(b_dir)),
             radial_head: None,
         }));
         top_e.push(model.edges.insert(Edge {
             start: top_v[i],
             end: top_v[next],
-            curve: Curve::line(tp0, sub3(tp1, tp0))?,
+            curve: Curve::line(tp0, t_dir)?,
+            t_range: (0.0, vec3_len(t_dir)),
             radial_head: None,
         }));
         side_e.push(model.edges.insert(Edge {
             start: bot_v[i],
             end: top_v[i],
-            curve: Curve::line(bp0, sub3(tp0, bp0))?,
+            curve: Curve::line(bp0, s_dir)?,
+            t_range: (0.0, vec3_len(s_dir)),
             radial_head: None,
         }));
     }
@@ -400,10 +406,12 @@ pub fn make_planar_polyhedron(
                 })?;
                 let pa = vertex_point(model, va)?;
                 let pb = vertex_point(model, vb)?;
+                let dir = sub3(pb, pa);
                 let created = model.edges.insert(Edge {
                     start: va,
                     end: vb,
-                    curve: Curve::line(pa, sub3(pb, pa))?,
+                    curve: Curve::line(pa, dir)?,
+                    t_range: (0.0, vec3_len(dir)),
                     radial_head: None,
                 });
                 edge_map.insert(key, created);
@@ -580,6 +588,7 @@ fn insert_planar_face(
             edge,
             face_loop: ph.loop_id,
             sense,
+            pcurve: None,
             next: ph.coedge,
             prev: ph.coedge,
             radial_next: ph.coedge,
@@ -642,6 +651,11 @@ fn find_ccw_triangle_2d(pts: &[ExactPoint2]) -> Option<(usize, usize, usize)> {
 #[inline]
 fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn vec3_len(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
 }
 
 #[inline]

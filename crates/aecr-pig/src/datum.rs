@@ -64,6 +64,8 @@ pub enum SurfaceKindRef {
     Sphere,
     /// Toroidal surface.
     Torus,
+    /// Rational B-spline (NURBS) surface.
+    Nurbs,
 }
 
 impl From<SurfaceKind> for SurfaceKindRef {
@@ -75,6 +77,7 @@ impl From<SurfaceKind> for SurfaceKindRef {
             SurfaceKind::Cone => Self::Cone,
             SurfaceKind::Sphere => Self::Sphere,
             SurfaceKind::Torus => Self::Torus,
+            SurfaceKind::Nurbs => Self::Nurbs,
         }
     }
 }
@@ -88,6 +91,7 @@ impl From<SurfaceKindRef> for SurfaceKind {
             SurfaceKindRef::Cone => Self::Cone,
             SurfaceKindRef::Sphere => Self::Sphere,
             SurfaceKindRef::Torus => Self::Torus,
+            SurfaceKindRef::Nurbs => Self::Nurbs,
         }
     }
 }
@@ -351,6 +355,17 @@ fn model_face_signature(model: &BrepModel, face_id: FaceId) -> Option<FaceSignat
             centroid: *center,
             area: 4.0 * PI * PI * *major_radius * *minor_radius,
         }),
+        Surface::Nurbs(ns) => {
+            let (u0, u1) = ns.domain_u();
+            let (v0, v1) = ns.domain_v();
+            let centroid = ns.eval(0.5 * (u0 + u1), 0.5 * (v0 + v1)).ok()?;
+            Some(FaceSignatureRef {
+                kind,
+                normal,
+                centroid,
+                area: 0.0,
+            })
+        }
     }
 }
 
@@ -360,15 +375,15 @@ fn single_curve_center_and_area(
 ) -> Option<Option<([f64; 3], f64)>> {
     let ce = model.coedges.get(ce_id)?;
     let edge = model.edges.get(ce.edge)?;
-    let res = match edge.curve {
-        Curve::Circle { center, radius, .. } => Some((center, PI * radius * radius)),
+    let res = match &edge.curve {
+        Curve::Circle { center, radius, .. } => Some((*center, PI * *radius * *radius)),
         Curve::Ellipse {
             center,
             major_radius,
             minor_radius,
             ..
-        } => Some((center, PI * major_radius * minor_radius)),
-        Curve::Line { .. } => None,
+        } => Some((*center, PI * *major_radius * *minor_radius)),
+        Curve::Line { .. } | Curve::Nurbs(_) => None,
     };
     Some(res)
 }

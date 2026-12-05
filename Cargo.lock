@@ -15,6 +15,11 @@ dependencies = [
  "aecr-pig",
  "aecr-sync",
  "aecr-view",
+ "cadr",
+ "ifcr",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -362,9 +367,9 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cadr"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be341da12f03ec999e4dce53e802bca0264849ddba7046c7d8c4129a43e33d9e"
+checksum = "175ffbafa7e93fd5ae7a295b043119a75f9e7051e6a66d81cab6b2491138a6ca"
 dependencies = [
  "cadr-brep",
  "cadr-constraints",
@@ -375,19 +380,20 @@ dependencies = [
 
 [[package]]
 name = "cadr-brep"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e5adf23fb1768e389ec88016383bc0be7c5977f654d58bf4caead2d315511b6"
+checksum = "92dc15c8ba6b1e0cbc95e546dbb8fad8b39ad79bc459bd0d482f029c1916bee8"
 dependencies = [
+ "cadr-nurbs",
  "cadr-predicates",
  "thiserror",
 ]
 
 [[package]]
 name = "cadr-constraints"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b0c50c91de07899980e774da9a7136a49a631d5d3111e71c2604310afa9eaf3"
+checksum = "ee820bd3b21e06906398fd482e34a2b7d43525a08600c4a31dd772795fbcaeb9"
 dependencies = [
  "numr",
  "thiserror",
@@ -395,9 +401,9 @@ dependencies = [
 
 [[package]]
 name = "cadr-hlr"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bb50edc71ee90a4a083533955c072f7307dbcb4e3c1e2c7afcad5fb4e578d74"
+checksum = "1d4b04903327f6dc8e1bd5dd57fe26ccdcab53e5b911caaee6461bcdc4162a5c"
 dependencies = [
  "cadr-brep",
  "cadr-predicates",
@@ -406,9 +412,9 @@ dependencies = [
 
 [[package]]
 name = "cadr-nurbs"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dcd919251452cb458a361469198db180a2ea43c0b7853912daf02068394193d5"
+checksum = "14e8c1fc7c9261e6e0904705e8a63a59564b1b8bb20c5e903cb07d57d2dcfeca"
 dependencies = [
  "numr",
  "thiserror",
@@ -416,9 +422,9 @@ dependencies = [
 
 [[package]]
 name = "cadr-predicates"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e19759ae475a7312a17cbbc4c4ec156815809c97e93645ae9f32ffcf9f528338"
+checksum = "4721cd98089fc72d5197840ba0aee3360e95fcf15055f081433d54ebcd0f141b"
 dependencies = [
  "thiserror",
 ]
@@ -1110,9 +1116,9 @@ dependencies = [
 
 [[package]]
 name = "ifcr"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9fcc2f1b2e16112eadaadbeece347974e4dcef6c65bb49a579180810083909e8"
+checksum = "3a6976533931d10bba4631e7938500445afa5cc42e1ae9f2be304bca496b5fac"
 dependencies = [
  "ifcr-geom",
  "ifcr-ids",
@@ -1122,9 +1128,9 @@ dependencies = [
 
 [[package]]
 name = "ifcr-geom"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a19dc754e6ce26923fc4279b0703c53a5d4fed134cf593335330bbaa97bd84a"
+checksum = "846c416f182820cc1b393b094422a93bc18832e8d1753d22749b9da05cfc0f14"
 dependencies = [
  "ifcr-schema",
  "ifcr-step",
@@ -1135,9 +1141,9 @@ dependencies = [
 
 [[package]]
 name = "ifcr-ids"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "609f0c101314deec534ad5ab433e0e57d7f95502aacfe20943629c6b76122f7e"
+checksum = "9af2c6e09f17b0b3ff75ad64768edc9175e0e8b23821a7946489397cc676ae86"
 dependencies = [
  "ifcr-schema",
  "ifcr-step",
@@ -1146,9 +1152,9 @@ dependencies = [
 
 [[package]]
 name = "ifcr-schema"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85ba158f780919cb2ae7392d0a91273eb67944266f5ae9dced777846b5af3836"
+checksum = "c4d692f541f64cc1ead056d2a875ad678707fe3b03084b05645e5e62bf2450dc"
 dependencies = [
  "ifcr-step",
  "thiserror",
@@ -1156,9 +1162,9 @@ dependencies = [
 
 [[package]]
 name = "ifcr-step"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b420a7c761dfaa37fa32ae0f5435be398f9fec3f592048b259a7c9dbf8a399e"
+checksum = "1d10913dc48039e8ccb67e73ba8b9dc14adb0fb75aee470e3ecb91e5aa00cbba"
 dependencies = [
  "rayon",
  "thiserror",

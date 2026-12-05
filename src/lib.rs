@@ -1,5 +1,7 @@
 //! Unified pure-Rust open-source AEC/BIM platform facade.
 
+pub mod ifc;
+
 pub use aecr_ai as ai;
 pub use aecr_arch as arch;
 pub use aecr_civil as civil;
@@ -9,3 +11,7 @@ pub use aecr_draw as draw;
 pub use aecr_pig as pig;
 pub use aecr_sync as sync;
 pub use aecr_view as view;
+pub use ifc::{
+    AecrIfcError, IfcExportConfig, IfcImportConfig, IfcImportReport, export_pig_to_ifc,
+    import_ifc_bytes, import_ifc_into_bus, write_pig_to_ifc,
+};

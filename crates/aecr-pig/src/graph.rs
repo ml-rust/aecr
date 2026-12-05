@@ -689,6 +689,7 @@ const fn surface_kind_tag(kind: SurfaceKindRef) -> u8 {
         SurfaceKindRef::Cone => 2,
         SurfaceKindRef::Sphere => 3,
         SurfaceKindRef::Torus => 4,
+        SurfaceKindRef::Nurbs => 5,
     }
 }
 
