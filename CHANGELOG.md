@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0
+
+- `aecr-pig`: add canonical BIM context (`bim_context`: phases, design options, named worksets, shared coordinates), ACID `v1 -> v2` store schema migration, and `DRAFT_WAL` crash-recovery journal (`recover_on_startup`, `write_in_flight_draft`, `clear_in_flight_draft`).
+- `aecr-sync`: add workset borrow request queue (`BorrowRequest`, `request_borrow`, `grant_request`, `admin_force_relinquish`).
+- `aecr`: add `aecr::coordination` multi-discipline linked models (`LinkedModel`), shared-coordinates reload with ambiguous-ID geometric fallback, stateful 3D hard/clearance clash detection (`ClashSession`), and pure-Rust BCF 3.0 `.bcfzip` export/import.
+- `aecr-cli`: add `clash` subcommand with `--clearance-m` and `--bcf-out`.
+- `aecr-app`: add `Clash & Links` Studio view, live open-session Studio MCP JSON-RPC 2.0 `axum` server (`live_mcp`), `mcp-tools` command, and startup crash-recovery + autosave draft I/O.
+
 ## 0.4.0
 
 - `workspace`: upgrade `femr`, `electr`, and `mepr` dependencies to `0.2`.
