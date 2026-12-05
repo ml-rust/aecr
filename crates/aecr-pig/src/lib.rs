@@ -36,7 +36,10 @@ pub use physics::{
     verify_snapshot_tier2, verify_snapshot_tier2_cpu, verify_structural,
 };
 #[cfg(feature = "store")]
-pub use store::{CompactionPolicy, EDGE_ANCHOR, EDGE_INPUT, EDGE_PLACEMENT_PARENT, PigStore};
+pub use store::{
+    CURRENT_SCHEMA_VERSION, CompactionPolicy, EDGE_ANCHOR, EDGE_INPUT, EDGE_PLACEMENT_PARENT,
+    InFlightDraft, MIN_SUPPORTED_SCHEMA_VERSION, MigrationReport, PigStore, StartupRecoveryReport,
+};
 pub use verify::{
     CheckKind, Diagnostic, DiagnosticSeverity, VerificationPipeline, VerificationRecord,
     VerificationState, VerificationTier, WaiverRecord,

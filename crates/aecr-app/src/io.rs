@@ -20,7 +20,7 @@ use aecr_draw::{
     DimensionChain, DimensionTick, DrawingLayer, DrawingScale, DrawingSheet, EvaluatedSheet,
     HatchPattern, PaperOrientation, PaperSize, SheetFormat, SheetViewport, TitleBlockSpec,
 };
-use aecr_pig::store::PigStore;
+use aecr_pig::store::{InFlightDraft, PigStore, StartupRecoveryReport};
 use aecr_pig::{ActorId, NodePayload, VerificationState};
 use cadr::brep::BrepModel;
 use cadr::hlr::{HlrConfig, SectionPlane, SectionVolume, ViewProjection};
@@ -54,16 +54,40 @@ impl SheetExportFormat {
 }
 
 /// Persists the complete [`AppState`] graph and [`aecr_pig::CommandBus`] history into an ACID
-/// `redb` + `rkyv` `.aecr` project store at `path`.
+/// `redb` + `rkyv` `.aecr` project store at `path`, clearing any prior in-flight draft WAL.
 pub fn save_project_store(state: &AppState, path: &Path) -> Result<(), AppError> {
     let store = PigStore::open(path)?;
     store.save_full(&state.bus)?;
+    store.clear_in_flight_draft()?;
     Ok(())
 }
 
-/// Opens an `.aecr` project store at `path`, verifies Merkle integrity, restores the full
-/// [`aecr_pig::PigGraph`] and [`aecr_pig::CommandBus`] history, and rebuilds CPU BVH and BOQ.
-pub fn open_project_store(path: &Path) -> Result<AppState, AppError> {
+/// Writes an in-flight autosave draft payload to the `DRAFT_WAL` table of the `.aecr` project
+/// store at `path` without modifying acknowledged commit history.
+pub fn autosave_project_draft(
+    state: &AppState,
+    path: &Path,
+    payload_json: &str,
+) -> Result<InFlightDraft, AppError> {
+    let store = PigStore::open(path)?;
+    let graph = state.bus.graph();
+    let saved_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let draft = InFlightDraft {
+        base_revision: graph.revision().get(),
+        base_root_hash: graph.root_hash().0,
+        saved_at_ms,
+        payload_json: payload_json.to_owned(),
+    };
+    store.write_in_flight_draft(&draft)?;
+    Ok(draft)
+}
+
+/// Opens an `.aecr` project store at `path`, executes schema migration and crash recovery,
+/// verifies Merkle integrity, and returns both the restored [`AppState`] and
+/// [`StartupRecoveryReport`].
+pub fn recover_project_store(path: &Path) -> Result<(AppState, StartupRecoveryReport), AppError> {
     if !path.exists() {
         return Err(AppError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -71,9 +95,37 @@ pub fn open_project_store(path: &Path) -> Result<AppState, AppError> {
         )));
     }
     let store = PigStore::open(path)?;
-    store.verify_integrity()?;
-    let bus = store.load_bus()?;
-    AppState::from_bus(bus, format!("Opened {}", path.display()))
+    let report = store.recover_on_startup()?;
+    let mut notes = Vec::new();
+    if report.migration.migrated {
+        notes.push(format!(
+            "migrated v{}->v{}",
+            report.migration.from_version, report.migration.to_version
+        ));
+    }
+    if report.in_flight_draft.is_some() {
+        let status = if report.draft_matches_head {
+            "in-flight draft ready"
+        } else {
+            "stale in-flight draft"
+        };
+        notes.push(status.to_owned());
+    }
+    let status_message = if notes.is_empty() {
+        format!("Opened {}", path.display())
+    } else {
+        format!("Opened {} ({})", path.display(), notes.join(", "))
+    };
+    let mut state = AppState::from_bus(report.bus.clone(), status_message.clone())?;
+    state.status_message = status_message;
+    Ok((state, report))
+}
+
+/// Opens an `.aecr` project store at `path`, verifies Merkle integrity, restores the full
+/// [`aecr_pig::PigGraph`] and [`aecr_pig::CommandBus`] history, and rebuilds CPU BVH and BOQ.
+pub fn open_project_store(path: &Path) -> Result<AppState, AppError> {
+    let (state, _report) = recover_project_store(path)?;
+    Ok(state)
 }
 
 /// Exports the active [`AppState`] graph snapshot as IFC4.3 ADD2 STEP Part 21 to `path`,
@@ -722,10 +774,10 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        SheetExportFormat, compile_pavilion_bbs, export_bbs_csv, export_bcf3_file, export_boq_csv,
-        export_boq_xlsx, export_dossier_pdf, export_epanet_file, export_ifc_file, export_saf_file,
-        export_sheet_file, export_sld_svg_file, import_ifc_file, open_project_store,
-        pavilion_duct_summary, save_project_store,
+        SheetExportFormat, autosave_project_draft, compile_pavilion_bbs, export_bbs_csv,
+        export_bcf3_file, export_boq_csv, export_boq_xlsx, export_dossier_pdf, export_epanet_file,
+        export_ifc_file, export_saf_file, export_sheet_file, export_sld_svg_file, import_ifc_file,
+        open_project_store, pavilion_duct_summary, recover_project_store, save_project_store,
     };
     use crate::error::AppError;
     use crate::state::AppState;
@@ -913,6 +965,35 @@ mod tests {
         let topics = aecr::coordination::import_bcf3_zip(&bytes)?;
         assert_eq!(topics.len(), state.clash_session.clashes().len());
         assert_eq!(topics.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn autosave_draft_survives_reopen_and_clears_on_save() -> Result<(), AppError> {
+        let state = AppState::with_demo_scene()?;
+        let store_path = temp_file("autosave_recovery", "aecr");
+
+        save_project_store(&state, &store_path)?;
+        let expected_hash = state.bus.graph().root_hash();
+
+        let draft = autosave_project_draft(
+            &state,
+            &store_path,
+            r#"{"pending_command":"wall W-99 0,0 4,0 3.2"}"#,
+        )?;
+        assert_eq!(draft.base_root_hash, expected_hash.0);
+
+        let (recovered, report) = recover_project_store(&store_path)?;
+        assert_eq!(recovered.bus.graph().root_hash(), expected_hash);
+        assert!(report.draft_matches_head);
+        assert!(report.in_flight_draft.is_some());
+        assert!(recovered.status_message.contains("in-flight draft ready"));
+
+        save_project_store(&recovered, &store_path)?;
+        let (_clean, clean_report) = recover_project_store(&store_path)?;
+        assert!(clean_report.in_flight_draft.is_none());
+
+        let _ = std::fs::remove_file(&store_path);
         Ok(())
     }
 }

@@ -12,6 +12,7 @@ use crate::io::{
     export_dossier_pdf, export_ifc_file, export_saf_file, export_sheet_file, export_sld_svg_file,
     import_ifc_file, open_project_store, save_project_store,
 };
+use crate::live_mcp::live_studio_mcp_tools;
 use crate::state::{AppState, WorkspaceRole};
 
 const DEFAULT_WALL_THICKNESS_M: f64 = 0.2;
@@ -21,7 +22,7 @@ role <arch|struct|civil|mep|qs|codes> | level <name> <elev_m> | \
 box <name> <x,y,z> <dx,dy,dz> | cyl <name> <x,y,z> <r> <h> | \
 wall <name> <x0,y0> <x1,y1> <h> [t] | delete | \
 borrow | release | promote <shared|published> [waiver] | sync-url <url> | \
-ai-tools | ai-failing | ai-boq | ai-endpoint <url> [model] | ai <json> | \
+ai-tools | mcp-tools | ai-failing | ai-boq | ai-endpoint <url> [model] | ai <json> | \
 save <path> | open <path> | export-ifc <path> | import-ifc <path> | \
 export-svg <path> | export-pdf <path> | export-dxf <path> | export-boq <path> | \
 export-xlsx <path> | export-dossier <path> | export-bbs <path> | export-saf <path> | \
@@ -101,6 +102,8 @@ pub enum ParsedCommand {
     SyncUrl(String),
     /// List canonical Sovereign AI MCP tool names.
     AiTools,
+    /// List live open-session Studio MCP tools (session controls + canonical `aecr-ai` tools).
+    McpTools,
     /// Query failing verification checks through the Sovereign AI MCP router.
     AiFailing,
     /// Query the live 5D BOQ summary through the Sovereign AI bridge.
@@ -231,6 +234,10 @@ pub fn parse_command_line(input: &str) -> Result<ParsedCommand, AppError> {
         "ai-tools" => {
             expect_args::<0>(verb, args)?;
             Ok(ParsedCommand::AiTools)
+        }
+        "mcp-tools" => {
+            expect_args::<0>(verb, args)?;
+            Ok(ParsedCommand::McpTools)
         }
         "ai-failing" => {
             expect_args::<0>(verb, args)?;
@@ -469,6 +476,18 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
             let tools = list_mcp_tools();
             format!("MCP tools ({}): {}", tools.len(), tools.join(", "))
         }
+        ParsedCommand::McpTools => {
+            let tools = live_studio_mcp_tools();
+            let names: Vec<&str> = tools
+                .iter()
+                .filter_map(|t| t.get("name").and_then(serde_json::Value::as_str))
+                .collect();
+            format!(
+                "Live Studio MCP tools ({}): {}",
+                tools.len(),
+                names.join(", ")
+            )
+        }
         ParsedCommand::AiFailing => {
             run_ai_tool_call(state, AiToolCall::GetFailingVerifications { tier: None })?
         }
@@ -480,15 +499,21 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
                     "ai-endpoint URL must not be empty".to_owned(),
                 ));
             }
-            state.ai_endpoint.base_url = trimmed_url.to_owned();
-            if let Some(m) = model {
-                let trimmed_model = m.trim();
-                if trimmed_model.is_empty() {
-                    return Err(AppError::InvalidInput(
-                        "ai-endpoint model must not be empty".to_owned(),
-                    ));
+            let trimmed_model = match model.as_deref() {
+                Some(m) => {
+                    let trimmed = m.trim();
+                    if trimmed.is_empty() {
+                        return Err(AppError::InvalidInput(
+                            "ai-endpoint model must not be empty".to_owned(),
+                        ));
+                    }
+                    Some(trimmed)
                 }
-                state.ai_endpoint.model = trimmed_model.to_owned();
+                None => None,
+            };
+            state.ai_endpoint.base_url = trimmed_url.to_owned();
+            if let Some(trimmed) = trimmed_model {
+                state.ai_endpoint.model = trimmed.to_owned();
             }
             format!(
                 "AI endpoint: {} (model: {})",
@@ -778,6 +803,7 @@ mod tests {
             ParsedCommand::ExportSld(PathBuf::from("pavilion.svg"))
         );
         assert_eq!(parse_command_line("clash-run")?, ParsedCommand::ClashRun);
+        assert_eq!(parse_command_line("mcp-tools")?, ParsedCommand::McpTools);
         assert_eq!(
             parse_command_line("export-bcf issues.bcfzip")?,
             ParsedCommand::ExportBcf(PathBuf::from("issues.bcfzip"))
@@ -950,6 +976,11 @@ mod tests {
         let tools_msg = execute_command_line(&mut state, "ai-tools")?;
         assert!(tools_msg.contains("query_by_bbox"));
         assert!(tools_msg.contains("propose_commands"));
+
+        let mcp_tools_msg = execute_command_line(&mut state, "mcp-tools")?;
+        assert!(mcp_tools_msg.contains("13"));
+        assert!(mcp_tools_msg.contains("studio_get_session"));
+        assert!(mcp_tools_msg.contains("studio_stage_proposal"));
 
         let failing_msg = execute_command_line(&mut state, "ai-failing")?;
         assert!(failing_msg.contains("get_failing_verifications"));

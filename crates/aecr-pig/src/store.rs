@@ -25,7 +25,10 @@ pub const EDGE_ANCHOR: u8 = 2;
 /// Edge bitmask bit indicating a parent rigid placement (`NodePayload::Placement::parent`).
 pub const EDGE_PLACEMENT_PARENT: u8 = 4;
 
-const STORE_FORMAT_VERSION: u32 = 1;
+/// Minimum supported persistent store schema version.
+pub const MIN_SUPPORTED_SCHEMA_VERSION: u32 = 1;
+/// Current persistent store schema version.
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 const META_FORMAT_VERSION: &str = "format_version";
 const META_HEAD_REVISION: &str = "head_revision";
@@ -34,6 +37,7 @@ const META_NEXT_SEQ: &str = "next_seq";
 const META_LAST_SNAPSHOT_REV: &str = "last_snapshot_rev";
 const META_DIRTY_SET: &str = "dirty_set";
 const META_BIM_CONTEXT: &str = "bim_context";
+const DRAFT_WAL_ACTIVE_KEY: &str = "active_draft";
 
 const META: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("meta");
 const NODES: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("nodes");
@@ -41,6 +45,48 @@ const EDGES: TableDefinition<'_, (u64, u64), u8> = TableDefinition::new("edges")
 const REV_EDGES: TableDefinition<'_, (u64, u64), u8> = TableDefinition::new("rev_edges");
 const REVISIONS: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("revisions");
 const SNAPSHOTS: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("snapshots");
+const DRAFT_WAL: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("draft_wal");
+
+/// Summary of schema version migration performed while opening a [`PigStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MigrationReport {
+    /// Schema version discovered on disk before migration (or [`CURRENT_SCHEMA_VERSION`] for a new store).
+    pub from_version: u32,
+    /// Active schema version after opening and any migration.
+    pub to_version: u32,
+    /// `true` when an existing store was migrated from an older schema version.
+    pub migrated: bool,
+}
+
+/// Uncommitted draft command batch persisted in `DRAFT_WAL` for crash recovery.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InFlightDraft {
+    /// Committed graph revision this draft was built upon.
+    pub base_revision: u64,
+    /// Merkle root hash of the committed graph this draft was built upon.
+    pub base_root_hash: [u8; 32],
+    /// Unix epoch timestamp in milliseconds when the draft was saved.
+    pub saved_at_ms: u64,
+    /// Serialized JSON payload of the uncommitted draft command batch.
+    pub payload_json: String,
+}
+
+/// Result of startup integrity verification and crash-recovery inspection.
+#[derive(Debug, Clone)]
+pub struct StartupRecoveryReport {
+    /// Schema migration summary recorded when opening the store.
+    pub migration: MigrationReport,
+    /// Last committed revision verified on disk.
+    pub head_revision: RevisionId,
+    /// Merkle root hash of the last committed graph verified on disk.
+    pub head_root_hash: ContentHash,
+    /// Fully verified and loaded [`CommandBus`] at `head_revision`.
+    pub bus: CommandBus,
+    /// Uncommitted draft left in `DRAFT_WAL` prior to shutdown or crash, if any.
+    pub in_flight_draft: Option<InFlightDraft>,
+    /// `true` when `in_flight_draft` is present and matches both `head_revision` and `head_root_hash`.
+    pub draft_matches_head: bool,
+}
 
 /// Policy controlling automatic periodic snapshots and retention during compaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +111,7 @@ impl Default for CompactionPolicy {
 pub struct PigStore {
     db: redb::Database,
     policy: CompactionPolicy,
+    migration_report: MigrationReport,
 }
 
 impl PigStore {
@@ -79,15 +126,24 @@ impl PigStore {
         policy: CompactionPolicy,
     ) -> Result<Self, PigError> {
         let db = redb::Database::create(path.as_ref()).map_err(PigStoreError::from)?;
-        let store = Self { db, policy };
-        store.ensure_initialized()?;
-        Ok(store)
+        let migration_report = ensure_initialized(&db)?;
+        Ok(Self {
+            db,
+            policy,
+            migration_report,
+        })
     }
 
     /// Returns the active [`CompactionPolicy`] for this store.
     #[inline]
     pub const fn policy(&self) -> CompactionPolicy {
         self.policy
+    }
+
+    /// Returns the [`MigrationReport`] recorded when this store was opened.
+    #[inline]
+    pub const fn migration_report(&self) -> MigrationReport {
+        self.migration_report
     }
 
     /// Writes the complete state of `bus` atomically in a single ACID write transaction.
@@ -171,36 +227,73 @@ impl PigStore {
             .map_err(|err| PigError::Store(PigStoreError::from(err)))
     }
 
-    fn ensure_initialized(&self) -> Result<(), PigStoreError> {
-        let read_txn = self.db.begin_read()?;
-        match read_txn.open_table(META) {
-            Ok(meta_tbl) => {
-                let _ = read_meta(&meta_tbl)?;
-                drop(meta_tbl);
-                let _ = read_txn.open_table(NODES)?;
-                let _ = read_txn.open_table(EDGES)?;
-                let _ = read_txn.open_table(REV_EDGES)?;
-                let _ = read_txn.open_table(REVISIONS)?;
-                let _ = read_txn.open_table(SNAPSHOTS)?;
-                Ok(())
-            }
-            Err(redb::TableError::TableDoesNotExist(_)) => {
-                drop(read_txn);
-                let write_txn = self.db.begin_write()?;
-                {
-                    let mut meta_tbl = write_txn.open_table(META)?;
-                    let _ = write_txn.open_table(NODES)?;
-                    let _ = write_txn.open_table(EDGES)?;
-                    let _ = write_txn.open_table(REV_EDGES)?;
-                    let _ = write_txn.open_table(REVISIONS)?;
-                    let _ = write_txn.open_table(SNAPSHOTS)?;
-                    write_meta(&mut meta_tbl, &StoreMeta::empty())?;
-                }
-                write_txn.commit()?;
-                Ok(())
-            }
-            Err(err) => Err(PigStoreError::Table(err)),
+    /// Persists an uncommitted [`InFlightDraft`] to `DRAFT_WAL` inside an ACID write transaction.
+    pub fn write_in_flight_draft(&self, draft: &InFlightDraft) -> Result<(), PigError> {
+        self.write_in_flight_draft_inner(draft)
+            .map_err(PigError::from)
+    }
+
+    /// Reads the active [`InFlightDraft`] from `DRAFT_WAL`, or `None` if no draft is stored.
+    pub fn read_in_flight_draft(&self) -> Result<Option<InFlightDraft>, PigError> {
+        self.read_in_flight_draft_inner().map_err(PigError::from)
+    }
+
+    /// Removes any active [`InFlightDraft`] from `DRAFT_WAL` inside an ACID write transaction.
+    pub fn clear_in_flight_draft(&self) -> Result<(), PigError> {
+        self.clear_in_flight_draft_inner().map_err(PigError::from)
+    }
+
+    /// Verifies store integrity, loads the last committed [`CommandBus`], and inspects `DRAFT_WAL`
+    /// for any un-cleared [`InFlightDraft`] left behind by an abrupt shutdown or crash.
+    pub fn recover_on_startup(&self) -> Result<StartupRecoveryReport, PigError> {
+        self.verify_integrity()?;
+        let bus = self.load_bus()?;
+        let head_revision = bus.graph().revision();
+        let head_root_hash = bus.graph().root_hash();
+        let in_flight_draft = self.read_in_flight_draft()?;
+        let draft_matches_head = in_flight_draft.as_ref().is_some_and(|draft| {
+            draft.base_revision == head_revision.0 && draft.base_root_hash == head_root_hash.0
+        });
+        Ok(StartupRecoveryReport {
+            migration: self.migration_report,
+            head_revision,
+            head_root_hash,
+            bus,
+            in_flight_draft,
+            draft_matches_head,
+        })
+    }
+
+    fn write_in_flight_draft_inner(&self, draft: &InFlightDraft) -> Result<(), PigStoreError> {
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut draft_tbl = write_txn.open_table(DRAFT_WAL)?;
+            let stored = StoredInFlightDraft::from(draft);
+            let bytes = encode_rkyv(&stored)?;
+            draft_tbl.insert(DRAFT_WAL_ACTIVE_KEY, bytes.as_slice())?;
         }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    fn read_in_flight_draft_inner(&self) -> Result<Option<InFlightDraft>, PigStoreError> {
+        let read_txn = self.db.begin_read()?;
+        let draft_tbl = read_txn.open_table(DRAFT_WAL)?;
+        let Some(guard) = draft_tbl.get(DRAFT_WAL_ACTIVE_KEY)? else {
+            return Ok(None);
+        };
+        let stored = decode_rkyv::<StoredInFlightDraft>(guard.value())?;
+        Ok(Some(InFlightDraft::from(stored)))
+    }
+
+    fn clear_in_flight_draft_inner(&self) -> Result<(), PigStoreError> {
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut draft_tbl = write_txn.open_table(DRAFT_WAL)?;
+            let _ = draft_tbl.remove(DRAFT_WAL_ACTIVE_KEY)?;
+        }
+        write_txn.commit()?;
+        Ok(())
     }
 
     fn save_full_inner(&self, bus: &CommandBus) -> Result<(), PigStoreError> {
@@ -234,7 +327,7 @@ impl PigStore {
             write_snapshot(graph, &mut snapshots_tbl)?;
 
             let meta = StoreMeta {
-                format_version: STORE_FORMAT_VERSION,
+                format_version: CURRENT_SCHEMA_VERSION,
                 head_revision: graph.revision().0,
                 head_root_hash: graph.root_hash().0,
                 next_seq: bus.next_seq(),
@@ -342,7 +435,7 @@ impl PigStore {
             }
 
             let updated_meta = StoreMeta {
-                format_version: STORE_FORMAT_VERSION,
+                format_version: CURRENT_SCHEMA_VERSION,
                 head_revision: record.revision.0,
                 head_root_hash: record.post_root_hash.0,
                 next_seq: bus.next_seq(),
@@ -676,15 +769,116 @@ fn node_incoming_edges(node: &PigNode) -> BTreeMap<NodeId, u8> {
     edges
 }
 
+fn ensure_initialized(db: &redb::Database) -> Result<MigrationReport, PigError> {
+    let read_txn = db.begin_read().map_err(PigStoreError::from)?;
+    match read_txn.open_table(META) {
+        Ok(meta_tbl) => {
+            let format_version = u32::from_le_bytes(
+                read_meta_fixed(&meta_tbl, META_FORMAT_VERSION).map_err(PigError::from)?,
+            );
+            if format_version > CURRENT_SCHEMA_VERSION {
+                return Err(PigError::InvalidParameter(format!(
+                    "unsupported future store schema version {format_version}: maximum supported is {CURRENT_SCHEMA_VERSION}"
+                )));
+            }
+            if format_version < MIN_SUPPORTED_SCHEMA_VERSION {
+                return Err(PigError::InvalidParameter(format!(
+                    "unsupported legacy store schema version {format_version}: minimum supported is {MIN_SUPPORTED_SCHEMA_VERSION}"
+                )));
+            }
+
+            let _ = read_meta_for_version(&meta_tbl, format_version).map_err(PigError::from)?;
+            drop(meta_tbl);
+            let _ = read_txn.open_table(NODES).map_err(PigStoreError::from)?;
+            let _ = read_txn.open_table(EDGES).map_err(PigStoreError::from)?;
+            let _ = read_txn
+                .open_table(REV_EDGES)
+                .map_err(PigStoreError::from)?;
+            let _ = read_txn
+                .open_table(REVISIONS)
+                .map_err(PigStoreError::from)?;
+            let _ = read_txn
+                .open_table(SNAPSHOTS)
+                .map_err(PigStoreError::from)?;
+
+            if format_version < CURRENT_SCHEMA_VERSION {
+                drop(read_txn);
+                let write_txn = db.begin_write().map_err(PigStoreError::from)?;
+                {
+                    let mut meta_tbl = write_txn.open_table(META).map_err(PigStoreError::from)?;
+                    let version_bytes = CURRENT_SCHEMA_VERSION.to_le_bytes();
+                    meta_tbl
+                        .insert(META_FORMAT_VERSION, version_bytes.as_slice())
+                        .map_err(PigStoreError::from)?;
+                    let _ = write_txn
+                        .open_table(DRAFT_WAL)
+                        .map_err(PigStoreError::from)?;
+                }
+                write_txn.commit().map_err(PigStoreError::from)?;
+                Ok(MigrationReport {
+                    from_version: format_version,
+                    to_version: CURRENT_SCHEMA_VERSION,
+                    migrated: true,
+                })
+            } else {
+                let _ = read_txn
+                    .open_table(DRAFT_WAL)
+                    .map_err(PigStoreError::from)?;
+                Ok(MigrationReport {
+                    from_version: format_version,
+                    to_version: CURRENT_SCHEMA_VERSION,
+                    migrated: false,
+                })
+            }
+        }
+        Err(redb::TableError::TableDoesNotExist(_)) => {
+            drop(read_txn);
+            let write_txn = db.begin_write().map_err(PigStoreError::from)?;
+            {
+                let mut meta_tbl = write_txn.open_table(META).map_err(PigStoreError::from)?;
+                let _ = write_txn.open_table(NODES).map_err(PigStoreError::from)?;
+                let _ = write_txn.open_table(EDGES).map_err(PigStoreError::from)?;
+                let _ = write_txn
+                    .open_table(REV_EDGES)
+                    .map_err(PigStoreError::from)?;
+                let _ = write_txn
+                    .open_table(REVISIONS)
+                    .map_err(PigStoreError::from)?;
+                let _ = write_txn
+                    .open_table(SNAPSHOTS)
+                    .map_err(PigStoreError::from)?;
+                let _ = write_txn
+                    .open_table(DRAFT_WAL)
+                    .map_err(PigStoreError::from)?;
+                write_meta(&mut meta_tbl, &StoreMeta::empty()).map_err(PigError::from)?;
+            }
+            write_txn.commit().map_err(PigStoreError::from)?;
+            Ok(MigrationReport {
+                from_version: CURRENT_SCHEMA_VERSION,
+                to_version: CURRENT_SCHEMA_VERSION,
+                migrated: false,
+            })
+        }
+        Err(err) => Err(PigError::from(PigStoreError::Table(err))),
+    }
+}
+
 fn read_meta<T: ReadableTable<&'static str, &'static [u8]>>(
     meta_tbl: &T,
 ) -> Result<StoreMeta, PigStoreError> {
     let format_version = u32::from_le_bytes(read_meta_fixed(meta_tbl, META_FORMAT_VERSION)?);
-    if format_version != STORE_FORMAT_VERSION {
+    if format_version != CURRENT_SCHEMA_VERSION {
         return Err(PigStoreError::CorruptState(format!(
-            "unsupported store format_version {format_version}: expected {STORE_FORMAT_VERSION}"
+            "unsupported store format_version {format_version}: expected {CURRENT_SCHEMA_VERSION}"
         )));
     }
+    read_meta_for_version(meta_tbl, format_version)
+}
+
+fn read_meta_for_version<T: ReadableTable<&'static str, &'static [u8]>>(
+    meta_tbl: &T,
+    format_version: u32,
+) -> Result<StoreMeta, PigStoreError> {
     let head_revision = u64::from_le_bytes(read_meta_fixed(meta_tbl, META_HEAD_REVISION)?);
     let head_root_hash = read_meta_fixed::<32, _>(meta_tbl, META_HEAD_ROOT_HASH)?;
     let next_seq = u64::from_le_bytes(read_meta_fixed(meta_tbl, META_NEXT_SEQ)?);
@@ -803,12 +997,43 @@ struct StoreMeta {
 impl StoreMeta {
     const fn empty() -> Self {
         Self {
-            format_version: STORE_FORMAT_VERSION,
+            format_version: CURRENT_SCHEMA_VERSION,
             head_revision: 0,
             head_root_hash: ContentHash::ZERO.0,
             next_seq: 0,
             last_snapshot_rev: 0,
             dirty_set: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
+struct StoredInFlightDraft {
+    base_revision: u64,
+    base_root_hash: [u8; 32],
+    saved_at_ms: u64,
+    payload_json: String,
+}
+
+impl From<&InFlightDraft> for StoredInFlightDraft {
+    fn from(draft: &InFlightDraft) -> Self {
+        Self {
+            base_revision: draft.base_revision,
+            base_root_hash: draft.base_root_hash,
+            saved_at_ms: draft.saved_at_ms,
+            payload_json: draft.payload_json.clone(),
+        }
+    }
+}
+
+impl From<StoredInFlightDraft> for InFlightDraft {
+    fn from(stored: StoredInFlightDraft) -> Self {
+        Self {
+            base_revision: stored.base_revision,
+            base_root_hash: stored.base_root_hash,
+            saved_at_ms: stored.saved_at_ms,
+            payload_json: stored.payload_json,
         }
     }
 }
@@ -1667,9 +1892,10 @@ mod tests {
     use redb::ReadableTable;
 
     use super::{
-        CompactionPolicy, EDGE_ANCHOR, EDGE_INPUT, EDGE_PLACEMENT_PARENT, META, META_DIRTY_SET,
-        META_HEAD_REVISION, META_HEAD_ROOT_HASH, NODES, PigStore, REVISIONS, SNAPSHOTS, StoreMeta,
-        decode_rkyv, encode_rkyv,
+        CURRENT_SCHEMA_VERSION, CompactionPolicy, DRAFT_WAL, EDGE_ANCHOR, EDGE_INPUT,
+        EDGE_PLACEMENT_PARENT, InFlightDraft, META, META_DIRTY_SET, META_FORMAT_VERSION,
+        META_HEAD_REVISION, META_HEAD_ROOT_HASH, MIN_SUPPORTED_SCHEMA_VERSION, MigrationReport,
+        NODES, PigStore, REVISIONS, SNAPSHOTS, StoreMeta, decode_rkyv, encode_rkyv,
     };
     use crate::command::{Command, CommandBus, ConflictResolution};
     use crate::datum::{DatumAnchor, FaceSignatureRef, SurfaceKindRef, TopoTagRef};
@@ -2535,6 +2761,213 @@ mod tests {
             .load_snapshot(expected_rev)?
             .ok_or_else(|| PigStoreError::CorruptState("missing snapshot".to_owned()))?;
         assert_eq!(snap.bim_context, *bus.graph().bim_context());
+        Ok(())
+    }
+
+    #[test]
+    fn opens_and_migrates_v1_store_to_v2_preserving_exact_root_hash()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::bim_context::{SharedCoordinates, WorksetDefinition, WorksetId};
+
+        let tmp = TempStoreDir::create("migrate_v1_v2")?;
+        let db_path = tmp.db_path("v1.redb");
+
+        let (store, bus) = open_and_seed_all_variants(&db_path)?;
+        let coords = SharedCoordinates {
+            crs_epsg: Some(3857),
+            project_base_point_m: [1.5, -2.5, 0.25],
+            survey_point_m: [100.0, 200.0, 12.0],
+            true_north_rad: 0.25,
+        };
+        let worksets = vec![
+            WorksetDefinition {
+                id: WorksetId::DEFAULT,
+                name: "Workset1".to_owned(),
+                open_by_default: true,
+                editable_by: None,
+            },
+            WorksetDefinition {
+                id: WorksetId(5),
+                name: "Structural Core".to_owned(),
+                open_by_default: true,
+                editable_by: Some(ActorId::new("struct-lead")),
+            },
+        ];
+        let mut graph = bus.graph().clone();
+        graph.set_shared_coords(coords)?;
+        graph.set_worksets(worksets.clone());
+        let bus = CommandBus::from_persisted(graph, bus.next_seq(), bus.history().to_vec());
+        store.save_full(&bus)?;
+
+        let expected_rev = bus.graph().revision();
+        let expected_hash = bus.graph().root_hash();
+        let expected_nodes = bus.graph().nodes().clone();
+        let expected_bim = bus.graph().bim_context().clone();
+        let expected_history = store.history_range(0, u64::MAX)?;
+        let expected_out_1 = store.outgoing_edges(NodeId(1))?;
+        let expected_in_4 = store.incoming_edges(NodeId(4))?;
+
+        // Convert persisted store into an authentic v1 database (format_version = 1, no DRAFT_WAL).
+        let write_txn = store.db.begin_write()?;
+        {
+            let mut meta_tbl = write_txn.open_table(META)?;
+            let v1_bytes = MIN_SUPPORTED_SCHEMA_VERSION.to_le_bytes();
+            meta_tbl.insert(META_FORMAT_VERSION, v1_bytes.as_slice())?;
+        }
+        let _ = write_txn.delete_table(DRAFT_WAL)?;
+        write_txn.commit()?;
+        drop(store);
+
+        // Reopen triggers automatic ACID v1 -> v2 migration.
+        let migrated = PigStore::open(&db_path)?;
+        assert_eq!(
+            migrated.migration_report(),
+            MigrationReport {
+                from_version: MIN_SUPPORTED_SCHEMA_VERSION,
+                to_version: CURRENT_SCHEMA_VERSION,
+                migrated: true,
+            }
+        );
+        migrated.verify_integrity()?;
+
+        let loaded_bus = migrated.load_bus()?;
+        assert_eq!(loaded_bus.graph().revision(), expected_rev);
+        assert_eq!(loaded_bus.graph().root_hash(), expected_hash);
+        assert_eq!(loaded_bus.graph().nodes(), &expected_nodes);
+        assert_eq!(loaded_bus.graph().bim_context(), &expected_bim);
+        assert_eq!(loaded_bus.graph().worksets(), worksets.as_slice());
+        assert_eq!(loaded_bus.history(), expected_history.as_slice());
+        assert_eq!(migrated.outgoing_edges(NodeId(1))?, expected_out_1);
+        assert_eq!(migrated.incoming_edges(NodeId(4))?, expected_in_4);
+        assert!(migrated.load_snapshot(expected_rev)?.is_some());
+        assert_eq!(migrated.read_in_flight_draft()?, None);
+        drop(migrated);
+
+        // Subsequent open sees v2 directly with migrated = false.
+        let reopened = PigStore::open(&db_path)?;
+        assert_eq!(
+            reopened.migration_report(),
+            MigrationReport {
+                from_version: CURRENT_SCHEMA_VERSION,
+                to_version: CURRENT_SCHEMA_VERSION,
+                migrated: false,
+            }
+        );
+        reopened.verify_integrity()?;
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unsupported_future_schema_version() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempStoreDir::create("future_schema")?;
+        let db_path = tmp.db_path("future.redb");
+
+        let store = PigStore::open(&db_path)?;
+        let write_txn = store.db.begin_write()?;
+        {
+            let mut meta_tbl = write_txn.open_table(META)?;
+            let future_version = (CURRENT_SCHEMA_VERSION + 1).to_le_bytes();
+            meta_tbl.insert(META_FORMAT_VERSION, future_version.as_slice())?;
+        }
+        write_txn.commit()?;
+        drop(store);
+
+        let err = PigStore::open(&db_path);
+        assert!(matches!(err, Err(PigError::InvalidParameter(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn crash_recovery_preserves_acknowledged_commits_and_reports_in_flight_draft()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempStoreDir::create("crash_recovery")?;
+        let db_path = tmp.db_path("recovery.redb");
+
+        let store = PigStore::open(&db_path)?;
+        let mut bus = CommandBus::new();
+        let actor = ActorId::new("recovery-tester");
+
+        let rec1 = bus.apply(
+            actor.clone(),
+            100,
+            Command::UpsertNode {
+                node: make_node(
+                    1,
+                    NodeKind::Parameter,
+                    vec![],
+                    vec![],
+                    NodePayload::ScalarParam {
+                        value: 3.0,
+                        unit: "m".to_owned(),
+                    },
+                ),
+            },
+        )?;
+        store.commit_delta(&bus, &rec1)?;
+        let rev1_hash = bus.graph().root_hash();
+
+        let rec2 = bus.apply(
+            actor,
+            200,
+            Command::UpsertNode {
+                node: make_node(
+                    2,
+                    NodeKind::Parameter,
+                    vec![NodeId(1)],
+                    vec![],
+                    NodePayload::ScalarParam {
+                        value: 6.0,
+                        unit: "m".to_owned(),
+                    },
+                ),
+            },
+        )?;
+        store.commit_delta(&bus, &rec2)?;
+        let rev2_rev = bus.graph().revision();
+        let rev2_hash = bus.graph().root_hash();
+        assert_eq!(rev2_rev, RevisionId(2));
+
+        // Write an in-flight draft built on Rev 2, then drop store without clearing to simulate crash.
+        let draft = InFlightDraft {
+            base_revision: rev2_rev.0,
+            base_root_hash: rev2_hash.0,
+            saved_at_ms: 1_733_435_254_000,
+            payload_json: r#"{"commands":[{"SetPayload":{"id":2,"value":7.5}}]}"#.to_owned(),
+        };
+        store.write_in_flight_draft(&draft)?;
+        drop(store);
+
+        // Reopen and run startup crash recovery.
+        let reopened = PigStore::open(&db_path)?;
+        let report = reopened.recover_on_startup()?;
+        assert_eq!(report.head_revision, RevisionId(2));
+        assert_eq!(report.head_root_hash, rev2_hash);
+        assert_eq!(report.bus.graph().nodes(), bus.graph().nodes());
+        assert_eq!(report.bus.history().len(), 2);
+        assert_eq!(report.in_flight_draft, Some(draft));
+        assert!(report.draft_matches_head);
+
+        // Clearing the draft restores a clean startup recovery state while preserving Rev 2.
+        reopened.clear_in_flight_draft()?;
+        assert_eq!(reopened.read_in_flight_draft()?, None);
+        let clean_report = reopened.recover_on_startup()?;
+        assert_eq!(clean_report.head_revision, RevisionId(2));
+        assert_eq!(clean_report.head_root_hash, rev2_hash);
+        assert_eq!(clean_report.in_flight_draft, None);
+        assert!(!clean_report.draft_matches_head);
+
+        // A stale draft anchored to Rev 1 is reported with draft_matches_head == false.
+        let stale_draft = InFlightDraft {
+            base_revision: 1,
+            base_root_hash: rev1_hash.0,
+            saved_at_ms: 1_733_435_254_500,
+            payload_json: r#"{"commands":[]}"#.to_owned(),
+        };
+        reopened.write_in_flight_draft(&stale_draft)?;
+        let stale_report = reopened.recover_on_startup()?;
+        assert_eq!(stale_report.in_flight_draft, Some(stale_draft));
+        assert!(!stale_report.draft_matches_head);
+        reopened.clear_in_flight_draft()?;
         Ok(())
     }
 }

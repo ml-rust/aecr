@@ -1,11 +1,12 @@
 //! Sovereign AI MCP tool runner, call history log, and Spatial Diff review panel.
 
-use aecr_ai::{AiToolCall, DiffReviewStatus, mcp_tool_definitions};
+use aecr_ai::{AiToolCall, DiffReviewStatus};
 use aecr_cost::format_minor_units;
 use dioxus_native::prelude::*;
 
 use crate::ai_bridge::{run_ai_boq_summary, run_ai_tool_call, run_ai_tool_json};
 use crate::ai_client::{apply_ai_outcome, send_ai_prompt};
+use crate::live_mcp::live_studio_mcp_tools;
 use crate::state::AppState;
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
@@ -21,7 +22,7 @@ pub fn AiPanel() -> Element {
     let mut ai_busy = use_signal(|| false);
     let mut json_input = use_signal(String::new);
 
-    let tool_count = mcp_tool_definitions().len();
+    let tool_count = live_studio_mcp_tools().len();
     let (groups, ai_log, endpoint_header) = {
         let app = state.read();
         let recent_log: Vec<_> = app.ai_log.iter().rev().take(8).cloned().collect();
@@ -92,7 +93,7 @@ pub fn AiPanel() -> Element {
             }
 
             div { class: "ai-toolbar",
-                span { class: "badge badge-selected", "MCP Tools: {tool_count}" }
+                span { class: "badge badge-selected", "LIVE MCP: {tool_count} TOOLS" }
                 button {
                     class: "btn",
                     onclick: move |_| {

@@ -27,6 +27,7 @@ aecr-sync = { workspace = true }
 aecr-view = { workspace = true, features = ["wgpu"] }
 anyrender = "0.15"
 anyrender_vello_cpu = "0.19"
+axum = { workspace = true }
 blitz-dom = { version = "=0.3.0-beta.6", default-features = false, features = ["custom-widget"] }
 blitz-paint = { version = "=0.3.0-beta.6", features = ["custom-widget"] }
 blitz-traits = "=0.3.0-beta.6"
@@ -42,12 +43,11 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
 wgpu = { workspace = true }
 
 [dev-dependencies]
 aecr-sync = { workspace = true, features = ["server"] }
-axum = { workspace = true }
-tokio = { workspace = true }
 
 [lints]
 workspace = true
