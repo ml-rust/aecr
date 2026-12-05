@@ -6,6 +6,7 @@ pub mod civil;
 pub mod element;
 pub mod error;
 pub mod export;
+pub mod export_xlsx;
 pub mod rates;
 pub mod units;
 
@@ -22,6 +23,7 @@ pub use element::{
 };
 pub use error::CostError;
 pub use export::{to_csv, to_json};
+pub use export_xlsx::to_xlsx_bytes;
 pub use rates::{RateBook, RateItem, RegionCode};
 pub use units::{
     CurrencyCode, DEFAULT_OPENING_DEDUCTION_THRESHOLD_M2, MeasureUnit, MeasurementConfig,

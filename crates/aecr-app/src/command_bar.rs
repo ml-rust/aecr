@@ -8,8 +8,8 @@ use aecr_sync::CdeState;
 use crate::ai_bridge::{list_mcp_tools, run_ai_boq_summary, run_ai_tool_call, run_ai_tool_json};
 use crate::error::AppError;
 use crate::io::{
-    SheetExportFormat, export_boq_csv, export_ifc_file, export_sheet_file, import_ifc_file,
-    open_project_store, save_project_store,
+    SheetExportFormat, export_boq_csv, export_boq_xlsx, export_dossier_pdf, export_ifc_file,
+    export_sheet_file, import_ifc_file, open_project_store, save_project_store,
 };
 use crate::state::{AppState, WorkspaceRole};
 
@@ -22,7 +22,8 @@ wall <name> <x0,y0> <x1,y1> <h> [t] | delete | \
 borrow | release | promote <shared|published> [waiver] | \
 ai-tools | ai-failing | ai-boq | ai <json> | \
 save <path> | open <path> | export-ifc <path> | import-ifc <path> | \
-export-svg <path> | export-pdf <path> | export-dxf <path> | export-boq <path>";
+export-svg <path> | export-pdf <path> | export-dxf <path> | export-boq <path> | \
+export-xlsx <path> | export-dossier <path>";
 
 /// Parsed workbench command emitted by [`parse_command_line`].
 #[derive(Debug, Clone, PartialEq)]
@@ -118,6 +119,10 @@ pub enum ParsedCommand {
     ExportDxf(PathBuf),
     /// Export the live 5D Bill of Quantities as RFC 4180 CSV.
     ExportBoq(PathBuf),
+    /// Export the live 5D Bill of Quantities as a multi-sheet OOXML `.xlsx` workbook.
+    ExportXlsx(PathBuf),
+    /// Export the engineering calculation dossier as ISO 19005-2 PDF/A-2b.
+    ExportDossier(PathBuf),
 }
 
 /// Parses a single Rhino-style command bar string into a [`ParsedCommand`].
@@ -309,6 +314,14 @@ pub fn parse_command_line(input: &str) -> Result<ParsedCommand, AppError> {
             let [path] = expect_args(verb, args)?;
             Ok(ParsedCommand::ExportBoq(PathBuf::from(path)))
         }
+        "export-xlsx" => {
+            let [path] = expect_args(verb, args)?;
+            Ok(ParsedCommand::ExportXlsx(PathBuf::from(path)))
+        }
+        "export-dossier" => {
+            let [path] = expect_args(verb, args)?;
+            Ok(ParsedCommand::ExportDossier(PathBuf::from(path)))
+        }
         other => Err(AppError::InvalidInput(format!(
             "unknown command '{other}'; type 'help' for available commands"
         ))),
@@ -451,6 +464,17 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
         ParsedCommand::ExportBoq(path) => {
             let bytes = export_boq_csv(state, &path)?;
             format!("Exported BOQ CSV ({bytes} bytes) to {}", path.display())
+        }
+        ParsedCommand::ExportXlsx(path) => {
+            let bytes = export_boq_xlsx(state, &path)?;
+            format!("Exported BOQ XLSX ({bytes} bytes) to {}", path.display())
+        }
+        ParsedCommand::ExportDossier(path) => {
+            let bytes = export_dossier_pdf(state, &path)?;
+            format!(
+                "Exported engineering dossier PDF/A-2b ({bytes} bytes) to {}",
+                path.display()
+            )
         }
     };
     state.status_message = msg.clone();
@@ -680,6 +704,8 @@ mod tests {
         let pdf_path = temp_path("cmd_out", "pdf");
         let dxf_path = temp_path("cmd_out", "dxf");
         let boq_path = temp_path("cmd_out", "csv");
+        let xlsx_path = temp_path("cmd_out", "xlsx");
+        let dossier_path = temp_path("cmd_out", "pdf");
 
         let _ = execute_command_line(&mut state, &format!("save \"{}\"", store_path.display()))?;
         let _ = execute_command_line(
@@ -702,6 +728,14 @@ mod tests {
             &mut state,
             &format!("export-boq \"{}\"", boq_path.display()),
         )?;
+        let _ = execute_command_line(
+            &mut state,
+            &format!("export-xlsx \"{}\"", xlsx_path.display()),
+        )?;
+        let _ = execute_command_line(
+            &mut state,
+            &format!("export-dossier \"{}\"", dossier_path.display()),
+        )?;
 
         let saved_hash = state.bus.graph().root_hash();
         let _ = execute_command_line(&mut state, &format!("open \"{}\"", store_path.display()))?;
@@ -713,7 +747,16 @@ mod tests {
         )?;
         assert!(state.bus.graph().nodes().len() > base_count + 3);
 
-        for p in [store_path, ifc_path, svg_path, pdf_path, dxf_path, boq_path] {
+        for p in [
+            store_path,
+            ifc_path,
+            svg_path,
+            pdf_path,
+            dxf_path,
+            boq_path,
+            xlsx_path,
+            dossier_path,
+        ] {
             let _ = std::fs::remove_file(p);
         }
         Ok(())

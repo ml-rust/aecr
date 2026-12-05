@@ -2,17 +2,21 @@
 //! 5D BOQ CSV export.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 
 use aecr::ifc::{
     IfcExportConfig, IfcImportConfig, IfcImportReport, export_pig_to_ifc, import_ifc_into_bus,
+};
+use aecr_draw::dossier::{
+    BeamDiagramSeries, CheckAuditRow, DossierHeader, EngineeringDossier, export_dossier_pdf_a2b,
 };
 use aecr_draw::{
     DimensionChain, DimensionTick, DrawingLayer, DrawingScale, DrawingSheet, EvaluatedSheet,
     HatchPattern, PaperOrientation, PaperSize, SheetFormat, SheetViewport, TitleBlockSpec,
 };
 use aecr_pig::store::PigStore;
-use aecr_pig::{ActorId, NodePayload};
+use aecr_pig::{ActorId, NodePayload, VerificationState};
 use cadr::brep::BrepModel;
 use cadr::hlr::{HlrConfig, SectionPlane, SectionVolume, ViewProjection};
 
@@ -238,9 +242,10 @@ pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
     Ok(sheet)
 }
 
-/// Evaluates the 2D plan [`DrawingSheet`] for `state` against live B-Rep solids and `PigGraph`
-/// datums, returning vector primitives in sheet millimeters.
-pub fn evaluate_plan_sheet(state: &AppState) -> Result<EvaluatedSheet, AppError> {
+fn rebuild_plan_sheet(
+    sheet: &mut DrawingSheet,
+    state: &AppState,
+) -> Result<EvaluatedSheet, AppError> {
     let graph = state.bus.graph();
     let mut brep = BrepModel::new();
     let mut solids = Vec::new();
@@ -265,9 +270,15 @@ pub fn evaluate_plan_sheet(state: &AppState) -> Result<EvaluatedSheet, AppError>
         }
     }
 
-    let mut sheet = compile_plan_sheet(state)?;
     let evaluated = sheet.rebuild(&brep, &solids, Some(graph))?;
     Ok(evaluated)
+}
+
+/// Evaluates the 2D plan [`DrawingSheet`] for `state` against live B-Rep solids and `PigGraph`
+/// datums, returning vector primitives in sheet millimeters.
+pub fn evaluate_plan_sheet(state: &AppState) -> Result<EvaluatedSheet, AppError> {
+    let mut sheet = compile_plan_sheet(state)?;
+    rebuild_plan_sheet(&mut sheet, state)
 }
 
 /// Compiles a 2D plan drawing sheet from `state.bus.graph()` via `aecr-draw` into raw bytes in
@@ -276,8 +287,8 @@ pub fn compile_plan_sheet_bytes(
     state: &AppState,
     format: SheetExportFormat,
 ) -> Result<Vec<u8>, AppError> {
-    let sheet = compile_plan_sheet(state)?;
-    let evaluated = evaluate_plan_sheet(state)?;
+    let mut sheet = compile_plan_sheet(state)?;
+    let evaluated = rebuild_plan_sheet(&mut sheet, state)?;
     let bytes = sheet.export(&evaluated, format.to_draw_format())?;
     Ok(bytes)
 }
@@ -305,14 +316,103 @@ pub fn export_boq_csv(state: &AppState, path: &Path) -> Result<usize, AppError> 
     Ok(csv.len())
 }
 
+/// Exports the compiled 5D Bill of Quantities as a multi-sheet OOXML `.xlsx` workbook to `path`,
+/// returning the number of bytes written.
+pub fn export_boq_xlsx(state: &AppState, path: &Path) -> Result<usize, AppError> {
+    let boq = state
+        .boq
+        .as_ref()
+        .ok_or_else(|| AppError::InvalidInput("no compiled BOQ available to export".to_owned()))?;
+    let bytes = aecr_cost::to_xlsx_bytes(boq, "AECR Studio Pavilion")?;
+    std::fs::write(path, &bytes)?;
+    Ok(bytes.len())
+}
+
+/// Builds a structured [`EngineeringDossier`] from the active workbench verification registry,
+/// structural beam diagram (`BM-01`), ISO 19650 container metadata, and 5D BOQ total.
+#[must_use]
+pub fn build_engineering_dossier(state: &AppState) -> EngineeringDossier {
+    let rev = state.bus.graph().revision().get();
+    let header = DossierHeader {
+        project_name: "AECR Studio Pavilion".to_owned(),
+        container_id: state.cde.container_id().to_string(),
+        revision: format!("R{rev}"),
+        date_iso: "2026-12-05".to_owned(),
+        engineer: state.cde.actor.as_str().to_owned(),
+        authority_ref: "EN 1992-1-1 / ISO 19650".to_owned(),
+    };
+
+    let checks = state
+        .verification
+        .records()
+        .values()
+        .map(|rec| {
+            let status = match rec.state {
+                VerificationState::FreshPass => "PASS",
+                VerificationState::FreshFail => "FAIL",
+                VerificationState::Stale => "STALE",
+                VerificationState::Unchecked => "UNCHECKED",
+            };
+            let summary = if rec.diagnostics.is_empty() {
+                "Pass - no findings".to_owned()
+            } else {
+                let mut out = String::new();
+                for (idx, d) in rec.diagnostics.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str("; ");
+                    }
+                    let _ = write!(out, "[{}] {}", d.code, d.message);
+                }
+                out
+            };
+            CheckAuditRow {
+                discipline: format!("{:?}", rec.tier),
+                check_name: format!("{:?}", rec.check),
+                clause_ref: format!("Rev {}", rec.revision.get()),
+                status: status.to_owned(),
+                summary,
+            }
+        })
+        .collect();
+
+    let bm01 = BeamDiagramSeries::simply_supported_udl(
+        "BM-01 Primary Roof Beam (w = 18.0 kN/m)",
+        6.0,
+        18.0,
+        0.72,
+        25,
+    );
+
+    let boq_total_label = state
+        .boq
+        .as_ref()
+        .map(|doc| format!("{} {}", doc.currency.0, doc.total_formatted()));
+
+    EngineeringDossier {
+        header,
+        checks,
+        diagrams: vec![bm01],
+        boq_total_label,
+    }
+}
+
+/// Exports the active engineering calculation dossier as ISO 19005-2 PDF/A-2b to `path`,
+/// returning the number of bytes written.
+pub fn export_dossier_pdf(state: &AppState, path: &Path) -> Result<usize, AppError> {
+    let dossier = build_engineering_dossier(state);
+    let bytes = export_dossier_pdf_a2b(&dossier)?;
+    std::fs::write(path, &bytes)?;
+    Ok(bytes.len())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        SheetExportFormat, export_boq_csv, export_ifc_file, export_sheet_file, import_ifc_file,
-        open_project_store, save_project_store,
+        SheetExportFormat, export_boq_csv, export_boq_xlsx, export_dossier_pdf, export_ifc_file,
+        export_sheet_file, import_ifc_file, open_project_store, save_project_store,
     };
     use crate::error::AppError;
     use crate::state::AppState;
@@ -379,16 +479,22 @@ mod tests {
         let pdf_path = temp_file("plan", "pdf");
         let dxf_path = temp_file("plan", "dxf");
         let csv_path = temp_file("boq", "csv");
+        let xlsx_path = temp_file("boq", "xlsx");
+        let dossier_path = temp_file("dossier", "pdf");
 
         let svg_bytes = export_sheet_file(&state, &svg_path, SheetExportFormat::Svg)?;
         let pdf_bytes = export_sheet_file(&state, &pdf_path, SheetExportFormat::PdfA2b)?;
         let dxf_bytes = export_sheet_file(&state, &dxf_path, SheetExportFormat::DxfR2000)?;
         let csv_bytes = export_boq_csv(&state, &csv_path)?;
+        let xlsx_bytes = export_boq_xlsx(&state, &xlsx_path)?;
+        let dossier_bytes = export_dossier_pdf(&state, &dossier_path)?;
 
         assert!(svg_bytes > 0);
         assert!(pdf_bytes > 0);
         assert!(dxf_bytes > 0);
         assert!(csv_bytes > 0);
+        assert!(xlsx_bytes > 0);
+        assert!(dossier_bytes > 0);
 
         let svg_text = std::fs::read_to_string(&svg_path)?;
         assert!(svg_text.contains("<svg"));
@@ -398,11 +504,17 @@ mod tests {
         assert!(dxf_text.contains("SECTION"));
         let csv_text = std::fs::read_to_string(&csv_path)?;
         assert!(csv_text.starts_with("item_no,standard,"));
+        let xlsx_raw = std::fs::read(&xlsx_path)?;
+        assert!(xlsx_raw.starts_with(b"PK\x03\x04"));
+        let dossier_raw = std::fs::read(&dossier_path)?;
+        assert!(dossier_raw.starts_with(b"%PDF-1.7"));
 
         let _ = std::fs::remove_file(&svg_path);
         let _ = std::fs::remove_file(&pdf_path);
         let _ = std::fs::remove_file(&dxf_path);
         let _ = std::fs::remove_file(&csv_path);
+        let _ = std::fs::remove_file(&xlsx_path);
+        let _ = std::fs::remove_file(&dossier_path);
         Ok(())
     }
 }

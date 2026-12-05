@@ -1,6 +1,7 @@
 //! Live 2D sheet engine, symbolic slicing, analytic HLR, and SVG/PDF/PDF-A/DXF export.
 
 pub mod dimension;
+pub mod dossier;
 pub mod error;
 pub mod export_dxf;
 pub mod export_pdf;

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use aecr_ai::DiffReviewStatus;
 use aecr_cost::format_minor_units;
+use aecr_draw::dossier::BeamDiagramSeries;
 use aecr_draw::{DrawingLayer, SheetPrimitive, TextAlign};
 use aecr_pig::VerificationState;
 use aecr_sync::CdeState;
@@ -17,14 +18,16 @@ use crate::components::ai_panel::AiPanel;
 use crate::components::cde_panel::CdePanel;
 use crate::components::icons::{IconPlay, IconRedo, IconUndo};
 use crate::components::viewport::Viewport;
-use crate::io::{SheetExportFormat, export_boq_csv, export_sheet_file};
+use crate::io::{
+    SheetExportFormat, export_boq_csv, export_boq_xlsx, export_dossier_pdf, export_sheet_file,
+};
 use crate::state::AppState;
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 /// Full-canvas 2D architectural plan sheet view rendered live via `aecr-draw` as native RSX SVG.
 #[component]
 pub fn PlanSheet2DView() -> Element {
-    let mut state = use_context::<Signal<AppState>>();
+    let state = use_context::<Signal<AppState>>();
 
     let (evaluated_sheet, rev, node_count) = {
         let app = state.read();
@@ -35,19 +38,10 @@ pub fn PlanSheet2DView() -> Element {
         )
     };
 
-    let mut run_export = move |format: SheetExportFormat,
-                               ext: &'static str,
-                               label: &'static str| {
-        let mut app = state.write();
-        let path = temp_export_path("aecr_sheet_a101", ext);
-        match export_sheet_file(&app, &path, format) {
-            Ok(bytes) => {
-                app.status_message = format!("Exported {label} ({bytes} B) -> {}", path.display());
-            }
-            Err(err) => {
-                app.status_message = format!("{label} export error: {err}");
-            }
-        }
+    let run_export = move |format: SheetExportFormat, ext: &'static str, label: &'static str| {
+        export_to_temp(state, "aecr_sheet_a101", ext, label, label, |app, path| {
+            export_sheet_file(app, path, format)
+        });
     };
 
     rsx! {
@@ -135,13 +129,14 @@ pub fn PlanSheet2DView() -> Element {
     }
 }
 
+fn rgb_hex(rgb: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+}
+
 fn render_sheet_primitive(idx: usize, prim: SheetPrimitive, sheet_height_mm: f64) -> Element {
     let layer = prim.layer();
     let style = layer.style();
-    let hex = format!(
-        "#{:02x}{:02x}{:02x}",
-        style.rgb[0], style.rgb[1], style.rgb[2]
-    );
+    let hex = rgb_hex(style.rgb);
     let lw = format!("{:.3}", (style.lineweight_mm * 1.15).max(0.24));
     let dash = style.linetype.svg_dasharray().unwrap_or("");
     let to_y = |y_mm: f64| sheet_height_mm - y_mm;
@@ -303,10 +298,7 @@ fn render_sheet_text_overlay(
         return rsx! {};
     };
     let style = layer.style();
-    let hex = format!(
-        "#{:02x}{:02x}{:02x}",
-        style.rgb[0], style.rgb[1], style.rgb[2]
-    );
+    let hex = rgb_hex(style.rgb);
     let left_pct = (pos[0] / sheet_width_mm) * 100.0;
     let top_pct = ((sheet_height_mm - pos[1]) / sheet_height_mm) * 100.0;
     let px_per_mm = 678.0 / sheet_height_mm;
@@ -332,7 +324,7 @@ fn render_sheet_text_overlay(
 /// Full-canvas 5D Bill of Quantities view with 4 KPI summary cards and tabular breakdown.
 #[component]
 pub fn CostBoq5DView() -> Element {
-    let mut state = use_context::<Signal<AppState>>();
+    let state = use_context::<Signal<AppState>>();
 
     let (boq, variation_delta_label, pending_groups) = {
         let app = state.read();
@@ -389,19 +381,30 @@ pub fn CostBoq5DView() -> Element {
                 }
                 div { class: "view-actions",
                     button {
+                        class: "btn",
+                        onclick: move |_| {
+                            export_to_temp(
+                                state,
+                                "aecr_boq",
+                                "xlsx",
+                                "BOQ XLSX",
+                                "XLSX",
+                                export_boq_xlsx,
+                            );
+                        },
+                        "Export XLSX"
+                    }
+                    button {
                         class: "btn btn-active",
                         onclick: move |_| {
-                            let mut app = state.write();
-                            let path = temp_export_path("aecr_boq", "csv");
-                            match export_boq_csv(&app, &path) {
-                                Ok(bytes) => {
-                                    app.status_message =
-                                        format!("Exported BOQ CSV ({bytes} B) -> {}", path.display());
-                                }
-                                Err(err) => {
-                                    app.status_message = format!("CSV export error: {err}");
-                                }
-                            }
+                            export_to_temp(
+                                state,
+                                "aecr_boq",
+                                "csv",
+                                "BOQ CSV",
+                                "CSV",
+                                export_boq_csv,
+                            );
                         },
                         "Export CSV"
                     }
@@ -503,6 +506,20 @@ pub fn CodeAuditView() -> Element {
                 }
                 div { class: "view-actions",
                     button {
+                        class: "btn",
+                        onclick: move |_| {
+                            export_to_temp(
+                                state,
+                                "aecr_dossier",
+                                "pdf",
+                                "Dossier PDF/A-2b",
+                                "Dossier PDF",
+                                export_dossier_pdf,
+                            );
+                        },
+                        "Export Dossier PDF"
+                    }
+                    button {
                         class: "btn-primary-pill",
                         onclick: move |_| {
                             let mut app = state.write();
@@ -535,6 +552,8 @@ pub fn CodeAuditView() -> Element {
                 }
             }
 
+            {render_beam_diagram_card()}
+
             div { class: "studio-card table-card",
                 div { class: "card-header",
                     span { class: "card-title", "Verification Registry" }
@@ -566,11 +585,14 @@ pub fn CodeAuditView() -> Element {
                                     let summary = if rec.diagnostics.is_empty() {
                                         "Pass — no findings".to_owned()
                                     } else {
-                                        rec.diagnostics
-                                            .iter()
-                                            .map(|d| format!("[{}] {}", d.code, d.message))
-                                            .collect::<Vec<_>>()
-                                            .join(" · ")
+                                        let mut out = String::new();
+                                        for (idx, d) in rec.diagnostics.iter().enumerate() {
+                                            if idx > 0 {
+                                                out.push_str(" · ");
+                                            }
+                                            let _ = write!(out, "[{}] {}", d.code, d.message);
+                                        }
+                                        out
                                     };
                                     rsx! {
                                         tr { key: "{rec.check:?}",
@@ -827,6 +849,208 @@ pub fn CommandLogView() -> Element {
             }
         }
     }
+}
+
+fn render_beam_diagram_card() -> Element {
+    let beam =
+        BeamDiagramSeries::simply_supported_udl("BM-01 Primary Roof Beam", 6.0, 18.0, 0.72, 25);
+    let (v_poly, v_area, v_zero_y, v_peak_pt) = build_svg_curve(
+        &beam.stations_m,
+        &beam.shear_kn,
+        beam.span_m,
+        16.0,
+        12.0,
+        320.0,
+        88.0,
+    );
+    let (m_poly, m_area, m_zero_y, m_peak_pt) = build_svg_curve(
+        &beam.stations_m,
+        &beam.moment_knm,
+        beam.span_m,
+        364.0,
+        12.0,
+        320.0,
+        88.0,
+    );
+
+    rsx! {
+        div { class: "studio-card",
+            div { class: "card-header",
+                span { class: "card-title", "Structural Beam Diagram · BM-01 Primary Roof Beam" }
+                span { class: "pill-badge badge-success tabular-nums", "UTIL 72% · PASS" }
+            }
+            div { class: "card-body",
+                div { class: "plan-sheet-meta",
+                    span { class: "field-value-mono tabular-nums", "L = 6.00 m · w = 18.0 kN/m" }
+                    span { class: "field-label tabular-nums", "Vmax = ±54.0 kN (wL/2) · Mmax = 81.0 kN·m (wL²/8)" }
+                }
+                svg {
+                    width: "700",
+                    height: "120",
+                    view_box: "0 0 700 120",
+                    fill: "none",
+                    // Left panel: Shear Force V(x)
+                    rect {
+                        x: "16",
+                        y: "12",
+                        width: "320",
+                        height: "88",
+                        rx: "4",
+                        fill: "#0f172a",
+                        stroke: "#334155",
+                        stroke_width: "1",
+                    }
+                    line {
+                        x1: "16",
+                        y1: "{v_zero_y:.2}",
+                        x2: "336",
+                        y2: "{v_zero_y:.2}",
+                        stroke: "#64748b",
+                        stroke_width: "1",
+                        stroke_dasharray: "4,3",
+                    }
+                    polygon {
+                        points: "{v_area}",
+                        fill: "rgba(56,189,248,0.24)",
+                        stroke: "none",
+                    }
+                    polyline {
+                        points: "{v_poly}",
+                        fill: "none",
+                        stroke: "#38bdf8",
+                        stroke_width: "2",
+                        stroke_linejoin: "round",
+                        stroke_linecap: "round",
+                    }
+                    circle {
+                        cx: "{v_peak_pt[0]:.2}",
+                        cy: "{v_peak_pt[1]:.2}",
+                        r: "3.5",
+                        fill: "#38bdf8",
+                    }
+                    // Right panel: Bending Moment M(x)
+                    rect {
+                        x: "364",
+                        y: "12",
+                        width: "320",
+                        height: "88",
+                        rx: "4",
+                        fill: "#0f172a",
+                        stroke: "#334155",
+                        stroke_width: "1",
+                    }
+                    line {
+                        x1: "364",
+                        y1: "{m_zero_y:.2}",
+                        x2: "684",
+                        y2: "{m_zero_y:.2}",
+                        stroke: "#64748b",
+                        stroke_width: "1",
+                        stroke_dasharray: "4,3",
+                    }
+                    polygon {
+                        points: "{m_area}",
+                        fill: "rgba(245,158,11,0.24)",
+                        stroke: "none",
+                    }
+                    polyline {
+                        points: "{m_poly}",
+                        fill: "none",
+                        stroke: "#f59e0b",
+                        stroke_width: "2",
+                        stroke_linejoin: "round",
+                        stroke_linecap: "round",
+                    }
+                    circle {
+                        cx: "{m_peak_pt[0]:.2}",
+                        cy: "{m_peak_pt[1]:.2}",
+                        r: "3.5",
+                        fill: "#f59e0b",
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn build_svg_curve(
+    stations: &[f64],
+    values: &[f64],
+    span_m: f64,
+    x0: f64,
+    y0: f64,
+    w: f64,
+    h: f64,
+) -> (String, String, f64, [f64; 2]) {
+    let count = stations.len().min(values.len());
+    let mut min_v = 0.0_f64;
+    let mut max_v = 0.0_f64;
+    let mut peak_abs = 0.0_f64;
+    let mut peak_x = 0.0_f64;
+    let mut peak_val = 0.0_f64;
+
+    for (&x, &v) in stations.iter().zip(values.iter()) {
+        min_v = min_v.min(v);
+        max_v = max_v.max(v);
+        if v.abs() >= peak_abs {
+            peak_abs = v.abs();
+            peak_val = v;
+            peak_x = x;
+        }
+    }
+
+    let bound = peak_abs.max(1e-6);
+    let (v_lo, v_hi) = if min_v < 0.0 && max_v > 0.0 {
+        (-bound * 1.15, bound * 1.15)
+    } else {
+        (-bound * 0.12, bound * 1.15)
+    };
+    let v_span = (v_hi - v_lo).max(1e-6);
+
+    let pad = 8.0;
+    let plot_y0 = y0 + pad;
+    let plot_h = (h - 2.0 * pad).max(8.0);
+    let map_x = |x_m: f64| x0 + (x_m / span_m).clamp(0.0, 1.0) * w;
+    let map_y = |v: f64| plot_y0 + plot_h - ((v - v_lo) / v_span).clamp(0.0, 1.0) * plot_h;
+    let y_zero = map_y(0.0);
+
+    let mut poly = String::with_capacity(count * 16);
+    let mut area = String::with_capacity((count + 2) * 16);
+    let mut pts = stations.iter().zip(values.iter());
+    if count >= 2
+        && let Some((&x_first, &v_first)) = pts.next()
+    {
+        let first_x = map_x(x_first);
+        let first_y = map_y(v_first);
+        let _ = write!(area, "{first_x:.2},{y_zero:.2} {first_x:.2},{first_y:.2}");
+        let _ = write!(poly, "{first_x:.2},{first_y:.2}");
+        let mut last_x = first_x;
+        for (&x, &v) in pts {
+            let sx = map_x(x);
+            let sy = map_y(v);
+            last_x = sx;
+            let _ = write!(poly, " {sx:.2},{sy:.2}");
+            let _ = write!(area, " {sx:.2},{sy:.2}");
+        }
+        let _ = write!(area, " {last_x:.2},{y_zero:.2}");
+    }
+    (poly, area, y_zero, [map_x(peak_x), map_y(peak_val)])
+}
+
+fn export_to_temp(
+    mut state: Signal<AppState>,
+    stem: &str,
+    ext: &str,
+    ok_label: &str,
+    err_label: &str,
+    export_fn: impl FnOnce(&AppState, &std::path::Path) -> Result<usize, crate::error::AppError>,
+) {
+    let mut app = state.write();
+    let path = temp_export_path(stem, ext);
+    app.status_message = match export_fn(&app, &path) {
+        Ok(bytes) => format!("Exported {ok_label} ({bytes} B) -> {}", path.display()),
+        Err(err) => format!("{err_label} export error: {err}"),
+    };
 }
 
 fn temp_export_path(stem: &str, ext: &str) -> PathBuf {
