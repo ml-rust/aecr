@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0
+
+- `aecr`: add `aecr::analytical` bidirectional bridges for SAF (Structural Analytical Format), EPANET 2.2 `.inp`, and EPA SWMM 5.x `.inp`.
+- `aecr-cost`: add pure-Rust multi-sheet OOXML `.xlsx` BOQ export (`to_xlsx_bytes`) and parametric 3D RC rebar cage generators with BS 8666:2020 Bar Bending Schedule compilation (`rebar`).
+- `aecr-draw`: add ISO 19005-2 PDF/A-2b engineering calculation dossier exporter and vector SVG shear/moment diagram renderer (`dossier`).
+- `aecr-view`: expose `WgpuScenePipeline::render_to_view` and `create_depth_texture` for external surface embedding.
+- `aecr-cli`: add `boq --format xlsx`, `bbs`, `dossier`, and `export --format ifc|saf|epanet|swmm` subcommands.
+- `aecr-app`: add pure-Rust `dioxus-native` AECR Studio desktop workbench (dark/light themes, 3D/2D views, 5D BOQ + BBS, AI Spatial Diff, ISO 19650 CDE, `Cmd+K` command palette, and headless screenshot capture).
+
 ## 0.2.0
 
 - `aecr-pig`: wire Tier 2 background physics verification to `femr`, `electr`, and `mepr` with `F64`/`F32` parity and CDE promotion gates. Enable `store` feature for `redb` + `rkyv` ACID binary persistence.
