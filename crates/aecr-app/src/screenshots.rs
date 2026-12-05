@@ -33,30 +33,34 @@ pub struct ScreenshotSpec {
     pub width: u32,
     /// Output image height in physical pixels.
     pub height: u32,
+    /// Whether the `Cmd+K` command palette modal overlay is open during capture.
+    pub open_command_palette: bool,
 }
 
-/// Returns the default matrix of 6 `AECR Studio` views across both `Dark` and `Light`
-/// themes at `1440 x 900`.
+/// Returns the default matrix of 7 `AECR Studio` presets across both `Dark` and `Light`
+/// themes at `1440 x 900` (14 PNGs total).
 #[must_use]
 pub fn default_studio_shots() -> Vec<ScreenshotSpec> {
-    const VIEWS: &[(&str, StudioView)] = &[
-        ("studio-3d-model", StudioView::Model3D),
-        ("studio-2d-sheet", StudioView::PlanSheet2D),
-        ("studio-5d-boq", StudioView::CostBoq5D),
-        ("studio-code-audit", StudioView::CodeAudit),
-        ("studio-ai-diff", StudioView::AiDiff),
-        ("studio-sync-cde", StudioView::SyncCde),
+    const VIEWS: &[(&str, StudioView, bool)] = &[
+        ("studio-3d-model", StudioView::Model3D, false),
+        ("studio-2d-sheet", StudioView::PlanSheet2D, false),
+        ("studio-5d-boq", StudioView::CostBoq5D, false),
+        ("studio-code-audit", StudioView::CodeAudit, false),
+        ("studio-ai-diff", StudioView::AiDiff, false),
+        ("studio-sync-cde", StudioView::SyncCde, false),
+        ("studio-command-palette", StudioView::Model3D, true),
     ];
 
     let mut shots = Vec::with_capacity(VIEWS.len() * 2);
     for theme in [ThemeMode::Dark, ThemeMode::Light] {
-        for &(slug, view) in VIEWS {
+        for &(slug, view, open_command_palette) in VIEWS {
             shots.push(ScreenshotSpec {
                 slug,
                 view,
                 theme,
                 width: DEFAULT_SHOT_WIDTH,
                 height: DEFAULT_SHOT_HEIGHT,
+                open_command_palette,
             });
         }
     }
@@ -88,6 +92,7 @@ pub fn render_shot_rgba8(spec: &ScreenshotSpec) -> Result<Vec<u8>, AppError> {
         StudioRootProps {
             initial_view: spec.view,
             initial_theme: spec.theme,
+            open_command_palette: spec.open_command_palette,
         },
     );
 
@@ -195,13 +200,18 @@ mod tests {
     use crate::state::{StudioView, ThemeMode};
 
     #[test]
-    fn default_studio_shots_covers_six_views_in_both_themes() {
+    fn default_studio_shots_covers_seven_views_in_both_themes() {
         let shots = default_studio_shots();
-        assert_eq!(shots.len(), 12);
+        assert_eq!(shots.len(), 14);
         let dark_count = shots.iter().filter(|s| s.theme == ThemeMode::Dark).count();
         let light_count = shots.iter().filter(|s| s.theme == ThemeMode::Light).count();
-        assert_eq!(dark_count, 6);
-        assert_eq!(light_count, 6);
+        assert_eq!(dark_count, 7);
+        assert_eq!(light_count, 7);
+        let palette_shots = shots
+            .iter()
+            .filter(|s| s.slug == "studio-command-palette" && s.open_command_palette)
+            .count();
+        assert_eq!(palette_shots, 2);
     }
 
     #[test]
@@ -212,6 +222,7 @@ mod tests {
             theme: ThemeMode::Dark,
             width: 640,
             height: 400,
+            open_command_palette: false,
         };
 
         let rgba = render_shot_rgba8(&spec)?;

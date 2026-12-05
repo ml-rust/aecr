@@ -19,7 +19,9 @@ pub enum ShortcutAction {
     ToggleProjection,
     /// Switch the viewport shading or overlay mode (`1`..`4`).
     SetRenderMode(RenderMode),
-    /// Clear the active element selection (`Escape`).
+    /// Toggle the `Cmd+K` command palette modal (`Ctrl/Cmd+K`).
+    ToggleCommandPalette,
+    /// Clear the active element selection or close the command palette (`Escape`).
     ClearSelection,
     /// Delete the currently selected PIG elements (`Delete` or `Backspace`).
     DeleteSelected,
@@ -76,6 +78,7 @@ pub fn match_shortcut(chord: &KeyChord) -> Option<ShortcutAction> {
 
     if chord.primary_mod {
         return match (chord.key.as_str(), chord.shift) {
+            ("k", false) => Some(ShortcutAction::ToggleCommandPalette),
             ("z", false) => Some(ShortcutAction::Undo),
             ("z", true) | ("y", false) => Some(ShortcutAction::Redo),
             _ => None,
@@ -108,6 +111,14 @@ mod tests {
 
     #[test]
     fn matches_undo_redo_and_viewport_chords() {
+        assert_eq!(
+            match_shortcut(&KeyChord::new(true, false, false, "k")),
+            Some(ShortcutAction::ToggleCommandPalette)
+        );
+        assert_eq!(
+            match_shortcut(&KeyChord::new(true, false, false, "K")),
+            Some(ShortcutAction::ToggleCommandPalette)
+        );
         assert_eq!(
             match_shortcut(&KeyChord::new(true, false, false, "z")),
             Some(ShortcutAction::Undo)

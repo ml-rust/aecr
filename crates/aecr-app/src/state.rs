@@ -283,6 +283,8 @@ pub struct AppState {
     pub theme: ThemeMode,
     /// Active full-canvas AECR Studio view selected in the left navigation rail.
     pub studio_view: StudioView,
+    /// Whether the `Cmd+K` command palette modal overlay is currently open.
+    pub command_palette_open: bool,
     /// Human-readable status message shown in the status bar.
     pub status_message: String,
     /// Last known viewport dimensions `(width, height)` in pixels.
@@ -733,6 +735,7 @@ impl AppState {
             active_dock_tab: DockTab::Diagnostics,
             theme: ThemeMode::Dark,
             studio_view: StudioView::Model3D,
+            command_palette_open: false,
             status_message: status_message.into(),
             viewport_size: (DEFAULT_VIEWPORT_W, DEFAULT_VIEWPORT_H),
             scene_revision: 1,
@@ -779,6 +782,16 @@ impl AppState {
             self.status_message = format!("View: {}", view.label());
             self.bump_scene_revision();
         }
+    }
+
+    /// Toggles the `Cmd+K` command palette modal visibility.
+    pub fn toggle_command_palette(&mut self) {
+        self.command_palette_open = !self.command_palette_open;
+    }
+
+    /// Explicitly opens or closes the `Cmd+K` command palette modal.
+    pub fn set_command_palette_open(&mut self, open: bool) {
+        self.command_palette_open = open;
     }
 
     /// Builds a configured 2D architectural plan [`DrawingSheet`] from `self.bus.graph()`.
@@ -1399,7 +1412,14 @@ impl AppState {
             ShortcutAction::ToggleSectionBox => self.toggle_section_box(),
             ShortcutAction::ToggleProjection => self.toggle_projection()?,
             ShortcutAction::SetRenderMode(mode) => self.set_render_mode(mode),
-            ShortcutAction::ClearSelection => self.select_node(None),
+            ShortcutAction::ToggleCommandPalette => self.toggle_command_palette(),
+            ShortcutAction::ClearSelection => {
+                if self.command_palette_open {
+                    self.set_command_palette_open(false);
+                } else {
+                    self.select_node(None);
+                }
+            }
             ShortcutAction::DeleteSelected => {
                 if !self.selected.is_empty() {
                     let _ = self.delete_selected()?;
@@ -1779,6 +1799,16 @@ mod tests {
 
         state.execute_shortcut(ShortcutAction::ToggleSectionBox)?;
         assert!(state.section_enabled);
+
+        assert!(!state.command_palette_open);
+        state.execute_shortcut(ShortcutAction::ToggleCommandPalette)?;
+        assert!(state.command_palette_open);
+
+        // Escape closes the open command palette without clearing active selection.
+        state.select_node(Some(NodeId(10)));
+        state.execute_shortcut(ShortcutAction::ClearSelection)?;
+        assert!(!state.command_palette_open);
+        assert_eq!(state.primary_selected(), Some(NodeId(10)));
         Ok(())
     }
 

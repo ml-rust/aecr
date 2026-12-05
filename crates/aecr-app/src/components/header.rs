@@ -89,7 +89,15 @@ pub fn Header() -> Element {
                             span { class: "header-search-placeholder", "Search or run command..." }
                         }
                     }
-                    span { class: "kbd-chip", "Cmd K" }
+                    button {
+                        class: "kbd-chip kbd-chip-btn",
+                        r#type: "button",
+                        title: "Open Command Palette (Cmd+K)",
+                        onclick: move |_| {
+                            state.write().toggle_command_palette();
+                        },
+                        "Cmd K"
+                    }
                 }
             }
 

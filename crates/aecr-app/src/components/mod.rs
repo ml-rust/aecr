@@ -2,6 +2,7 @@
 
 mod ai_panel;
 mod cde_panel;
+mod command_palette;
 mod header;
 mod icons;
 mod inspector;

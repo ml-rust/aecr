@@ -8,6 +8,7 @@ use dioxus_native::winit::event::{ElementState, WindowEvent};
 use dioxus_native::winit::keyboard::ModifiersState;
 use dioxus_native::winit::window::Window;
 
+use crate::components::command_palette::CommandPalette;
 use crate::components::header::Header;
 use crate::components::inspector::Inspector;
 use crate::components::model_views::{
@@ -34,6 +35,9 @@ pub struct StudioRootProps {
     /// Initial color theme (`Dark` or `Light`).
     #[props(default = ThemeMode::Dark)]
     pub initial_theme: ThemeMode,
+    /// Whether the `Cmd+K` command palette modal starts open (used by headless screenshot presets).
+    #[props(default)]
+    pub open_command_palette: bool,
 }
 
 /// Top-level zero-arg Dioxus Native component for desktop launcher and default tests.
@@ -52,12 +56,14 @@ pub fn RootApp() -> Element {
 pub fn StudioRoot(props: StudioRootProps) -> Element {
     let initial_view = props.initial_view;
     let initial_theme = props.initial_theme;
+    let open_command_palette = props.open_command_palette;
 
     let init_result = use_hook(|| {
         AppState::with_rich_demo_scene()
             .map(|mut s| {
                 s.set_theme(initial_theme);
                 s.set_studio_view(initial_view);
+                s.set_command_palette_open(open_command_palette);
                 s
             })
             .map_err(|e| e.to_string())
@@ -83,10 +89,14 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         CopyValue::new(new_shared_bridge(&snapshot))
     });
 
-    let (active_view, active_theme) = {
+    let (active_view, active_theme, palette_open) = {
         let current = state.read();
         sync_bridge(&bridge.read(), &current);
-        (current.studio_view, current.theme)
+        (
+            current.studio_view,
+            current.theme,
+            current.command_palette_open,
+        )
     };
 
     let has_window = try_consume_context::<Arc<dyn Window>>().is_some();
@@ -124,6 +134,9 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                     }
                 }
                 StatusBar {}
+            }
+            if palette_open {
+                CommandPalette {}
             }
         }
     }
@@ -185,10 +198,20 @@ mod tests {
                     StudioRootProps {
                         initial_view: view,
                         initial_theme: theme,
+                        open_command_palette: false,
                     },
                 );
                 dom.rebuild_in_place();
             }
+            let mut palette_dom = VirtualDom::new_with_props(
+                StudioRoot,
+                StudioRootProps {
+                    initial_view: StudioView::Model3D,
+                    initial_theme: theme,
+                    open_command_palette: true,
+                },
+            );
+            palette_dom.rebuild_in_place();
         }
     }
 
