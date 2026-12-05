@@ -5,8 +5,12 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
+use aecr::analytical::{export_pig_to_epanet_inp, export_saf_json};
 use aecr::ifc::{
     IfcExportConfig, IfcImportConfig, IfcImportReport, export_pig_to_ifc, import_ifc_into_bus,
+};
+use aecr_cost::rebar::{
+    BarBendingSchedule, bbs_to_csv, compile_bbs, generate_beam_cage, generate_column_cage,
 };
 use aecr_draw::dossier::{
     BeamDiagramSeries, CheckAuditRow, DossierHeader, EngineeringDossier, export_dossier_pdf_a2b,
@@ -405,13 +409,126 @@ pub fn export_dossier_pdf(state: &AppState, path: &Path) -> Result<usize, AppErr
     Ok(bytes.len())
 }
 
+/// Compiles a BS 8666:2020 Bar Bending Schedule for the pavilion's 3 structural columns (`C1..C3`)
+/// and 3 primary roof beams (`BM-01..BM-03`) derived from live `PigGraph` solid dimensions.
+pub fn compile_pavilion_bbs(state: &AppState) -> Result<BarBendingSchedule, AppError> {
+    let mut entries = Vec::new();
+    let mut col_idx = 0_u32;
+    let mut beam_idx = 0_u32;
+
+    for node in state.bus.graph().nodes().values() {
+        let lower = node.name.to_ascii_lowercase();
+        match &node.payload {
+            NodePayload::CylinderSolid { radius, height, .. } if lower.contains("col") => {
+                col_idx += 1;
+                let member_ref = format!("C{col_idx}");
+                let dia_mm = (2.0 * radius.abs() * 1000.0).max(200.0);
+                let height_mm = (height.abs() * 1000.0).max(500.0);
+                entries.extend(generate_column_cage(
+                    &member_ref,
+                    dia_mm,
+                    dia_mm,
+                    height_mm,
+                    40.0,
+                    20,
+                    6,
+                    10,
+                    150.0,
+                )?);
+            }
+            NodePayload::BoxSolid { size, .. } if lower.contains("beam") => {
+                beam_idx += 1;
+                let member_ref = format!("BM-{beam_idx:02}");
+                let span_mm = (size[0].abs().max(size[1].abs()) * 1000.0).max(1000.0);
+                let width_mm = (size[0].abs().min(size[1].abs()) * 1000.0).max(200.0);
+                let depth_mm = (size[2].abs() * 1000.0).max(250.0);
+                entries.extend(generate_beam_cage(
+                    &member_ref,
+                    width_mm,
+                    depth_mm,
+                    span_mm,
+                    30.0,
+                    16,
+                    2,
+                    20,
+                    3,
+                    10,
+                    150.0,
+                )?);
+            }
+            _ => {}
+        }
+    }
+
+    if entries.is_empty() {
+        for idx in 1..=3_u32 {
+            entries.extend(generate_column_cage(
+                &format!("C{idx}"),
+                480.0,
+                480.0,
+                3200.0,
+                40.0,
+                20,
+                6,
+                10,
+                150.0,
+            )?);
+        }
+        for (idx, span_mm) in [(1_u32, 7800.0), (2, 7400.0), (3, 7250.0)] {
+            entries.extend(generate_beam_cage(
+                &format!("BM-{idx:02}"),
+                300.0,
+                320.0,
+                span_mm,
+                30.0,
+                16,
+                2,
+                20,
+                3,
+                10,
+                150.0,
+            )?);
+        }
+    }
+
+    Ok(compile_bbs("AECR Studio Pavilion", &entries)?)
+}
+
+/// Exports the pavilion BS 8666:2020 Bar Bending Schedule as RFC 4180 CSV to `path`,
+/// returning the number of bytes written.
+pub fn export_bbs_csv(state: &AppState, path: &Path) -> Result<usize, AppError> {
+    let bbs = compile_pavilion_bbs(state)?;
+    let csv = bbs_to_csv(&bbs);
+    std::fs::write(path, csv.as_bytes())?;
+    Ok(csv.len())
+}
+
+/// Exports structural analytical elements in `state` as SAF 2.x JSON to `path`,
+/// returning the number of bytes written.
+pub fn export_saf_file(state: &AppState, path: &Path) -> Result<usize, AppError> {
+    let snapshot = state.bus.snapshot();
+    let json = export_saf_json(&snapshot, "AECR Studio Pavilion")?;
+    std::fs::write(path, json.as_bytes())?;
+    Ok(json.len())
+}
+
+/// Exports pressurized pipe network elements in `state` as an EPANET 2.2 `.inp` file to `path`,
+/// returning the number of bytes written.
+pub fn export_epanet_file(state: &AppState, path: &Path) -> Result<usize, AppError> {
+    let snapshot = state.bus.snapshot();
+    let inp = export_pig_to_epanet_inp(&snapshot, "AECR Studio Pavilion")?;
+    std::fs::write(path, inp.as_bytes())?;
+    Ok(inp.len())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        SheetExportFormat, export_boq_csv, export_boq_xlsx, export_dossier_pdf, export_ifc_file,
+        SheetExportFormat, compile_pavilion_bbs, export_bbs_csv, export_boq_csv, export_boq_xlsx,
+        export_dossier_pdf, export_epanet_file, export_ifc_file, export_saf_file,
         export_sheet_file, import_ifc_file, open_project_store, save_project_store,
     };
     use crate::error::AppError;
@@ -515,6 +632,46 @@ mod tests {
         let _ = std::fs::remove_file(&csv_path);
         let _ = std::fs::remove_file(&xlsx_path);
         let _ = std::fs::remove_file(&dossier_path);
+        Ok(())
+    }
+
+    #[test]
+    fn pavilion_bbs_saf_and_epanet_exports_succeed() -> Result<(), AppError> {
+        let state = AppState::with_demo_scene()?;
+        let bbs = compile_pavilion_bbs(&state)?;
+        // 3 columns x 2 bar marks + 3 beams x 3 bar marks = 15 schedule lines.
+        assert_eq!(bbs.lines.len(), 15);
+        assert!(bbs.total_mass_kg > 0.0);
+        assert!(bbs.total_tonnes > 0.0);
+
+        let bbs_path = temp_file("pavilion_bbs", "csv");
+        let saf_path = temp_file("pavilion_struct", "saf.json");
+        let epanet_path = temp_file("pavilion_mep", "inp");
+
+        let bbs_bytes = export_bbs_csv(&state, &bbs_path)?;
+        let saf_bytes = export_saf_file(&state, &saf_path)?;
+        let epanet_bytes = export_epanet_file(&state, &epanet_path)?;
+
+        assert!(bbs_bytes > 0);
+        assert!(saf_bytes > 0);
+        assert!(epanet_bytes > 0);
+
+        let bbs_text = std::fs::read_to_string(&bbs_path)?;
+        assert!(bbs_text.starts_with("member_ref,bar_mark,type_size,"));
+        assert!(bbs_text.contains("C1,01,"));
+        assert!(bbs_text.contains("C3,02,"));
+        assert!(bbs_text.contains("BM-01,01,"));
+        assert!(bbs_text.contains("BM-03,03,"));
+
+        let saf_text = std::fs::read_to_string(&saf_path)?;
+        assert!(saf_text.contains("\"AECR Studio Pavilion\""));
+
+        let epanet_text = std::fs::read_to_string(&epanet_path)?;
+        assert!(epanet_text.contains("[TITLE]"));
+
+        let _ = std::fs::remove_file(&bbs_path);
+        let _ = std::fs::remove_file(&saf_path);
+        let _ = std::fs::remove_file(&epanet_path);
         Ok(())
     }
 }

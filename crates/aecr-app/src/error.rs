@@ -37,6 +37,9 @@ pub enum AppError {
     /// IFC STEP Part 21 import or export error.
     #[error("IFC error: {0}")]
     Ifc(#[from] AecrIfcError),
+    /// Analytical exchange (`SAF`, `EPANET`, `SWMM`) error.
+    #[error("analytical exchange error: {0}")]
+    Analytical(#[from] aecr::analytical::AnalyticalError),
     /// Filesystem I/O error during save, open, import, or export.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

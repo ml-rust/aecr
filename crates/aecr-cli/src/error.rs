@@ -60,4 +60,12 @@ pub enum CliError {
     /// CAD HLR projection or section slicing error.
     #[error("CAD HLR error: {0}")]
     CadrHlr(#[from] cadr::hlr::HlrError),
+
+    /// IFC4 / IFC4.3 STEP Part 21 import or export error.
+    #[error("IFC export error: {0}")]
+    Ifc(#[from] aecr::AecrIfcError),
+
+    /// Analytical exchange (`SAF`, `EPANET`, `SWMM`) error.
+    #[error("analytical exchange error: {0}")]
+    Analytical(#[from] aecr::analytical::AnalyticalError),
 }

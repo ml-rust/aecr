@@ -8,8 +8,9 @@ use aecr_sync::CdeState;
 use crate::ai_bridge::{list_mcp_tools, run_ai_boq_summary, run_ai_tool_call, run_ai_tool_json};
 use crate::error::AppError;
 use crate::io::{
-    SheetExportFormat, export_boq_csv, export_boq_xlsx, export_dossier_pdf, export_ifc_file,
-    export_sheet_file, import_ifc_file, open_project_store, save_project_store,
+    SheetExportFormat, export_bbs_csv, export_boq_csv, export_boq_xlsx, export_dossier_pdf,
+    export_ifc_file, export_saf_file, export_sheet_file, import_ifc_file, open_project_store,
+    save_project_store,
 };
 use crate::state::{AppState, WorkspaceRole};
 
@@ -23,7 +24,7 @@ borrow | release | promote <shared|published> [waiver] | \
 ai-tools | ai-failing | ai-boq | ai <json> | \
 save <path> | open <path> | export-ifc <path> | import-ifc <path> | \
 export-svg <path> | export-pdf <path> | export-dxf <path> | export-boq <path> | \
-export-xlsx <path> | export-dossier <path>";
+export-xlsx <path> | export-dossier <path> | export-bbs <path> | export-saf <path>";
 
 /// Parsed workbench command emitted by [`parse_command_line`].
 #[derive(Debug, Clone, PartialEq)]
@@ -123,6 +124,10 @@ pub enum ParsedCommand {
     ExportXlsx(PathBuf),
     /// Export the engineering calculation dossier as ISO 19005-2 PDF/A-2b.
     ExportDossier(PathBuf),
+    /// Export the BS 8666:2020 Bar Bending Schedule as RFC 4180 CSV.
+    ExportBbs(PathBuf),
+    /// Export the structural analytical model as SAF 2.x JSON.
+    ExportSaf(PathBuf),
 }
 
 /// Parses a single Rhino-style command bar string into a [`ParsedCommand`].
@@ -322,6 +327,14 @@ pub fn parse_command_line(input: &str) -> Result<ParsedCommand, AppError> {
             let [path] = expect_args(verb, args)?;
             Ok(ParsedCommand::ExportDossier(PathBuf::from(path)))
         }
+        "export-bbs" => {
+            let [path] = expect_args(verb, args)?;
+            Ok(ParsedCommand::ExportBbs(PathBuf::from(path)))
+        }
+        "export-saf" => {
+            let [path] = expect_args(verb, args)?;
+            Ok(ParsedCommand::ExportSaf(PathBuf::from(path)))
+        }
         other => Err(AppError::InvalidInput(format!(
             "unknown command '{other}'; type 'help' for available commands"
         ))),
@@ -475,6 +488,17 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
                 "Exported engineering dossier PDF/A-2b ({bytes} bytes) to {}",
                 path.display()
             )
+        }
+        ParsedCommand::ExportBbs(path) => {
+            let bytes = export_bbs_csv(state, &path)?;
+            format!(
+                "Exported BS 8666:2020 BBS CSV ({bytes} bytes) to {}",
+                path.display()
+            )
+        }
+        ParsedCommand::ExportSaf(path) => {
+            let bytes = export_saf_file(state, &path)?;
+            format!("Exported SAF JSON ({bytes} bytes) to {}", path.display())
         }
     };
     state.status_message = msg.clone();
@@ -672,6 +696,8 @@ mod tests {
 
         let help_msg = execute_command_line(&mut state, "help")?;
         assert!(help_msg.contains("export-boq"));
+        assert!(help_msg.contains("export-bbs"));
+        assert!(help_msg.contains("export-saf"));
 
         let _ = execute_command_line(&mut state, "role qs")?;
         assert_eq!(state.workspace_role, WorkspaceRole::CostQs);
@@ -706,6 +732,8 @@ mod tests {
         let boq_path = temp_path("cmd_out", "csv");
         let xlsx_path = temp_path("cmd_out", "xlsx");
         let dossier_path = temp_path("cmd_out", "pdf");
+        let bbs_path = temp_path("cmd_out", "bbs.csv");
+        let saf_path = temp_path("cmd_out", "saf.json");
 
         let _ = execute_command_line(&mut state, &format!("save \"{}\"", store_path.display()))?;
         let _ = execute_command_line(
@@ -736,6 +764,14 @@ mod tests {
             &mut state,
             &format!("export-dossier \"{}\"", dossier_path.display()),
         )?;
+        let _ = execute_command_line(
+            &mut state,
+            &format!("export-bbs \"{}\"", bbs_path.display()),
+        )?;
+        let _ = execute_command_line(
+            &mut state,
+            &format!("export-saf \"{}\"", saf_path.display()),
+        )?;
 
         let saved_hash = state.bus.graph().root_hash();
         let _ = execute_command_line(&mut state, &format!("open \"{}\"", store_path.display()))?;
@@ -756,6 +792,8 @@ mod tests {
             boq_path,
             xlsx_path,
             dossier_path,
+            bbs_path,
+            saf_path,
         ] {
             let _ = std::fs::remove_file(p);
         }

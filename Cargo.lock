@@ -191,6 +191,7 @@ dependencies = [
 name = "aecr-cli"
 version = "0.2.0"
 dependencies = [
+ "aecr",
  "aecr-ai",
  "aecr-codes",
  "aecr-cost",

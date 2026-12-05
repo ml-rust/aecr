@@ -19,7 +19,8 @@ use crate::components::cde_panel::CdePanel;
 use crate::components::icons::{IconPlay, IconRedo, IconUndo};
 use crate::components::viewport::Viewport;
 use crate::io::{
-    SheetExportFormat, export_boq_csv, export_boq_xlsx, export_dossier_pdf, export_sheet_file,
+    SheetExportFormat, compile_pavilion_bbs, export_bbs_csv, export_boq_csv, export_boq_xlsx,
+    export_dossier_pdf, export_saf_file, export_sheet_file,
 };
 use crate::state::AppState;
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
@@ -326,7 +327,7 @@ fn render_sheet_text_overlay(
 pub fn CostBoq5DView() -> Element {
     let state = use_context::<Signal<AppState>>();
 
-    let (boq, variation_delta_label, pending_groups) = {
+    let (boq, bbs, variation_delta_label, pending_groups) = {
         let app = state.read();
         let pending = app
             .diff_session
@@ -348,7 +349,12 @@ pub fn CostBoq5DView() -> Element {
                 },
             )
             .unwrap_or_else(|| "0.00".to_owned());
-        (app.boq.clone(), delta_label, pending)
+        (
+            app.boq.clone(),
+            compile_pavilion_bbs(&app).ok(),
+            delta_label,
+            pending,
+        )
     };
 
     let (total_label, line_count, region_code, currency_code, lines, currency) = match boq {
@@ -380,6 +386,20 @@ pub fn CostBoq5DView() -> Element {
                     }
                 }
                 div { class: "view-actions",
+                    button {
+                        class: "btn",
+                        onclick: move |_| {
+                            export_to_temp(
+                                state,
+                                "aecr_bbs",
+                                "csv",
+                                "BBS CSV",
+                                "BBS",
+                                export_bbs_csv,
+                            );
+                        },
+                        "Export BBS CSV"
+                    }
                     button {
                         class: "btn",
                         onclick: move |_| {
@@ -475,6 +495,63 @@ pub fn CostBoq5DView() -> Element {
                     }
                 }
             }
+
+            div { class: "studio-card table-card",
+                div { class: "card-header",
+                    span { class: "card-title", "BS 8666:2020 Bar Bending Schedule" }
+                    if let Some(ref schedule) = bbs {
+                        span { class: "pill-badge badge-accent tabular-nums",
+                            "{schedule.total_mass_kg:.1} kg ({schedule.total_tonnes:.3} t) · {schedule.lines.len()} marks"
+                        }
+                    } else {
+                        span { class: "pill-badge badge-muted", "Unavailable" }
+                    }
+                }
+                div { class: "card-scroll",
+                    if let Some(schedule) = bbs {
+                        table { class: "studio-table",
+                            thead {
+                                tr {
+                                    th { "Member" }
+                                    th { "Mark" }
+                                    th { "Type/Size" }
+                                    th { "Shape" }
+                                    th { class: "num-col", "Qty" }
+                                    th { class: "num-col", "Cut Len (mm)" }
+                                    th { class: "num-col", "Total Len (m)" }
+                                    th { class: "num-col", "Mass (kg)" }
+                                }
+                            }
+                            tbody {
+                                for line in schedule.lines {
+                                    tr { key: "{line.member_ref}-{line.bar_mark}",
+                                        td { class: "field-value-mono", "{line.member_ref}" }
+                                        td { class: "tabular-nums", "{line.bar_mark}" }
+                                        td { class: "field-value-mono", "{line.type_size}" }
+                                        td { class: "tabular-nums", "{line.shape_code}" }
+                                        td { class: "num-col tabular-nums", "{line.total_bars}" }
+                                        td { class: "num-col tabular-nums", "{line.cutting_length_mm}" }
+                                        td { class: "num-col tabular-nums", "{line.total_length_m:.2}" }
+                                        td { class: "num-col tabular-nums", "{line.total_mass_kg:.2}" }
+                                    }
+                                }
+                                tr {
+                                    td { class: "field-value-mono", "TOTAL" }
+                                    td {}
+                                    td {}
+                                    td {}
+                                    td {}
+                                    td {}
+                                    td { class: "num-col tabular-nums", "{schedule.total_tonnes:.3} t" }
+                                    td { class: "num-col tabular-nums", "{schedule.total_mass_kg:.2}" }
+                                }
+                            }
+                        }
+                    } else {
+                        div { class: "empty-hint", "No reinforcement cages compiled for the active model." }
+                    }
+                }
+            }
         }
     }
 }
@@ -505,6 +582,20 @@ pub fn CodeAuditView() -> Element {
                     }
                 }
                 div { class: "view-actions",
+                    button {
+                        class: "btn",
+                        onclick: move |_| {
+                            export_to_temp(
+                                state,
+                                "aecr_structural",
+                                "saf.json",
+                                "SAF JSON",
+                                "SAF",
+                                export_saf_file,
+                            );
+                        },
+                        "Export SAF"
+                    }
                     button {
                         class: "btn",
                         onclick: move |_| {
@@ -1007,10 +1098,11 @@ fn build_svg_curve(
     };
     let v_span = (v_hi - v_lo).max(1e-6);
 
+    let safe_span = span_m.max(1e-6);
     let pad = 8.0;
     let plot_y0 = y0 + pad;
     let plot_h = (h - 2.0 * pad).max(8.0);
-    let map_x = |x_m: f64| x0 + (x_m / span_m).clamp(0.0, 1.0) * w;
+    let map_x = |x_m: f64| x0 + (x_m / safe_span).clamp(0.0, 1.0) * w;
     let map_y = |v: f64| plot_y0 + plot_h - ((v - v_lo) / v_span).clamp(0.0, 1.0) * plot_h;
     let y_zero = map_y(0.0);
 

@@ -7,8 +7,8 @@ use aecr_cost::RegionCode;
 use aecr_draw::SheetFormat;
 
 use crate::commands::{
-    CommandOutput, ExitCode, cmd_apply, cmd_boq, cmd_check, cmd_draw, cmd_info, cmd_init,
-    cmd_validate,
+    BbsFormat, BoqFormat, CommandOutput, ExitCode, ExportFormat, cmd_apply, cmd_bbs, cmd_boq,
+    cmd_check, cmd_dossier, cmd_draw, cmd_export, cmd_info, cmd_init, cmd_validate,
 };
 use crate::error::CliError;
 use crate::project::DEFAULT_RATE_PACK;
@@ -58,10 +58,37 @@ pub enum CliCommand {
         region: Option<RegionCode>,
         /// Optional built-in rate pack identifier or path to a JSON rate pack file.
         rate_pack: Option<String>,
-        /// Emit CSV when `true`, or JSON when `false`.
-        format_csv: bool,
+        /// Output format (`json`, `csv`, or `xlsx`).
+        format: BoqFormat,
         /// Optional baseline `.aecr`, element JSON, or `BoqDocument` path for VO diffing.
         baseline_path: Option<PathBuf>,
+        /// Optional output file path (required for `xlsx`).
+        out_path: Option<PathBuf>,
+    },
+    /// Generate a BS 8666:2020 Bar Bending Schedule from an `.aecr` project or default RC frame.
+    Bbs {
+        /// Optional input `.aecr` project file path.
+        project_path: Option<PathBuf>,
+        /// Output format (`csv` or `json`).
+        format: BbsFormat,
+        /// Optional output file path (writes to stdout when omitted).
+        out_path: Option<PathBuf>,
+    },
+    /// Export an ISO 19005-2 PDF/A-2b engineering calculation dossier from an `.aecr` project.
+    Dossier {
+        /// Input `.aecr` project file path.
+        project_path: PathBuf,
+        /// Output PDF/A-2b file path.
+        out_path: PathBuf,
+    },
+    /// Export an `.aecr` project to IFC4.3, SAF JSON, EPANET `.inp`, or SWMM `.inp`.
+    Export {
+        /// Input `.aecr` project file path.
+        project_path: PathBuf,
+        /// Exchange format (`ifc`, `saf`, `epanet`, or `swmm`).
+        format: ExportFormat,
+        /// Output file path.
+        out_path: PathBuf,
     },
     /// Evaluate statutory building-code compliance and optional ISO 19650 Shared promotion gate.
     Check {
@@ -124,7 +151,10 @@ Commands:
   init <OUT.aecr> [--name <NAME>] [--container <CODE>] [--region <CODE>] [--rate-pack <ID>] [--jurisdiction <ID>]
   info <FILE.ifc|FILE.aecr> [--json]
   validate <MODEL.ifc> <SPEC.ids> [--json]
-  boq <PROJECT.aecr|ELEMENTS.json> [--region <CODE>] [--rate-pack <ID|JSON>] [--format csv|json] [--baseline <FILE>]
+  boq <PROJECT.aecr|ELEMENTS.json> [--region <CODE>] [--rate-pack <ID|JSON>] [--format csv|json|xlsx] [--baseline <FILE>] [--out <OUT_FILE>]
+  bbs [PROJECT.aecr] [--format csv|json] [--out <OUT_FILE>]
+  dossier <PROJECT.aecr> --out <OUT.pdf>
+  export <PROJECT.aecr> --format ifc|saf|epanet|swmm --out <OUT_FILE>
   check <COMPLIANCE.json> [--jurisdiction <ID>] [--rule-pack <ID|JSON>] [--promote-shared]
   draw <PROJECT.aecr> [--format svg|pdf|dxf-r12|dxf-r2000] --out <OUT_FILE>
   apply <PROJECT.aecr> (--commands <CMDS.json> | --ai-tool <CALL.json>) [--commit] [--actor <ID>]
@@ -170,6 +200,9 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand,
         "info" => parse_info(iter),
         "validate" => parse_validate(iter),
         "boq" => parse_boq(iter),
+        "bbs" => parse_bbs(iter),
+        "dossier" => parse_dossier(iter),
+        "export" => parse_export(iter),
         "check" => parse_check(iter),
         "draw" => parse_draw(iter),
         "apply" => parse_apply(iter),
@@ -209,15 +242,31 @@ pub fn run_command(cmd: CliCommand) -> Result<CommandOutput, CliError> {
             input_path,
             region,
             rate_pack,
-            format_csv,
+            format,
             baseline_path,
+            out_path,
         } => cmd_boq(
             &input_path,
             region,
             rate_pack.as_deref(),
-            format_csv,
+            format,
             baseline_path.as_deref(),
+            out_path.as_deref(),
         ),
+        CliCommand::Bbs {
+            project_path,
+            format,
+            out_path,
+        } => cmd_bbs(project_path.as_deref(), format, out_path.as_deref()),
+        CliCommand::Dossier {
+            project_path,
+            out_path,
+        } => cmd_dossier(&project_path, &out_path),
+        CliCommand::Export {
+            project_path,
+            format,
+            out_path,
+        } => cmd_export(&project_path, format, &out_path),
         CliCommand::Check {
             input_path,
             jurisdiction_override,
@@ -430,8 +479,9 @@ fn parse_boq(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, CliEr
     let mut input_path: Option<PathBuf> = None;
     let mut region: Option<RegionCode> = None;
     let mut rate_pack: Option<String> = None;
-    let mut format_csv = false;
+    let mut format = BoqFormat::Json;
     let mut baseline_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
     let mut positional_only = false;
 
     while let Some(arg) = iter.next() {
@@ -455,11 +505,15 @@ fn parse_boq(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, CliEr
                 }
                 "--format" => {
                     let val = take_value(flag, inline, &mut iter)?;
-                    format_csv = parse_boq_format(&val)?;
+                    format = parse_boq_format(&val)?;
                 }
                 "--baseline" => {
                     let val = take_value(flag, inline, &mut iter)?;
                     set_once(&mut baseline_path, PathBuf::from(val), flag)?;
+                }
+                "--out" | "-o" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    set_once(&mut out_path, PathBuf::from(val), flag)?;
                 }
                 _ => return Err(CliError::Usage(format!("unknown flag '{arg}' for boq"))),
             }
@@ -471,12 +525,163 @@ fn parse_boq(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, CliEr
     let input_path = input_path.ok_or_else(|| {
         CliError::Usage("boq requires an input path (<PROJECT.aecr|ELEMENTS.json>)".to_owned())
     })?;
+    if format == BoqFormat::Xlsx && out_path.is_none() {
+        return Err(CliError::Usage(
+            "boq --format xlsx requires --out <OUT.xlsx>".to_owned(),
+        ));
+    }
+    if format == BoqFormat::Xlsx && baseline_path.is_some() {
+        return Err(CliError::Usage(
+            "boq --format xlsx cannot be combined with --baseline".to_owned(),
+        ));
+    }
     Ok(CliCommand::Boq {
         input_path,
         region,
         rate_pack,
-        format_csv,
+        format,
         baseline_path,
+        out_path,
+    })
+}
+
+fn parse_bbs(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
+    let mut project_path: Option<PathBuf> = None;
+    let mut format = BbsFormat::Csv;
+    let mut out_path: Option<PathBuf> = None;
+    let mut positional_only = false;
+
+    while let Some(arg) = iter.next() {
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            continue;
+        }
+        if !positional_only && (arg == "-h" || arg == "--help") {
+            return Ok(CliCommand::Help);
+        }
+        if !positional_only && arg.starts_with('-') && arg != "-" {
+            let (flag, inline) = split_flag(&arg);
+            match flag {
+                "--format" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    format = parse_bbs_format(&val)?;
+                }
+                "--out" | "-o" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    set_once(&mut out_path, PathBuf::from(val), flag)?;
+                }
+                _ => return Err(CliError::Usage(format!("unknown flag '{arg}' for bbs"))),
+            }
+        } else {
+            push_positional(&mut project_path, PathBuf::from(arg), "bbs")?;
+        }
+    }
+
+    Ok(CliCommand::Bbs {
+        project_path,
+        format,
+        out_path,
+    })
+}
+
+fn parse_dossier(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
+    let mut project_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut positional_only = false;
+
+    while let Some(arg) = iter.next() {
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            continue;
+        }
+        if !positional_only && (arg == "-h" || arg == "--help") {
+            return Ok(CliCommand::Help);
+        }
+        if !positional_only && arg.starts_with('-') && arg != "-" {
+            let (flag, inline) = split_flag(&arg);
+            match flag {
+                "--out" | "-o" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    set_once(&mut out_path, PathBuf::from(val), flag)?;
+                }
+                _ => return Err(CliError::Usage(format!("unknown flag '{arg}' for dossier"))),
+            }
+        } else if project_path.is_none() {
+            project_path = Some(PathBuf::from(arg));
+        } else if out_path.is_none() {
+            out_path = Some(PathBuf::from(arg));
+        } else {
+            return Err(CliError::Usage(format!(
+                "unexpected extra positional argument '{arg}' for dossier"
+            )));
+        }
+    }
+
+    let project_path = project_path.ok_or_else(|| {
+        CliError::Usage("dossier requires a project path (<PROJECT.aecr>)".to_owned())
+    })?;
+    let out_path = out_path.ok_or_else(|| {
+        CliError::Usage("dossier requires an output path (--out <OUT.pdf>)".to_owned())
+    })?;
+
+    Ok(CliCommand::Dossier {
+        project_path,
+        out_path,
+    })
+}
+
+fn parse_export(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
+    let mut project_path: Option<PathBuf> = None;
+    let mut format: Option<ExportFormat> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut positional_only = false;
+
+    while let Some(arg) = iter.next() {
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            continue;
+        }
+        if !positional_only && (arg == "-h" || arg == "--help") {
+            return Ok(CliCommand::Help);
+        }
+        if !positional_only && arg.starts_with('-') && arg != "-" {
+            let (flag, inline) = split_flag(&arg);
+            match flag {
+                "--format" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    set_once(&mut format, parse_export_format(&val)?, flag)?;
+                }
+                "--out" | "-o" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    set_once(&mut out_path, PathBuf::from(val), flag)?;
+                }
+                _ => return Err(CliError::Usage(format!("unknown flag '{arg}' for export"))),
+            }
+        } else if project_path.is_none() {
+            project_path = Some(PathBuf::from(arg));
+        } else if out_path.is_none() {
+            out_path = Some(PathBuf::from(arg));
+        } else {
+            return Err(CliError::Usage(format!(
+                "unexpected extra positional argument '{arg}' for export"
+            )));
+        }
+    }
+
+    let project_path = project_path.ok_or_else(|| {
+        CliError::Usage("export requires a project path (<PROJECT.aecr>)".to_owned())
+    })?;
+    let format = format.ok_or_else(|| {
+        CliError::Usage("export requires --format <ifc|saf|epanet|swmm>".to_owned())
+    })?;
+    let out_path = out_path.ok_or_else(|| {
+        CliError::Usage("export requires an output path (--out <OUT_FILE>)".to_owned())
+    })?;
+
+    Ok(CliCommand::Export {
+        project_path,
+        format,
+        out_path,
     })
 }
 
@@ -754,12 +959,35 @@ fn parse_pack_arg(flag: &str, raw: &str) -> Result<String, CliError> {
     Ok(trimmed.to_owned())
 }
 
-fn parse_boq_format(raw: &str) -> Result<bool, CliError> {
+fn parse_boq_format(raw: &str) -> Result<BoqFormat, CliError> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "csv" => Ok(true),
-        "json" => Ok(false),
+        "csv" => Ok(BoqFormat::Csv),
+        "json" => Ok(BoqFormat::Json),
+        "xlsx" => Ok(BoqFormat::Xlsx),
         _ => Err(CliError::Usage(format!(
-            "unknown boq format '{raw}' (expected csv or json)"
+            "unknown boq format '{raw}' (expected csv, json, or xlsx)"
+        ))),
+    }
+}
+
+fn parse_bbs_format(raw: &str) -> Result<BbsFormat, CliError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "csv" => Ok(BbsFormat::Csv),
+        "json" => Ok(BbsFormat::Json),
+        _ => Err(CliError::Usage(format!(
+            "unknown bbs format '{raw}' (expected csv or json)"
+        ))),
+    }
+}
+
+fn parse_export_format(raw: &str) -> Result<ExportFormat, CliError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ifc" | "ifc43" | "ifc4.3" => Ok(ExportFormat::Ifc),
+        "saf" | "saf-json" => Ok(ExportFormat::Saf),
+        "epanet" | "epanet-inp" => Ok(ExportFormat::Epanet),
+        "swmm" | "swmm-inp" => Ok(ExportFormat::Swmm),
+        _ => Err(CliError::Usage(format!(
+            "unknown export format '{raw}' (expected ifc, saf, epanet, or swmm)"
         ))),
     }
 }
@@ -793,7 +1021,7 @@ mod tests {
     use serde_json::Value;
 
     use super::{CliCommand, help_text, parse_args, run_command};
-    use crate::commands::ExitCode;
+    use crate::commands::{BbsFormat, BoqFormat, ExitCode, ExportFormat};
     use crate::error::CliError;
     use crate::project::DEFAULT_RATE_PACK;
 
@@ -959,8 +1187,9 @@ mod tests {
                 input_path: PathBuf::from("demo.aecr"),
                 region: Some(RegionCode::new("US-CA")?),
                 rate_pack: Some("custom_rates.json".to_owned()),
-                format_csv: true,
+                format: BoqFormat::Csv,
                 baseline_path: Some(PathBuf::from("base.aecr")),
+                out_path: None,
             }
         );
 
@@ -1620,6 +1849,151 @@ mod tests {
             &custom_rules_str,
         ])?)?;
         assert_eq!(eu_pass_out.exit_code, ExitCode::Success.as_u8());
+        Ok(())
+    }
+
+    #[test]
+    fn boq_xlsx_bbs_dossier_and_analytical_exports_work_end_to_end() -> Result<(), CliError> {
+        let dir = TempTestDir::create("exports")?;
+        let proj_path = dir.path().join("frame.aecr");
+        let cmds_path = dir.path().join("frame_cmds.json");
+        let xlsx_path = dir.path().join("boq.xlsx");
+        let bbs_csv_path = dir.path().join("bbs.csv");
+        let dossier_path = dir.path().join("dossier.pdf");
+        let ifc_path = dir.path().join("model.ifc");
+        let saf_path = dir.path().join("model.saf.json");
+        let epanet_path = dir.path().join("network.inp");
+        let swmm_path = dir.path().join("storm.inp");
+
+        let proj_str = proj_path.to_string_lossy().into_owned();
+        let cmds_str = cmds_path.to_string_lossy().into_owned();
+        let xlsx_str = xlsx_path.to_string_lossy().into_owned();
+        let bbs_csv_str = bbs_csv_path.to_string_lossy().into_owned();
+        let dossier_str = dossier_path.to_string_lossy().into_owned();
+        let ifc_str = ifc_path.to_string_lossy().into_owned();
+        let saf_str = saf_path.to_string_lossy().into_owned();
+        let epanet_str = epanet_path.to_string_lossy().into_owned();
+        let swmm_str = swmm_path.to_string_lossy().into_owned();
+
+        let _ = run_command(parse(&["init", &proj_str, "--name", "RC Frame"])?)?;
+
+        let commands = vec![
+            Command::UpsertNode {
+                node: PigNode {
+                    id: NodeId(1),
+                    guid: ElementGuid::from_seed(b"rc-frame-col-1"),
+                    name: "Column C1".to_owned(),
+                    kind: NodeKind::SolidFeature,
+                    inputs: Vec::new(),
+                    anchors: Vec::new(),
+                    payload: NodePayload::CylinderSolid {
+                        origin: [0.0, 0.0, 0.0],
+                        axis: [0.0, 0.0, 1.0],
+                        radius: 0.24,
+                        height: 3.2,
+                    },
+                    content_hash: ContentHash::ZERO,
+                },
+            },
+            Command::UpsertNode {
+                node: PigNode {
+                    id: NodeId(2),
+                    guid: ElementGuid::from_seed(b"rc-frame-beam-1"),
+                    name: "Primary Beam BM-01".to_owned(),
+                    kind: NodeKind::SolidFeature,
+                    inputs: Vec::new(),
+                    anchors: Vec::new(),
+                    payload: NodePayload::BoxSolid {
+                        origin: [0.0, 0.0, 3.2],
+                        size: [6.0, 0.3, 0.45],
+                    },
+                    content_hash: ContentHash::ZERO,
+                },
+            },
+        ];
+        std::fs::write(&cmds_path, serde_json::to_string_pretty(&commands)?)?;
+        let _ = run_command(parse(&["apply", &proj_str, "--commands", &cmds_str])?)?;
+
+        // 1. BOQ --format xlsx
+        let xlsx_cmd = parse(&["boq", &proj_str, "--format", "xlsx", "--out", &xlsx_str])?;
+        assert_eq!(
+            xlsx_cmd,
+            CliCommand::Boq {
+                input_path: proj_path.clone(),
+                region: None,
+                rate_pack: None,
+                format: BoqFormat::Xlsx,
+                baseline_path: None,
+                out_path: Some(xlsx_path.clone()),
+            }
+        );
+        let xlsx_out = run_command(xlsx_cmd)?;
+        assert_eq!(xlsx_out.exit_code, ExitCode::Success.as_u8());
+        let xlsx_bytes = std::fs::read(&xlsx_path)?;
+        assert!(xlsx_bytes.starts_with(b"PK\x03\x04"));
+        assert!(parse(&["boq", &proj_str, "--format", "xlsx"]).is_err());
+
+        // 2. BBS CSV (file) and JSON (stdout, default demo frame)
+        let bbs_cmd = parse(&["bbs", &proj_str, "--format", "csv", "--out", &bbs_csv_str])?;
+        assert_eq!(
+            bbs_cmd,
+            CliCommand::Bbs {
+                project_path: Some(proj_path.clone()),
+                format: BbsFormat::Csv,
+                out_path: Some(bbs_csv_path.clone()),
+            }
+        );
+        let bbs_out = run_command(bbs_cmd)?;
+        assert_eq!(bbs_out.exit_code, ExitCode::Success.as_u8());
+        let bbs_csv = std::fs::read_to_string(&bbs_csv_path)?;
+        assert!(bbs_csv.starts_with("member_ref,bar_mark,type_size,"));
+        assert!(bbs_csv.contains("C1,01,"));
+        assert!(bbs_csv.contains("BM-01,03,"));
+
+        let bbs_demo = run_command(parse(&["bbs", "--format", "json"])?)?;
+        assert_eq!(bbs_demo.exit_code, ExitCode::Success.as_u8());
+        let bbs_json: Value = serde_json::from_str(&bbs_demo.stdout)?;
+        assert!(bbs_json["total_mass_kg"].as_f64().unwrap_or(0.0) > 0.0);
+
+        // 3. Dossier PDF/A-2b
+        let dossier_out = run_command(parse(&["dossier", &proj_str, "--out", &dossier_str])?)?;
+        assert_eq!(dossier_out.exit_code, ExitCode::Success.as_u8());
+        let dossier_bytes = std::fs::read(&dossier_path)?;
+        assert!(dossier_bytes.starts_with(b"%PDF-1.7"));
+
+        // 4. Export IFC4.3, SAF JSON, EPANET .inp, SWMM .inp
+        let ifc_cmd = parse(&["export", &proj_str, "--format", "ifc", "--out", &ifc_str])?;
+        assert_eq!(
+            ifc_cmd,
+            CliCommand::Export {
+                project_path: proj_path.clone(),
+                format: ExportFormat::Ifc,
+                out_path: ifc_path.clone(),
+            }
+        );
+        let _ = run_command(ifc_cmd)?;
+        assert!(std::fs::read_to_string(&ifc_path)?.contains("ISO-10303-21;"));
+
+        let _ = run_command(parse(&[
+            "export", &proj_str, "--format", "saf", "--out", &saf_str,
+        ])?)?;
+        let saf_val: Value = serde_json::from_str(&std::fs::read_to_string(&saf_path)?)?;
+        assert_eq!(saf_val["project"]["name"], "RC Frame");
+
+        let _ = run_command(parse(&[
+            "export",
+            &proj_str,
+            "--format",
+            "epanet",
+            "--out",
+            &epanet_str,
+        ])?)?;
+        assert!(std::fs::read_to_string(&epanet_path)?.contains("[TITLE]"));
+
+        let _ = run_command(parse(&[
+            "export", &proj_str, "--format", "swmm", "--out", &swmm_str,
+        ])?)?;
+        assert!(std::fs::read_to_string(&swmm_path)?.contains("[SUBCATCHMENTS]"));
         Ok(())
     }
 }
