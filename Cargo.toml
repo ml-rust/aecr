@@ -23,6 +23,8 @@ solvr = { version = "0.6", default-features = false }
 thiserror = "2.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+redb = "4.4"
+rkyv = "0.8"
 aecr-pig = { path = "crates/aecr-pig", version = "=0.1.0", default-features = false }
 aecr-cost = { path = "crates/aecr-cost", version = "=0.1.0" }
 aecr-codes = { path = "crates/aecr-codes", version = "=0.1.0" }
@@ -73,6 +75,7 @@ default = ["rayon"]
 rayon = ["aecr-pig/rayon"]
 cuda = ["aecr-pig/cuda"]
 wgpu = ["aecr-pig/wgpu"]
+store = ["aecr-pig/store"]
 
 [lints]
 workspace = true

@@ -15,6 +15,8 @@ femr = { workspace = true, default-features = false }
 ifcr = { workspace = true, default-features = false }
 mepr = { workspace = true, default-features = false }
 numr = { workspace = true }
+redb = { workspace = true, optional = true }
+rkyv = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -45,6 +47,7 @@ wgpu = [
     "electr/wgpu",
     "mepr/wgpu",
 ]
+store = ["dep:redb", "dep:rkyv"]
 
 [lints]
 workspace = true
