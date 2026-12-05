@@ -1,44 +1,38 @@
-//! Bottom status bar showing PIG revision, root hash, element count, verification badge, and status.
+//! Clean `28px` studio status bar displaying revision telemetry, discipline role, element count,
+//! and active color theme.
 
 use dioxus_native::prelude::*;
 
 use crate::state::AppState;
 
-/// Bottom workbench telemetry bar.
+/// Bottom studio telemetry status bar (`28px`).
 #[component]
 pub fn StatusBar() -> Element {
     let state = use_context::<Signal<AppState>>();
-    let (role_code, rev, short_hash, node_count, (pass, fail, pending), message) = {
+    let (role_label, rev, short_hash, node_count, theme_label, status_msg) = {
         let app = state.read();
         (
-            app.workspace_role.short_code(),
+            app.workspace_role.label(),
             app.bus.graph().revision().get(),
             app.short_root_hash(),
             app.bus.graph().nodes().len(),
-            app.verification_summary(),
+            app.theme.label(),
             app.status_message.clone(),
         )
     };
 
-    let (badge_class, badge_text) = if fail > 0 {
-        ("badge-failing", format!("FAIL {fail}"))
-    } else if pending > 0 {
-        ("badge-modified", format!("STALE {pending}"))
-    } else {
-        ("badge-added", format!("PASS {pass}"))
-    };
-
     rsx! {
-        footer { class: "status-bar",
+        footer { class: "studio-status-bar",
             div { class: "status-group",
-                span { class: "badge badge-selected", "{role_code}" }
-                span { "rev {rev}" }
-                span { "hash {short_hash}" }
-                span { "{node_count} elements" }
-                span { class: "badge {badge_class}", "{badge_text}" }
+                span { class: "status-dot dot-success" }
+                span { class: "tabular-nums", "Connected · Rev {rev} · #{short_hash}" }
+                span { class: "status-sep", "|" }
+                span { "{role_label}" }
             }
             div { class: "status-group",
-                span { "{message}" }
+                span { class: "status-msg", "{status_msg}" }
+                span { class: "status-sep", "|" }
+                span { class: "tabular-nums", "{node_count} elements · {theme_label}" }
             }
         }
     }

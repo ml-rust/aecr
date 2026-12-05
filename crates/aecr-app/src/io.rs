@@ -8,8 +8,8 @@ use aecr::ifc::{
     IfcExportConfig, IfcImportConfig, IfcImportReport, export_pig_to_ifc, import_ifc_into_bus,
 };
 use aecr_draw::{
-    DrawingScale, DrawingSheet, HatchPattern, PaperOrientation, PaperSize, SheetFormat,
-    SheetViewport, TitleBlockSpec,
+    DimensionChain, DimensionTick, DrawingLayer, DrawingScale, DrawingSheet, EvaluatedSheet,
+    HatchPattern, PaperOrientation, PaperSize, SheetFormat, SheetViewport, TitleBlockSpec,
 };
 use aecr_pig::store::PigStore;
 use aecr_pig::{ActorId, NodePayload};
@@ -94,13 +94,153 @@ pub fn import_ifc_file(state: &mut AppState, path: &Path) -> Result<IfcImportRep
     Ok(report)
 }
 
-/// Compiles a 2D plan drawing sheet from `state.bus.graph()` via `aecr-draw` and writes the
-/// requested vector [`SheetExportFormat`] to `path`, returning the number of bytes written.
-pub fn export_sheet_file(
-    state: &AppState,
-    path: &Path,
-    format: SheetExportFormat,
-) -> Result<usize, AppError> {
+/// Builds a configured 2D architectural plan [`DrawingSheet`] (ISO A3 Landscape, `1:100`, title
+/// block, main horizontal cut viewport, and structural span dimension chains) from `state`.
+pub fn compile_plan_sheet(state: &AppState) -> Result<DrawingSheet, AppError> {
+    let graph = state.bus.graph();
+    let cut_z = if state.world_bounds.is_empty() {
+        1.2
+    } else {
+        (state.world_bounds.min[2] + 1.2)
+            .min(0.5 * (state.world_bounds.min[2] + state.world_bounds.max[2]))
+    };
+    let rev_label = format!("R{}", graph.revision().get());
+    let mut sheet = DrawingSheet::new(
+        PaperSize::IsoA3,
+        PaperOrientation::Landscape,
+        DrawingScale::scale_1_100(),
+        TitleBlockSpec {
+            project_title: "AECR STUDIO PAVILION".to_owned(),
+            drawing_title: "GROUND FLOOR PLAN".to_owned(),
+            drawing_no: "A-101".to_owned(),
+            revision: rev_label,
+            authority: "AECR".to_owned(),
+            designer_name: "AECR STUDIO".to_owned(),
+            designer_reg_no: "ISO-19650".to_owned(),
+            date_iso: "2026-12-05".to_owned(),
+            client_name: "OFFICE BLOCK".to_owned(),
+            sheet_index: "1 OF 1".to_owned(),
+        },
+    );
+
+    let view = ViewProjection::plan([0.0, 0.0, 0.0], 25.0).map_err(aecr_draw::DrawError::from)?;
+    let section_plane = SectionPlane::horizontal(cut_z).map_err(aecr_draw::DrawError::from)?;
+    sheet.add_viewport(SheetViewport {
+        id: "plan-main".to_owned(),
+        title: format!("FLOOR PLAN CUT AT {cut_z:+.2}M"),
+        view,
+        section: Some(SectionVolume::half_space(section_plane)),
+        hlr_config: HlrConfig::default(),
+        scale: DrawingScale::scale_1_100(),
+        sheet_origin_mm: [120.0, 120.0],
+        default_hatch: HatchPattern::Diagonal45 { spacing_mm: 2.5 },
+        hatch_by_solid: BTreeMap::new(),
+        layer_by_solid: BTreeMap::new(),
+        walls: Vec::new(),
+    });
+
+    if !state.world_bounds.is_empty() {
+        let min_x = state.world_bounds.min[0].max(0.0);
+        let max_x = state.world_bounds.max[0].min(12.0).max(min_x + 1.0);
+        let min_y = state.world_bounds.min[1].max(0.0);
+        let max_y = state.world_bounds.max[1].min(8.0).max(min_y + 1.0);
+
+        let x_ticks = if (max_x - min_x) >= 11.5 {
+            vec![
+                DimensionTick {
+                    label: None,
+                    world_point: [0.0, 0.0, 0.0],
+                    anchor: None,
+                },
+                DimensionTick {
+                    label: None,
+                    world_point: [4.0, 0.0, 0.0],
+                    anchor: None,
+                },
+                DimensionTick {
+                    label: None,
+                    world_point: [8.0, 0.0, 0.0],
+                    anchor: None,
+                },
+                DimensionTick {
+                    label: None,
+                    world_point: [12.0, 0.0, 0.0],
+                    anchor: None,
+                },
+            ]
+        } else {
+            vec![
+                DimensionTick {
+                    label: None,
+                    world_point: [min_x, min_y, 0.0],
+                    anchor: None,
+                },
+                DimensionTick {
+                    label: None,
+                    world_point: [max_x, min_y, 0.0],
+                    anchor: None,
+                },
+            ]
+        };
+        sheet.add_dimension(
+            "plan-main",
+            DimensionChain {
+                id: "dim-south".to_owned(),
+                ticks: x_ticks,
+                offset_mm: -16.0,
+                layer: DrawingLayer::Dim,
+            },
+        );
+
+        let y_ticks = if (max_y - min_y) >= 7.5 {
+            vec![
+                DimensionTick {
+                    label: None,
+                    world_point: [0.0, 0.0, 0.0],
+                    anchor: None,
+                },
+                DimensionTick {
+                    label: None,
+                    world_point: [0.0, 4.0, 0.0],
+                    anchor: None,
+                },
+                DimensionTick {
+                    label: None,
+                    world_point: [0.0, 8.0, 0.0],
+                    anchor: None,
+                },
+            ]
+        } else {
+            vec![
+                DimensionTick {
+                    label: None,
+                    world_point: [min_x, min_y, 0.0],
+                    anchor: None,
+                },
+                DimensionTick {
+                    label: None,
+                    world_point: [min_x, max_y, 0.0],
+                    anchor: None,
+                },
+            ]
+        };
+        sheet.add_dimension(
+            "plan-main",
+            DimensionChain {
+                id: "dim-west".to_owned(),
+                ticks: y_ticks,
+                offset_mm: 16.0,
+                layer: DrawingLayer::Dim,
+            },
+        );
+    }
+
+    Ok(sheet)
+}
+
+/// Evaluates the 2D plan [`DrawingSheet`] for `state` against live B-Rep solids and `PigGraph`
+/// datums, returning vector primitives in sheet millimeters.
+pub fn evaluate_plan_sheet(state: &AppState) -> Result<EvaluatedSheet, AppError> {
     let graph = state.bus.graph();
     let mut brep = BrepModel::new();
     let mut solids = Vec::new();
@@ -125,48 +265,31 @@ pub fn export_sheet_file(
         }
     }
 
-    let cut_z = if state.world_bounds.is_empty() {
-        1.2
-    } else {
-        0.5 * (state.world_bounds.min[2] + state.world_bounds.max[2])
-    };
-    let rev_label = format!("R{}", graph.revision().get());
-    let mut sheet = DrawingSheet::new(
-        PaperSize::IsoA3,
-        PaperOrientation::Landscape,
-        DrawingScale::scale_1_100(),
-        TitleBlockSpec {
-            project_title: "AECR WORKBENCH PROJECT".to_owned(),
-            drawing_title: "PLAN VIEW".to_owned(),
-            drawing_no: "A-101".to_owned(),
-            revision: rev_label,
-            authority: "AECR".to_owned(),
-            designer_name: "AECR AUTHOR".to_owned(),
-            designer_reg_no: "N/A".to_owned(),
-            date_iso: "2026-12-05".to_owned(),
-            client_name: "PROJECT".to_owned(),
-            sheet_index: "1 OF 1".to_owned(),
-        },
-    );
-
-    let view = ViewProjection::plan([0.0, 0.0, 0.0], 25.0).map_err(aecr_draw::DrawError::from)?;
-    let section_plane = SectionPlane::horizontal(cut_z).map_err(aecr_draw::DrawError::from)?;
-    sheet.add_viewport(SheetViewport {
-        id: "plan-main".to_owned(),
-        title: format!("FLOOR PLAN CUT AT {cut_z:+.2}M"),
-        view,
-        section: Some(SectionVolume::half_space(section_plane)),
-        hlr_config: HlrConfig::default(),
-        scale: DrawingScale::scale_1_100(),
-        sheet_origin_mm: [140.0, 110.0],
-        default_hatch: HatchPattern::Diagonal45 { spacing_mm: 3.0 },
-        hatch_by_solid: BTreeMap::new(),
-        layer_by_solid: BTreeMap::new(),
-        walls: Vec::new(),
-    });
-
+    let mut sheet = compile_plan_sheet(state)?;
     let evaluated = sheet.rebuild(&brep, &solids, Some(graph))?;
+    Ok(evaluated)
+}
+
+/// Compiles a 2D plan drawing sheet from `state.bus.graph()` via `aecr-draw` into raw bytes in
+/// the requested [`SheetExportFormat`].
+pub fn compile_plan_sheet_bytes(
+    state: &AppState,
+    format: SheetExportFormat,
+) -> Result<Vec<u8>, AppError> {
+    let sheet = compile_plan_sheet(state)?;
+    let evaluated = evaluate_plan_sheet(state)?;
     let bytes = sheet.export(&evaluated, format.to_draw_format())?;
+    Ok(bytes)
+}
+
+/// Compiles a 2D plan drawing sheet from `state.bus.graph()` via `aecr-draw` and writes the
+/// requested vector [`SheetExportFormat`] to `path`, returning the number of bytes written.
+pub fn export_sheet_file(
+    state: &AppState,
+    path: &Path,
+    format: SheetExportFormat,
+) -> Result<usize, AppError> {
+    let bytes = compile_plan_sheet_bytes(state, format)?;
     std::fs::write(path, &bytes)?;
     Ok(bytes.len())
 }

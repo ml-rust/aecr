@@ -1,16 +1,15 @@
-//! Modular Dioxus Native UI components for the `aecr` desktop workbench.
+//! Modular Dioxus Native UI components for AECR Studio.
 
 mod ai_panel;
-mod bottom_dock;
 mod cde_panel;
-mod command_bar;
-mod create_palette;
+mod header;
+mod icons;
 mod inspector;
+mod model_views;
 mod project_tree;
 mod root;
+mod sidebar;
 mod status_bar;
-mod toolbar;
 mod viewport;
-mod workspace_switcher;
 
-pub use root::RootApp;
+pub use root::{RootApp, StudioRoot, StudioRootProps};

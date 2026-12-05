@@ -1,12 +1,15 @@
 //! Headless reactive workbench state over `aecr-pig`, `aecr-view`, `aecr-cost`, and `aecr-ai`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::f64::consts::FRAC_PI_4;
+use std::f64::consts::{FRAC_PI_4, PI};
 
 use aecr_ai::{DiffReviewStatus, SpatialDiffSession};
 use aecr_arch::{LayerFunction, WallAssembly, WallLayer, WallSpec};
-use aecr_cost::{BoqCompiler, BoqDocument, RateBook, RegionCode, WorkSection, from_pig_box_node};
-use aecr_draw::extract_walls_from_pig;
+use aecr_cost::{
+    BoqCompiler, BoqDocument, ElementInput, ElementKind, RateBook, RebarTakeoff, RegionCode,
+    SlabTakeoff, WallTakeoff, WorkSection, from_pig_box_node,
+};
+use aecr_draw::{DrawingSheet, EvaluatedSheet, extract_walls_from_pig};
 use aecr_pig::physics::{Tier2Config, Tier2Report, register_and_run_tier2_cpu};
 use aecr_pig::{
     ActorId, CadrGeometryCache, CheckKind, Command, CommandBus, ContentHash, DatumAnchor,
@@ -27,7 +30,11 @@ use crate::shortcuts::ShortcutAction;
 
 const DEFAULT_RATE_PACK: &str = "iso/generic";
 const DEFAULT_CONCRETE_RATE: &str = "ISO-CONC-C25";
+const DEFAULT_FRAME_CONCRETE_RATE: &str = "ISO-CONC-C30";
+const DEFAULT_SOFFIT_FORMWORK_RATE: &str = "ISO-FORM-SOFFIT";
+const DEFAULT_REBAR_RATE: &str = "ISO-REBAR-HY";
 const DEFAULT_WALL_RATE: &str = "ISO-BRK-115";
+const DEFAULT_FINISH_RATE: &str = "ISO-PLST-20";
 const DEFAULT_VIEWPORT_W: u32 = 960;
 const DEFAULT_VIEWPORT_H: u32 = 600;
 const ORBIT_SENSITIVITY_RAD_PER_PX: f64 = 0.008;
@@ -113,6 +120,106 @@ impl WorkspaceRole {
     }
 }
 
+/// Active studio color theme (`Dark` default, `Light` high-contrast CAD paper mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ThemeMode {
+    /// Deep slate studio canvas with crisp high-contrast surfaces.
+    #[default]
+    Dark,
+    /// Bright architectural paper theme for daylight review and documentation.
+    Light,
+}
+
+impl ThemeMode {
+    /// Returns the CSS `data-theme` attribute value (`"dark"` or `"light"`).
+    #[must_use]
+    pub const fn as_attr(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    /// Returns the human-readable display label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+        }
+    }
+
+    /// Returns the opposite [`ThemeMode`].
+    #[must_use]
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::Dark,
+        }
+    }
+}
+
+/// Active primary workspace view selected in the AECR Studio navigation rail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum StudioView {
+    /// Interactive 3D parametric BIM viewport with floating HUD, Project Tree, and Inspector.
+    #[default]
+    Model3D,
+    /// Live 2D architectural plan sheet generated from the active PIG graph via `aecr-draw`.
+    PlanSheet2D,
+    /// Full-canvas 5D Bill of Quantities takeoff with KPI summary cards and tabular breakdown.
+    CostBoq5D,
+    /// Full-canvas Tier 1 and Tier 2 deterministic code and physics verification audit.
+    CodeAudit,
+    /// Split-screen AI Spatial Diff review with live 3D diff overlay and MCP tool runner.
+    AiDiff,
+    /// ISO 19650 Common Data Environment lifecycle stepper, promotion gate, and workset locks.
+    SyncCde,
+    /// Immutable transactional Command Bus audit trail with revision hashes and undo/redo.
+    CommandLog,
+}
+
+impl StudioView {
+    /// All supported studio views in canonical navigation order.
+    pub const ALL: [Self; 7] = [
+        Self::Model3D,
+        Self::PlanSheet2D,
+        Self::CostBoq5D,
+        Self::CodeAudit,
+        Self::AiDiff,
+        Self::SyncCde,
+        Self::CommandLog,
+    ];
+
+    /// Human-readable navigation label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Model3D => "3D Model",
+            Self::PlanSheet2D => "2D Plan Sheet",
+            Self::CostBoq5D => "5D Cost BOQ",
+            Self::CodeAudit => "Code Audit",
+            Self::AiDiff => "AI Spatial Diff",
+            Self::SyncCde => "Sync & CDE",
+            Self::CommandLog => "Command Log",
+        }
+    }
+
+    /// Stable lowercase slug for CLI presets and screenshot capture.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Model3D => "model-3d",
+            Self::PlanSheet2D => "plan-2d",
+            Self::CostBoq5D => "cost-boq",
+            Self::CodeAudit => "code-audit",
+            Self::AiDiff => "ai-diff",
+            Self::SyncCde => "sync-cde",
+            Self::CommandLog => "command-log",
+        }
+    }
+}
+
 /// Active tab displayed in the workbench bottom dock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DockTab {
@@ -172,6 +279,10 @@ pub struct AppState {
     pub last_tier2_report: Option<Tier2Report>,
     /// Active bottom dock tab.
     pub active_dock_tab: DockTab,
+    /// Active UI color theme (`Dark` or `Light`).
+    pub theme: ThemeMode,
+    /// Active full-canvas AECR Studio view selected in the left navigation rail.
+    pub studio_view: StudioView,
     /// Human-readable status message shown in the status bar.
     pub status_message: String,
     /// Last known viewport dimensions `(width, height)` in pixels.
@@ -215,6 +326,104 @@ impl AppState {
                 content_hash: ContentHash::ZERO,
             },
             PigNode {
+                id: NodeId(3),
+                guid: ElementGuid::from_seed(b"demo-grid-1"),
+                name: "Grid 1".to_owned(),
+                kind: NodeKind::Datum,
+                inputs: Vec::new(),
+                anchors: Vec::new(),
+                payload: NodePayload::GridAxis {
+                    start: [0.0, -0.8],
+                    end: [0.0, 8.8],
+                    label: "1".to_owned(),
+                },
+                content_hash: ContentHash::ZERO,
+            },
+            PigNode {
+                id: NodeId(4),
+                guid: ElementGuid::from_seed(b"demo-grid-2"),
+                name: "Grid 2".to_owned(),
+                kind: NodeKind::Datum,
+                inputs: Vec::new(),
+                anchors: Vec::new(),
+                payload: NodePayload::GridAxis {
+                    start: [4.0, -0.8],
+                    end: [4.0, 8.8],
+                    label: "2".to_owned(),
+                },
+                content_hash: ContentHash::ZERO,
+            },
+            PigNode {
+                id: NodeId(5),
+                guid: ElementGuid::from_seed(b"demo-grid-3"),
+                name: "Grid 3".to_owned(),
+                kind: NodeKind::Datum,
+                inputs: Vec::new(),
+                anchors: Vec::new(),
+                payload: NodePayload::GridAxis {
+                    start: [8.0, -0.8],
+                    end: [8.0, 8.8],
+                    label: "3".to_owned(),
+                },
+                content_hash: ContentHash::ZERO,
+            },
+            PigNode {
+                id: NodeId(6),
+                guid: ElementGuid::from_seed(b"demo-grid-4"),
+                name: "Grid 4".to_owned(),
+                kind: NodeKind::Datum,
+                inputs: Vec::new(),
+                anchors: Vec::new(),
+                payload: NodePayload::GridAxis {
+                    start: [12.0, -0.8],
+                    end: [12.0, 8.8],
+                    label: "4".to_owned(),
+                },
+                content_hash: ContentHash::ZERO,
+            },
+            PigNode {
+                id: NodeId(7),
+                guid: ElementGuid::from_seed(b"demo-grid-a"),
+                name: "Grid A".to_owned(),
+                kind: NodeKind::Datum,
+                inputs: Vec::new(),
+                anchors: Vec::new(),
+                payload: NodePayload::GridAxis {
+                    start: [-0.8, 0.0],
+                    end: [12.8, 0.0],
+                    label: "A".to_owned(),
+                },
+                content_hash: ContentHash::ZERO,
+            },
+            PigNode {
+                id: NodeId(8),
+                guid: ElementGuid::from_seed(b"demo-grid-b"),
+                name: "Grid B".to_owned(),
+                kind: NodeKind::Datum,
+                inputs: Vec::new(),
+                anchors: Vec::new(),
+                payload: NodePayload::GridAxis {
+                    start: [-0.8, 4.0],
+                    end: [12.8, 4.0],
+                    label: "B".to_owned(),
+                },
+                content_hash: ContentHash::ZERO,
+            },
+            PigNode {
+                id: NodeId(9),
+                guid: ElementGuid::from_seed(b"demo-grid-c"),
+                name: "Grid C".to_owned(),
+                kind: NodeKind::Datum,
+                inputs: Vec::new(),
+                anchors: Vec::new(),
+                payload: NodePayload::GridAxis {
+                    start: [-0.8, 8.0],
+                    end: [12.8, 8.0],
+                    label: "C".to_owned(),
+                },
+                content_hash: ContentHash::ZERO,
+            },
+            PigNode {
                 id: NodeId(10),
                 guid: ElementGuid::from_seed(b"demo-slab-ground"),
                 name: "Ground Slab".to_owned(),
@@ -223,20 +432,20 @@ impl AppState {
                 anchors: Vec::new(),
                 payload: NodePayload::BoxSolid {
                     origin: [0.0, 0.0, 0.0],
-                    size: [10.0, 8.0, 0.25],
+                    size: [12.0, 8.0, 0.30],
                 },
                 content_hash: ContentHash::ZERO,
             },
             PigNode {
                 id: NodeId(11),
                 guid: ElementGuid::from_seed(b"demo-wall-south"),
-                name: "Wall South".to_owned(),
+                name: "Wall South Wing".to_owned(),
                 kind: NodeKind::SolidFeature,
                 inputs: vec![NodeId(1), NodeId(2)],
                 anchors: Vec::new(),
                 payload: NodePayload::BoxSolid {
-                    origin: [0.0, 0.0, 0.25],
-                    size: [10.0, 0.3, 3.2],
+                    origin: [0.0, 0.0, 0.30],
+                    size: [4.0, 0.30, 3.20],
                 },
                 content_hash: ContentHash::ZERO,
             },
@@ -248,8 +457,8 @@ impl AppState {
                 inputs: vec![NodeId(1), NodeId(2)],
                 anchors: Vec::new(),
                 payload: NodePayload::BoxSolid {
-                    origin: [0.0, 7.7, 0.25],
-                    size: [10.0, 0.3, 3.2],
+                    origin: [0.0, 7.70, 0.30],
+                    size: [12.0, 0.30, 3.20],
                 },
                 content_hash: ContentHash::ZERO,
             },
@@ -261,8 +470,8 @@ impl AppState {
                 inputs: vec![NodeId(1), NodeId(2)],
                 anchors: Vec::new(),
                 payload: NodePayload::BoxSolid {
-                    origin: [0.0, 0.3, 0.25],
-                    size: [0.3, 7.4, 3.2],
+                    origin: [0.0, 0.30, 0.30],
+                    size: [0.30, 7.40, 3.20],
                 },
                 content_hash: ContentHash::ZERO,
             },
@@ -274,23 +483,118 @@ impl AppState {
                 inputs: vec![NodeId(1), NodeId(2)],
                 anchors: Vec::new(),
                 payload: NodePayload::CylinderSolid {
-                    origin: [5.0, 4.0, 0.25],
+                    origin: [8.0, 0.45, 0.30],
                     axis: [0.0, 0.0, 1.0],
-                    radius: 0.25,
-                    height: 3.2,
+                    radius: 0.24,
+                    height: 3.20,
                 },
                 content_hash: ContentHash::ZERO,
             },
             PigNode {
                 id: NodeId(15),
                 guid: ElementGuid::from_seed(b"demo-slab-roof"),
-                name: "Roof Slab".to_owned(),
+                name: "Cantilever Roof Slab".to_owned(),
                 kind: NodeKind::SolidFeature,
                 inputs: vec![NodeId(2)],
                 anchors: Vec::new(),
                 payload: NodePayload::BoxSolid {
-                    origin: [0.0, 0.0, 3.45],
-                    size: [10.0, 8.0, 0.2],
+                    origin: [-0.40, -0.60, 3.50],
+                    size: [13.20, 9.00, 0.24],
+                },
+                content_hash: ContentHash::ZERO,
+            },
+            PigNode {
+                id: NodeId(16),
+                guid: ElementGuid::from_seed(b"demo-col-west"),
+                name: "Column C2".to_owned(),
+                kind: NodeKind::SolidFeature,
+                inputs: vec![NodeId(1), NodeId(2)],
+                anchors: Vec::new(),
+                payload: NodePayload::CylinderSolid {
+                    origin: [11.55, 0.45, 0.30],
+                    axis: [0.0, 0.0, 1.0],
+                    radius: 0.24,
+                    height: 3.20,
+                },
+                content_hash: ContentHash::ZERO,
+            },
+            PigNode {
+                id: NodeId(17),
+                guid: ElementGuid::from_seed(b"demo-col-east"),
+                name: "Column C3".to_owned(),
+                kind: NodeKind::SolidFeature,
+                inputs: vec![NodeId(1), NodeId(2)],
+                anchors: Vec::new(),
+                payload: NodePayload::CylinderSolid {
+                    origin: [11.55, 4.00, 0.30],
+                    axis: [0.0, 0.0, 1.0],
+                    radius: 0.24,
+                    height: 3.20,
+                },
+                content_hash: ContentHash::ZERO,
+            },
+            PigNode {
+                id: NodeId(18),
+                guid: ElementGuid::from_seed(b"demo-beam-primary"),
+                name: "South Colonnade Beam".to_owned(),
+                kind: NodeKind::SolidFeature,
+                inputs: vec![NodeId(2)],
+                anchors: Vec::new(),
+                payload: NodePayload::BoxSolid {
+                    origin: [4.00, 0.30, 3.18],
+                    size: [7.80, 0.30, 0.32],
+                },
+                content_hash: ContentHash::ZERO,
+            },
+            PigNode {
+                id: NodeId(19),
+                guid: ElementGuid::from_seed(b"demo-plinth-east"),
+                name: "Entrance Plinth".to_owned(),
+                kind: NodeKind::SolidFeature,
+                inputs: vec![NodeId(1)],
+                anchors: Vec::new(),
+                payload: NodePayload::BoxSolid {
+                    origin: [12.0, 1.80, 0.0],
+                    size: [1.80, 4.40, 0.16],
+                },
+                content_hash: ContentHash::ZERO,
+            },
+            PigNode {
+                id: NodeId(21),
+                guid: ElementGuid::from_seed(b"demo-beam-east"),
+                name: "East Perimeter Beam".to_owned(),
+                kind: NodeKind::SolidFeature,
+                inputs: vec![NodeId(2)],
+                anchors: Vec::new(),
+                payload: NodePayload::BoxSolid {
+                    origin: [11.40, 0.30, 3.18],
+                    size: [0.30, 7.40, 0.32],
+                },
+                content_hash: ContentHash::ZERO,
+            },
+            PigNode {
+                id: NodeId(22),
+                guid: ElementGuid::from_seed(b"demo-beam-transverse"),
+                name: "Interior Transverse Beam".to_owned(),
+                kind: NodeKind::SolidFeature,
+                inputs: vec![NodeId(2)],
+                anchors: Vec::new(),
+                payload: NodePayload::BoxSolid {
+                    origin: [7.85, 0.45, 3.18],
+                    size: [0.30, 7.25, 0.32],
+                },
+                content_hash: ContentHash::ZERO,
+            },
+            PigNode {
+                id: NodeId(23),
+                guid: ElementGuid::from_seed(b"demo-atrium-dais"),
+                name: "Stepped Atrium Plinth".to_owned(),
+                kind: NodeKind::SolidFeature,
+                inputs: vec![NodeId(1)],
+                anchors: Vec::new(),
+                payload: NodePayload::BoxSolid {
+                    origin: [4.60, 3.40, 0.30],
+                    size: [3.60, 2.20, 0.42],
                 },
                 content_hash: ContentHash::ZERO,
             },
@@ -330,8 +634,8 @@ impl AppState {
                     inputs: vec![NodeId(1), NodeId(2)],
                     anchors: Vec::new(),
                     payload: NodePayload::BoxSolid {
-                        origin: [9.7, 0.3, 0.25],
-                        size: [0.3, 7.4, 3.2],
+                        origin: [11.70, 0.30, 0.30],
+                        size: [0.30, 7.40, 3.20],
                     },
                     content_hash: ContentHash::ZERO,
                 },
@@ -341,14 +645,25 @@ impl AppState {
             Some(&region),
         )?;
 
-        Self::build_from_bus(
+        let mut state = Self::build_from_bus(
             bus,
             rate_book,
             region,
             verification,
             diff_session,
-            "Ready — demo BIM scene loaded",
-        )
+            "Ready — AECR Studio pavilion loaded",
+        )?;
+        state.select_node(Some(NodeId(14)));
+        state.status_message =
+            "Ready — AECR Studio pavilion loaded (Column C1 selected)".to_owned();
+        Ok(state)
+    }
+
+    /// Constructs the enriched multi-element architectural/structural pavilion demo scene with
+    /// slabs, perimeter walls, structural columns, primary roof beam, entrance plinth, and a
+    /// staged AI Spatial Diff proposal.
+    pub fn with_rich_demo_scene() -> Result<Self, AppError> {
+        Self::with_demo_scene()
     }
 
     /// Reconstructs a live [`AppState`] from an existing [`CommandBus`] (for example after loading
@@ -416,6 +731,8 @@ impl AppState {
             workspace_role: WorkspaceRole::Architecture,
             last_tier2_report: None,
             active_dock_tab: DockTab::Diagnostics,
+            theme: ThemeMode::Dark,
+            studio_view: StudioView::Model3D,
             status_message: status_message.into(),
             viewport_size: (DEFAULT_VIEWPORT_W, DEFAULT_VIEWPORT_H),
             scene_revision: 1,
@@ -435,6 +752,52 @@ impl AppState {
         self.active_dock_tab = role.default_dock_tab();
         self.status_message = format!("Workspace role: {}", role.label());
         self.bump_scene_revision();
+    }
+
+    /// Toggles the active studio color theme between [`ThemeMode::Dark`] and [`ThemeMode::Light`].
+    pub fn toggle_theme(&mut self) {
+        let next = self.theme.toggled();
+        self.set_theme(next);
+    }
+
+    /// Sets the active studio color theme and triggers a viewport repaint.
+    pub fn set_theme(&mut self, theme: ThemeMode) {
+        if self.theme != theme {
+            self.theme = theme;
+            self.status_message = format!("Theme: {}", theme.label());
+            self.bump_scene_revision();
+        }
+    }
+
+    /// Switches the active full-canvas [`StudioView`] in the AECR Studio shell.
+    pub fn set_studio_view(&mut self, view: StudioView) {
+        if self.studio_view != view {
+            self.studio_view = view;
+            if view == StudioView::AiDiff {
+                self.render_mode = RenderMode::DiffOverlay;
+            }
+            self.status_message = format!("View: {}", view.label());
+            self.bump_scene_revision();
+        }
+    }
+
+    /// Builds a configured 2D architectural plan [`DrawingSheet`] from `self.bus.graph()`.
+    pub fn compile_plan_sheet(&self) -> Result<DrawingSheet, AppError> {
+        crate::io::compile_plan_sheet(self)
+    }
+
+    /// Evaluates the 2D architectural plan sheet primitives from `self.bus.graph()` via `aecr-draw`.
+    pub fn evaluate_plan_sheet(&self) -> Result<EvaluatedSheet, AppError> {
+        crate::io::evaluate_plan_sheet(self)
+    }
+
+    /// Generates a live 2D architectural plan SVG string from `self.bus.graph()` via `aecr-draw`.
+    #[must_use]
+    pub fn render_plan_svg(&self) -> String {
+        match crate::io::compile_plan_sheet_bytes(self, crate::io::SheetExportFormat::Svg) {
+            Ok(bytes) => String::from_utf8(bytes).unwrap_or_else(|_| fallback_empty_plan_svg()),
+            Err(_) => fallback_empty_plan_svg(),
+        }
     }
 
     /// Allocates the next unused monotonically increasing [`NodeId`] in the active graph.
@@ -1116,12 +1479,121 @@ impl AppState {
     fn recompile_boq(&mut self) -> Result<(), AppError> {
         let mut elements = Vec::new();
         for node in self.bus.graph().nodes().values() {
-            if matches!(node.payload, NodePayload::BoxSolid { .. }) {
-                elements.push(from_pig_box_node(
-                    node,
-                    DEFAULT_CONCRETE_RATE,
-                    WorkSection::ConcreteWork,
-                )?);
+            let lower_name = node.name.to_ascii_lowercase();
+            match &node.payload {
+                NodePayload::BoxSolid { size, .. } => {
+                    if lower_name.contains("wall") {
+                        let length_m = size[0].max(size[1]);
+                        let thickness_m = size[0].min(size[1]);
+                        let height_m = size[2];
+                        elements.push(ElementInput {
+                            element_id: format!("wall-masonry-{}", node.id.get()),
+                            node_id: Some(node.id),
+                            global_id: Some(node.guid.clone()),
+                            rate_code: DEFAULT_WALL_RATE.to_owned(),
+                            description: "Masonry Perimeter Walling (115mm clay brickwork)"
+                                .to_owned(),
+                            kind: ElementKind::Wall(WallTakeoff {
+                                work_section: WorkSection::BrickworkAndBlockwork,
+                                length_m,
+                                height_m,
+                                thickness_m,
+                                openings: Vec::new(),
+                            }),
+                        });
+                        elements.push(ElementInput {
+                            element_id: format!("wall-finish-{}", node.id.get()),
+                            node_id: Some(node.id),
+                            global_id: Some(node.guid.clone()),
+                            rate_code: DEFAULT_FINISH_RATE.to_owned(),
+                            description: "Architectural Internal Wall Plastering & Finishes"
+                                .to_owned(),
+                            kind: ElementKind::Wall(WallTakeoff {
+                                work_section: WorkSection::PlasteringAndFinishes,
+                                length_m,
+                                height_m,
+                                thickness_m,
+                                openings: Vec::new(),
+                            }),
+                        });
+                    } else if lower_name.contains("beam") {
+                        elements.push(ElementInput {
+                            element_id: format!("beam-frame-{}", node.id.get()),
+                            node_id: Some(node.id),
+                            global_id: Some(node.guid.clone()),
+                            rate_code: DEFAULT_FRAME_CONCRETE_RATE.to_owned(),
+                            description: "Structural Frame Concrete (Columns & Roof Beams, C30/37)"
+                                .to_owned(),
+                            kind: ElementKind::Slab(SlabTakeoff {
+                                work_section: WorkSection::ConcreteWork,
+                                area_m2: size[0] * size[1],
+                                thickness_m: size[2],
+                                perimeter_m: 2.0 * (size[0] + size[1]),
+                                measure_formwork: false,
+                                voids: Vec::new(),
+                            }),
+                        });
+                    } else {
+                        elements.push(from_pig_box_node(
+                            node,
+                            DEFAULT_CONCRETE_RATE,
+                            WorkSection::ConcreteWork,
+                        )?);
+                        if lower_name.contains("roof") {
+                            elements.push(ElementInput {
+                                element_id: format!("roof-soffit-{}", node.id.get()),
+                                node_id: Some(node.id),
+                                global_id: Some(node.guid.clone()),
+                                rate_code: DEFAULT_SOFFIT_FORMWORK_RATE.to_owned(),
+                                description: "Suspended Roof Slab Soffit & Edge Formwork"
+                                    .to_owned(),
+                                kind: ElementKind::Slab(SlabTakeoff {
+                                    work_section: WorkSection::Formwork,
+                                    area_m2: size[0] * size[1],
+                                    thickness_m: size[2],
+                                    perimeter_m: 2.0 * (size[0] + size[1]),
+                                    measure_formwork: true,
+                                    voids: Vec::new(),
+                                }),
+                            });
+                        }
+                    }
+                }
+                NodePayload::CylinderSolid { radius, height, .. } => {
+                    let area_m2 = PI * radius * radius;
+                    let perimeter_m = 2.0 * PI * radius;
+                    elements.push(ElementInput {
+                        element_id: format!("col-concrete-{}", node.id.get()),
+                        node_id: Some(node.id),
+                        global_id: Some(node.guid.clone()),
+                        rate_code: DEFAULT_FRAME_CONCRETE_RATE.to_owned(),
+                        description: "Structural Frame Concrete (Columns & Roof Beams, C30/37)"
+                            .to_owned(),
+                        kind: ElementKind::Slab(SlabTakeoff {
+                            work_section: WorkSection::ConcreteWork,
+                            area_m2,
+                            thickness_m: *height,
+                            perimeter_m,
+                            measure_formwork: false,
+                            voids: Vec::new(),
+                        }),
+                    });
+                    elements.push(ElementInput {
+                        element_id: format!("col-rebar-{}", node.id.get()),
+                        node_id: Some(node.id),
+                        global_id: Some(node.guid.clone()),
+                        rate_code: DEFAULT_REBAR_RATE.to_owned(),
+                        description: "Structural Steel Column Reinforcement (Grade B500B)"
+                            .to_owned(),
+                        kind: ElementKind::Rebar(RebarTakeoff {
+                            bar_diameter_mm: 20,
+                            bar_length_m: *height,
+                            bar_count: 8,
+                            lap_factor: 1.10,
+                        }),
+                    });
+                }
+                _ => {}
             }
         }
         for wall in extract_walls_from_pig(self.bus.graph()) {
@@ -1194,6 +1666,10 @@ fn record_tier1_pass(verification: &mut VerificationPipeline, rev: RevisionId) {
     let _ = verification.record_result(CheckKind::GeometricTakeoff, rev, rev, Vec::new());
 }
 
+fn fallback_empty_plan_svg() -> String {
+    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 297"><rect width="420" height="297" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/><text x="210" y="148" text-anchor="middle" font-family="monospace" font-size="10" fill="#64748b">No 2D plan geometry available</text></svg>"##.to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use aecr_pig::{NodeId, NodePayload};
@@ -1229,7 +1705,7 @@ mod tests {
             NodeId(10),
             NodePayload::BoxSolid {
                 origin: [0.0, 0.0, 0.0],
-                size: [12.0, 8.0, 0.3],
+                size: [14.0, 9.0, 0.35],
             },
         )?;
         let edited_hash = state.bus.graph().root_hash();

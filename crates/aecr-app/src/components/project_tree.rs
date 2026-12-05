@@ -1,4 +1,4 @@
-//! Left-hand project browser grouping PIG elements by `NodeKind` with `OverlayState` badges.
+//! Stacked floating Model Tree card grouping PIG elements by `NodeKind` with `OverlayState` badges.
 
 use aecr_pig::NodeKind;
 use aecr_view::OverlayState;
@@ -7,7 +7,7 @@ use dioxus_native::prelude::*;
 use crate::state::AppState;
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
-/// Hierarchical element browser grouped by [`NodeKind`].
+/// Hierarchical element browser card grouped by [`NodeKind`].
 #[component]
 pub fn ProjectTree() -> Element {
     let mut state = use_context::<Signal<AppState>>();
@@ -21,14 +21,18 @@ pub fn ProjectTree() -> Element {
             app.overlay_states.clone(),
         )
     };
+    let total_nodes: usize = grouped.values().map(Vec::len).sum();
 
     rsx! {
-        aside { class: "tree-panel",
-            div { class: "panel-header",
-                span { "Project Tree" }
-                span { "{grouped.values().map(Vec::len).sum::<usize>()} nodes" }
+        section { class: "studio-card tree-card",
+            div { class: "card-header",
+                div { class: "card-title-group",
+                    span { class: "drag-grip", "⋮⋮" }
+                    span { class: "card-title", "Model Tree" }
+                }
+                span { class: "pill-badge badge-muted tabular-nums", "{total_nodes}" }
             }
-            div { class: "panel-scroll",
+            div { class: "card-scroll",
                 for (kind, nodes) in grouped {
                     div { key: "{kind:?}",
                         div { class: "tree-group-header", "{kind_label(kind)}" }
@@ -55,8 +59,8 @@ pub fn ProjectTree() -> Element {
                                             app.select_node(Some(id));
                                             sync_bridge(&bridge.read(), &app);
                                         },
-                                        span { "{node.name}" }
-                                        span { class: "badge {badge_class}", "{badge_text}" }
+                                        span { class: "tree-row-name", "{node.name}" }
+                                        span { class: "pill-badge {badge_class}", "{badge_text}" }
                                     }
                                 }
                             }
@@ -82,11 +86,11 @@ fn kind_label(kind: NodeKind) -> &'static str {
 
 fn overlay_badge(state: OverlayState) -> (&'static str, &'static str) {
     match state {
-        OverlayState::Unchanged => ("badge-unchanged", "OK"),
-        OverlayState::Added => ("badge-added", "ADD"),
-        OverlayState::Modified => ("badge-modified", "MOD"),
-        OverlayState::Deleted => ("badge-deleted", "DEL"),
-        OverlayState::Selected => ("badge-selected", "SEL"),
-        OverlayState::FailingCheck => ("badge-failing", "FAIL"),
+        OverlayState::Unchanged => ("badge-muted", "OK"),
+        OverlayState::Added => ("badge-success", "ADD"),
+        OverlayState::Modified => ("badge-warning", "MOD"),
+        OverlayState::Deleted => ("badge-danger", "DEL"),
+        OverlayState::Selected => ("badge-accent", "SEL"),
+        OverlayState::FailingCheck => ("badge-danger", "FAIL"),
     }
 }

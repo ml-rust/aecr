@@ -1,4 +1,4 @@
-//! Pure-Rust Dioxus Native desktop AEC/BIM workbench for `aecr`.
+//! Pure-Rust Dioxus Native desktop AEC/BIM studio (`AECR Studio`) for `aecr`.
 
 pub mod ai_bridge;
 pub mod cde;
@@ -6,6 +6,7 @@ pub mod command_bar;
 pub mod components;
 pub mod error;
 pub mod io;
+pub mod screenshots;
 pub mod shortcuts;
 pub mod state;
 pub mod viewport_bridge;
@@ -15,14 +16,15 @@ pub use ai_bridge::{
 };
 pub use cde::{CdeSession, PromotionDecision};
 pub use command_bar::{ParsedCommand, execute_command_line, parse_command_line};
-pub use components::RootApp;
+pub use components::{RootApp, StudioRoot, StudioRootProps};
 pub use error::AppError;
 pub use io::{
-    SheetExportFormat, export_boq_csv, export_ifc_file, export_sheet_file, import_ifc_file,
-    open_project_store, save_project_store,
+    SheetExportFormat, compile_plan_sheet_bytes, export_boq_csv, export_ifc_file,
+    export_sheet_file, import_ifc_file, open_project_store, save_project_store,
 };
 pub use shortcuts::{KeyChord, ShortcutAction, match_shortcut};
-pub use state::{AppState, DockTab, WorkspaceRole};
+pub use state::{AppState, DockTab, StudioView, ThemeMode, WorkspaceRole};
 pub use viewport_bridge::{
     AecrViewportWidget, SharedViewportBridge, ViewportBridgeState, ViewportSnapshot,
+    render_cpu_rgba8,
 };

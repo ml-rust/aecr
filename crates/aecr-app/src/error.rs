@@ -46,4 +46,7 @@ pub enum AppError {
     /// Operation requested on a selected node when no node is selected.
     #[error("no element selected")]
     NoSelection,
+    /// Headless screenshot rendering or PNG encoding error.
+    #[error("screenshot error: {0}")]
+    Screenshot(String),
 }

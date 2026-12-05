@@ -12,6 +12,10 @@ publish = false
 name = "aecr-app"
 path = "src/main.rs"
 
+[[bin]]
+name = "aecr-screenshots"
+path = "src/bin/aecr-screenshots.rs"
+
 [dependencies]
 aecr = { path = "../..", features = ["wgpu", "store"] }
 aecr-ai = { workspace = true }
@@ -22,12 +26,16 @@ aecr-pig = { workspace = true, features = ["store"] }
 aecr-sync = { workspace = true }
 aecr-view = { workspace = true, features = ["wgpu"] }
 anyrender = "0.15"
+anyrender_vello_cpu = "0.19"
 blitz-dom = { version = "=0.3.0-beta.6", default-features = false, features = ["custom-widget"] }
+blitz-paint = { version = "=0.3.0-beta.6", features = ["custom-widget"] }
+blitz-traits = "=0.3.0-beta.6"
 cadr = { workspace = true }
 dioxus-native = { version = "0.8.0-alpha.4", features = ["prelude"] }
 kurbo = "0.13"
 numr = { workspace = true, features = ["wgpu", "wgpu-raw-interop"] }
 peniko = "0.6"
+png = "0.18"
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 wgpu = { workspace = true }
