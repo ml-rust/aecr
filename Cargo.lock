@@ -106,7 +106,10 @@ name = "aecr-pig"
 version = "0.1.0"
 dependencies = [
  "cadr",
+ "electr",
+ "femr",
  "ifcr",
+ "mepr",
  "numr",
  "serde",
  "serde_json",
@@ -442,10 +445,126 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
+name = "electr"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f1d219545157fc3c9db94ed79675fd39bac2d38500c040e0c7b3c786c1a0f80"
+dependencies = [
+ "electr-core",
+ "electr-fault",
+ "electr-flow",
+ "electr-protect",
+]
+
+[[package]]
+name = "electr-core"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d79377c9dbc7ae2897a57d9df9193e534633c21da39d9812688b82c22cf62f4e"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "electr-fault"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4ce72da5a0d4edb6851e0579bcf3e7e43015d9f793f85657b2662b101863e07"
+dependencies = [
+ "electr-core",
+ "electr-flow",
+ "numr",
+ "thiserror",
+]
+
+[[package]]
+name = "electr-flow"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "399c96a546619e330a6e7d783543e5cb1db9e5ce6ea482d03a0f78e3b158afa2"
+dependencies = [
+ "electr-core",
+ "numr",
+ "thiserror",
+]
+
+[[package]]
+name = "electr-protect"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25a70f4f0bcb592a7e56f651ecb382a1717c1e1d496fd23ab99d59d66cc06390"
+dependencies = [
+ "electr-core",
+ "electr-flow",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
+
+[[package]]
+name = "femr"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5e0be9efc3d8536b98fbf39121502c3e00c5ea22c017983116a05bd59f8f8e5"
+dependencies = [
+ "femr-core",
+ "femr-design",
+ "femr-elements",
+ "femr-solver",
+]
+
+[[package]]
+name = "femr-core"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e02f844c9b5c7c09f1d1042a39fc7271b2b6ecb12b65f87d47624e278f07757"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "femr-design"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38a64c44eb70eb031ea9059c16d3e49a2e46f768f26bc1f724c3e47698f29910"
+dependencies = [
+ "femr-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "femr-elements"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f6e23e87abbd0983ea471b2b6b0ddf2de17ecb267b2f3308df4022dc38ea500"
+dependencies = [
+ "femr-core",
+ "thiserror",
+]
+
+[[package]]
+name = "femr-solver"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "328126656f44d0c34f52ab39160a87d82dbe08c7d80b53c6aa65f0d9d775ce51"
+dependencies = [
+ "femr-core",
+ "femr-elements",
+ "numr",
+ "thiserror",
+]
 
 [[package]]
 name = "foldhash"
@@ -885,6 +1004,66 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "mepr"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "063e3cd672a17e91dc104ffd62933cdc0762ffacfca210ba08f803c1e5b1d956"
+dependencies = [
+ "mepr-core",
+ "mepr-fire",
+ "mepr-fluid",
+ "mepr-thermal",
+]
+
+[[package]]
+name = "mepr-core"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66e46842300074d3d66518a7ef7620fc901ae9af78a35d069a429883f905b39e"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "mepr-fire"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2d3f2a86f4720093fa7311008aebd280408023e83a3d77c1331cc905689da50"
+dependencies = [
+ "mepr-core",
+ "mepr-fluid",
+ "numr",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "mepr-fluid"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a722b45012a046b8e32a83917e43023a6d3b6f0310802a8e9b47ecc44200699"
+dependencies = [
+ "mepr-core",
+ "numr",
+ "thiserror",
+]
+
+[[package]]
+name = "mepr-thermal"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc7d7f3c3edb0e59eb152f4430bd083d592cc22013f89ff9ae12dc577ba56450"
+dependencies = [
+ "mepr-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
 
 [[package]]
 name = "munge"

@@ -13,8 +13,11 @@ publish = true
 
 [workspace.dependencies]
 cadr = { version = "0.1", default-features = false }
+electr = { version = "0.1", default-features = false }
+femr = { version = "0.1", default-features = false }
 ifcr = { version = "0.1", default-features = false }
 hydr = { version = "0.4", default-features = false }
+mepr = { version = "0.1", default-features = false }
 numr = { version = "1.0", default-features = false }
 solvr = { version = "0.6", default-features = false }
 thiserror = "2.0"
