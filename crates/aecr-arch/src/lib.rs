@@ -1,6 +1,9 @@
 //! Parametric architectural primitives: walls, openings, slabs, stairs, and roofs on
 //! `cadr::brep`, `aecr-pig`, `aecr-codes`, and `aecr-cost`.
 
+#![forbid(unsafe_code)]
+
+pub mod curtain_wall;
 pub mod error;
 pub mod geom;
 pub mod opening;
@@ -8,7 +11,12 @@ pub mod roof;
 pub mod slab;
 pub mod stair;
 pub mod wall;
+pub mod wall_join;
 
+pub use curtain_wall::{
+    CurtainGridSpacing, CurtainPanelKind, CurtainWallSpec, CurtainWallTakeoff, MullionProfile,
+    build_curtain_wall_breps, curtain_wall_takeoff,
+};
 pub use error::ArchError;
 pub use geom::{make_planar_polyhedron, make_prism_at, subtract_cutters};
 pub use opening::{DoorSwing, OpeningKind, OpeningSpec};
@@ -16,3 +24,7 @@ pub use roof::{RoofEdge, RoofProfile, RoofSpec};
 pub use slab::{BuiltSlab, SlabSpec, SlabVoid};
 pub use stair::{StairFlight, StairLanding, StairSpec};
 pub use wall::{BuiltWall, LayerFunction, WallAssembly, WallLayer, WallSpec};
+pub use wall_join::{
+    ArcWallSpec, LayerJoinTrim, LayerPriority, RevealWrapSpec, SlantedWallSpec, WallJoinKind,
+    arc_wall_area_and_volume, build_arc_wall_brep, build_slanted_wall_brep, resolve_wall_join,
+};

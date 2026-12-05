@@ -1,5 +1,7 @@
 //! Live 2D sheet engine, symbolic slicing, analytic HLR, and SVG/PDF/PDF-A/DXF export.
 
+#![forbid(unsafe_code)]
+
 pub mod dimension;
 pub mod dossier;
 pub mod error;
@@ -8,10 +10,14 @@ pub mod export_pdf;
 pub mod export_pdf_a;
 pub mod export_svg;
 pub mod hatch;
+pub mod keynote;
 pub mod layers;
 pub mod paper;
+pub mod publisher;
+pub mod schedule;
 pub mod sheet;
 pub mod symbolic;
+pub mod view_registry;
 
 pub use dimension::{
     DimensionChain, DimensionTick, GridOptions, auto_dimension_chains, build_auto_dimension_chains,
@@ -26,10 +32,25 @@ pub use export_pdf_a::{
 };
 pub use export_svg::to_svg;
 pub use hatch::{HatchPattern, hatch_cut_loops};
+pub use keynote::{KeynoteDatabase, KeynoteEntry, KeynoteTag, compile_sheet_keynote_legend};
 pub use layers::{DrawingLayer, LayerStyle, LineType, classify_segment_layer};
 pub use paper::{
     DrawingScale, PaperOrientation, PaperSize, SheetPrimitive, TextAlign, TitleBlockSpec,
     generate_scale_bar, generate_title_block,
 };
+pub use publisher::{
+    BatchPublishItem, BatchPublishReport, PublishedArtifact, RevisionCloud, RevisionEntry,
+    SheetIssueRecord, TransmittalMatrix, TransmittalRow, publish_sheet_set,
+    publish_sheet_set_with_model,
+};
+pub use schedule::{
+    ScheduleColumn, ScheduleRow, ScheduleSpec, ScheduleTable, ScheduleValue,
+    apply_schedule_cell_edit, compile_schedule, evaluate_formula,
+};
 pub use sheet::{DrawingSheet, EvaluatedSheet, SheetDimension, SheetFormat, SheetViewport};
 pub use symbolic::{emit_symbolic_walls, extract_walls_from_pig};
+pub use view_registry::{
+    AreaPlanReport, AreaZone, AreaZoneKind, ElementGraphicsOverride, UnderlaySpec, ViewDiscipline,
+    ViewFilterRule, ViewKind, ViewRange, ViewRangeBand, ViewRegistry, ViewSpec, ViewTemplate,
+    compile_area_plan,
+};
