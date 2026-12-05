@@ -96,6 +96,15 @@ pub enum CliCommand {
         /// Actor identifier recorded on Command Bus transactions.
         actor: String,
     },
+    /// Run a synchronous JSON-RPC 2.0 MCP server over standard input and output.
+    McpStdio {
+        /// Optional `.aecr` project file path to load and persist committed edits.
+        project_path: Option<PathBuf>,
+        /// Actor identifier recorded on Command Bus transactions.
+        actor: String,
+        /// Automatically accept and commit staged proposals when `true`.
+        auto_commit: bool,
+    },
     /// Print CLI help usage summary.
     Help,
     /// Print CLI binary version string.
@@ -119,6 +128,7 @@ Commands:
   check <COMPLIANCE.json> [--jurisdiction <ID>] [--rule-pack <ID|JSON>] [--promote-shared]
   draw <PROJECT.aecr> [--format svg|pdf|dxf-r12|dxf-r2000] --out <OUT_FILE>
   apply <PROJECT.aecr> (--commands <CMDS.json> | --ai-tool <CALL.json>) [--commit] [--actor <ID>]
+  mcp-stdio [--project <PROJECT.aecr>] [--actor <ID>] [--auto-commit]
 
 Options:
   -h, --help       Show help text
@@ -163,6 +173,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand,
         "check" => parse_check(iter),
         "draw" => parse_draw(iter),
         "apply" => parse_apply(iter),
+        "mcp-stdio" => parse_mcp_stdio(iter),
         other => Err(CliError::Usage(format!(
             "unknown subcommand '{other}'\n\n{}",
             help_text()
@@ -236,6 +247,11 @@ pub fn run_command(cmd: CliCommand) -> Result<CommandOutput, CliError> {
             commit,
             &actor,
         ),
+        CliCommand::McpStdio {
+            project_path,
+            actor,
+            auto_commit,
+        } => crate::mcp::run_mcp_stdio_cmd(project_path.as_deref(), &actor, auto_commit),
         CliCommand::Help => Ok(CommandOutput {
             exit_code: ExitCode::Success.as_u8(),
             stdout: help_text().to_owned(),
@@ -626,6 +642,55 @@ fn parse_apply(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, Cli
     })
 }
 
+fn parse_mcp_stdio(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
+    let mut project_path: Option<PathBuf> = None;
+    let mut actor = DEFAULT_ACTOR.to_owned();
+    let mut auto_commit = false;
+    let mut positional_only = false;
+
+    while let Some(arg) = iter.next() {
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            continue;
+        }
+        if !positional_only && (arg == "-h" || arg == "--help") {
+            return Ok(CliCommand::Help);
+        }
+        if !positional_only && arg.starts_with('-') && arg != "-" {
+            let (flag, inline) = split_flag(&arg);
+            match flag {
+                "--project" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    set_once(&mut project_path, PathBuf::from(val), flag)?;
+                }
+                "--actor" => {
+                    actor = take_value(flag, inline, &mut iter)?;
+                    if actor.trim().is_empty() {
+                        return Err(CliError::Usage("actor must not be empty".to_owned()));
+                    }
+                }
+                "--auto-commit" => {
+                    reject_inline_value(flag, inline)?;
+                    auto_commit = true;
+                }
+                _ => {
+                    return Err(CliError::Usage(format!(
+                        "unknown flag '{arg}' for mcp-stdio"
+                    )));
+                }
+            }
+        } else {
+            push_positional(&mut project_path, PathBuf::from(arg), "mcp-stdio")?;
+        }
+    }
+
+    Ok(CliCommand::McpStdio {
+        project_path,
+        actor,
+        auto_commit,
+    })
+}
+
 fn split_flag(arg: &str) -> (&str, Option<&str>) {
     match arg.split_once('=') {
         Some((flag, val)) => (flag, Some(val)),
@@ -951,6 +1016,42 @@ mod tests {
                 actor: "eng-1".to_owned(),
             }
         );
+
+        assert_eq!(
+            parse(&["mcp-stdio"])?,
+            CliCommand::McpStdio {
+                project_path: None,
+                actor: "aecr-cli".to_owned(),
+                auto_commit: false,
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "mcp-stdio",
+                "--project",
+                "demo.aecr",
+                "--actor",
+                "mcp-agent",
+                "--auto-commit",
+            ])?,
+            CliCommand::McpStdio {
+                project_path: Some(PathBuf::from("demo.aecr")),
+                actor: "mcp-agent".to_owned(),
+                auto_commit: true,
+            }
+        );
+        assert!(matches!(
+            parse(&["mcp-stdio", "--unknown"]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            parse(&["mcp-stdio", "--auto-commit=true"]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            parse(&["mcp-stdio", "--actor", "   "]),
+            Err(CliError::Usage(_))
+        ));
 
         assert!(matches!(parse(&[]), Err(CliError::Usage(_))));
         assert!(matches!(parse(&["bogus"]), Err(CliError::Usage(_))));

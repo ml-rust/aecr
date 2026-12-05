@@ -422,7 +422,7 @@ where
     Err(unknown_err(trimmed))
 }
 
-fn load_rate_book(spec: &str) -> Result<RateBook, CliError> {
+pub(crate) fn load_rate_book(spec: &str) -> Result<RateBook, CliError> {
     load_pack_spec(
         spec,
         RateBook::builtin_pack_ids(),
@@ -439,7 +439,7 @@ fn load_rate_book(spec: &str) -> Result<RateBook, CliError> {
     )
 }
 
-fn load_rule_pack(spec: &str) -> Result<StatutoryRulePack, CliError> {
+pub(crate) fn load_rule_pack(spec: &str) -> Result<StatutoryRulePack, CliError> {
     load_pack_spec(
         spec,
         StatutoryRulePack::builtin_ids(),
@@ -515,20 +515,24 @@ fn load_baseline_boq(
     Ok(doc)
 }
 
-fn extract_box_elements<'a>(
+pub(crate) fn extract_box_elements<'a>(
     nodes: impl Iterator<Item = &'a PigNode>,
     rate_book: &RateBook,
 ) -> Result<Vec<ElementInput>, CliError> {
-    let box_nodes: Vec<&PigNode> = nodes
-        .filter(|node| matches!(node.payload, NodePayload::BoxSolid { .. }))
-        .collect();
-    if box_nodes.is_empty() {
-        return Ok(Vec::new());
-    }
-    let (rate_code, work_section) = select_box_rate(rate_book)?;
-    let mut elements = Vec::with_capacity(box_nodes.len());
-    for node in box_nodes {
-        elements.push(from_pig_box_node(node, rate_code, work_section)?);
+    let mut rate: Option<(&str, WorkSection)> = None;
+    let mut elements = Vec::new();
+    for node in nodes {
+        if matches!(node.payload, NodePayload::BoxSolid { .. }) {
+            let (rate_code, work_section) = match rate {
+                Some(selected) => selected,
+                None => {
+                    let selected = select_box_rate(rate_book)?;
+                    rate = Some(selected);
+                    selected
+                }
+            };
+            elements.push(from_pig_box_node(node, rate_code, work_section)?);
+        }
     }
     Ok(elements)
 }
@@ -643,7 +647,7 @@ fn push_csv_field(out: &mut String, field: &str) {
 
 fn push_csv_qty(out: &mut String, val: f64) -> Result<(), CliError> {
     if !val.is_finite() {
-        return Err(CliError::Cost(aecr_cost::CostError::ExportError {
+        return Err(CliError::Cost(CostError::ExportError {
             reason: format!("non-finite quantity {val} in BOQ diff"),
         }));
     }
@@ -959,33 +963,16 @@ fn apply_ai_tool(
     let raw = std::fs::read_to_string(ai_tool_json_path)?;
     let call = parse_tool_call_json(&raw)?;
     let rate_book = load_rate_book(&project.rate_pack)?;
-    let mut pipeline = VerificationPipeline::new();
-    for rec in &project.verifications {
-        pipeline.register_check(rec.check, rec.tier);
-        let _ = pipeline.record_result(
-            rec.check,
-            rec.revision,
-            bus.graph().revision(),
-            rec.diagnostics.clone(),
-        );
-        if let Some(waiver) = &rec.waiver {
-            pipeline.waive_check(waiver.clone())?;
-        }
-    }
+    let pipeline = pipeline_from_project(&project, bus.graph().revision())?;
 
     let router = McpRouter::new();
+    let ctx = McpContext::new(&bus, &pipeline, &rate_book, &project.region);
     if call.is_read_only() {
         if commit {
             return Err(CliError::Ai(aecr_ai::AiError::ReadToolNotAllowedInStage(
                 call.tool_name().to_owned(),
             )));
         }
-        let ctx = McpContext {
-            bus: &bus,
-            pipeline: &pipeline,
-            rate_book: &rate_book,
-            region: &project.region,
-        };
         let result = router.dispatch_read(&call, &ctx)?;
         return Ok(CommandOutput {
             exit_code: ExitCode::Success.as_u8(),
@@ -994,15 +981,7 @@ fn apply_ai_tool(
     }
 
     let mut session = SpatialDiffSession::new();
-    let group_id = {
-        let ctx = McpContext {
-            bus: &bus,
-            pipeline: &pipeline,
-            rate_book: &rate_book,
-            region: &project.region,
-        };
-        router.stage_proposal(call, &mut session, &ctx)?
-    };
+    let group_id = router.stage_proposal(call, &mut session, &ctx)?;
     let staged_preview = session
         .groups()
         .iter()
@@ -1065,7 +1044,27 @@ fn append_newline(mut text: String) -> String {
     text
 }
 
-fn current_utc_ns() -> u64 {
+pub(crate) fn pipeline_from_project(
+    project: &ProjectFile,
+    current_rev: RevisionId,
+) -> Result<VerificationPipeline, CliError> {
+    let mut pipeline = VerificationPipeline::new();
+    for rec in &project.verifications {
+        pipeline.register_check(rec.check, rec.tier);
+        let _ = pipeline.record_result(
+            rec.check,
+            rec.revision,
+            current_rev,
+            rec.diagnostics.clone(),
+        );
+        if let Some(waiver) = &rec.waiver {
+            pipeline.waive_check(waiver.clone())?;
+        }
+    }
+    Ok(pipeline)
+}
+
+pub(crate) fn current_utc_ns() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))

@@ -1,16 +1,14 @@
 //! Headless CLI entrypoint for `aecr`.
 
-mod cli;
-mod commands;
-mod error;
-mod project;
-
 use std::io::Write as _;
 
-use crate::commands::ExitCode;
+use aecr_cli::cli;
+use aecr_cli::commands::ExitCode;
 
 fn main() -> std::process::ExitCode {
-    match cli::parse_args(std::env::args().skip(1)).and_then(cli::run_command) {
+    let result = cli::parse_args(std::env::args().skip(1)).and_then(cli::run_command);
+
+    match result {
         Ok(output) => {
             if !output.stdout.is_empty() {
                 let mut stdout = std::io::stdout().lock();
