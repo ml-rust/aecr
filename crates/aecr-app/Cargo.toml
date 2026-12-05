@@ -1,0 +1,31 @@
+[package]
+name = "aecr-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust Dioxus Native desktop AEC/BIM workbench for aecr"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "aecr-app"
+path = "src/main.rs"
+
+[dependencies]
+aecr-ai = { workspace = true }
+aecr-cost = { workspace = true }
+aecr-pig = { workspace = true }
+aecr-view = { workspace = true, features = ["wgpu"] }
+anyrender = "0.15"
+blitz-dom = { version = "=0.3.0-beta.6", default-features = false, features = ["custom-widget"] }
+cadr = { workspace = true }
+dioxus-native = { version = "0.8.0-alpha.4", features = ["prelude"] }
+kurbo = "0.13"
+numr = { workspace = true, features = ["wgpu", "wgpu-raw-interop"] }
+peniko = "0.6"
+thiserror = { workspace = true }
+wgpu = { workspace = true }
+
+[lints]
+workspace = true

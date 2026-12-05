@@ -1,0 +1,39 @@
+:root {
+  /* Core CAD surface palette */
+  --bg-canvas: #101419;
+  --bg-panel: #161b22;
+  --bg-elevated: #1f2630;
+  --bg-hover: #27313f;
+  --border-subtle: #2b3441;
+  --border-strong: #3b4758;
+
+  /* Typography colors */
+  --text-primary: #e6edf3;
+  --text-muted: #8b949e;
+  --text-inverse: #0d1117;
+
+  /* Brand and semantic overlay states */
+  --accent-primary: #3b82f6;
+  --accent-primary-hover: #60a5fa;
+  --state-added: #22c55e;
+  --state-modified: #f59e0b;
+  --state-deleted: #ef4444;
+  --state-selected: #38bdf8;
+  --state-failing: #f43f5e;
+  --state-unchanged: #64748b;
+
+  /* Spacing scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+
+  /* Typography */
+  --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
+  --font-size-xs: 11px;
+  --font-size-sm: 12px;
+  --font-size-md: 13px;
+}

@@ -15,6 +15,7 @@ pub use picking::{PickHit, SceneBvh, SceneTriangle};
 #[cfg(feature = "wgpu")]
 pub use renderer::{
     FrameUniforms, RenderMode, RenderTarget, RendererConfig, ViewSurface, WgpuScenePipeline,
+    create_depth_texture,
 };
 pub use scene::{OverlayState, SceneBuilder, SceneBuilderWithMesh, SceneMesh};
 pub use section::{

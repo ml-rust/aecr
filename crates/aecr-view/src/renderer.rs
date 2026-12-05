@@ -348,6 +348,27 @@ impl WgpuScenePipeline {
         Ok(())
     }
 
+    /// Encodes and submits a single render pass targeting `target` on `self.client.wgpu_queue()`.
+    pub fn render_to_view(
+        &self,
+        target: RenderTarget<'_>,
+        scene: &SceneMesh<WgpuRuntime>,
+        camera: &OrbitCamera,
+        section: Option<&SectionBox>,
+    ) -> Result<(), ViewError> {
+        let mut encoder =
+            self.client
+                .wgpu_device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("aecr-view external view encoder"),
+                });
+        self.encode_render_pass(&mut encoder, target, scene, camera, section)?;
+        self.client
+            .wgpu_queue()
+            .submit(std::iter::once(encoder.finish()));
+        Ok(())
+    }
+
     /// Renders `scene` offscreen and reads back tightly packed `width * height * 4` RGBA8 bytes.
     ///
     /// Strips WebGPU's 256-byte `COPY_BYTES_PER_ROW_ALIGNMENT` row padding cleanly and works on
@@ -796,7 +817,8 @@ fn storage_read_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn create_depth_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+/// Creates a `Depth32Float` render-attachment texture sized `width x height` for [`WgpuScenePipeline`].
+pub fn create_depth_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("aecr-view depth"),
         size: wgpu::Extent3d {
