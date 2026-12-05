@@ -121,6 +121,27 @@ impl CommandBus {
         }
     }
 
+    #[cfg(feature = "store")]
+    pub(crate) fn from_persisted(
+        graph: PigGraph,
+        next_seq: u64,
+        history: Vec<CommandRecord>,
+    ) -> Self {
+        Self {
+            graph,
+            next_seq,
+            history,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
+    #[cfg(feature = "store")]
+    #[inline]
+    pub(crate) fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
     /// Applies a single [`Command`] atomically and commits a [`CommandRecord`].
     pub fn apply(
         &mut self,
@@ -321,7 +342,7 @@ impl CommandBus {
     }
 }
 
-const fn command_target_id(command: &Command) -> NodeId {
+pub(crate) const fn command_target_id(command: &Command) -> NodeId {
     match command {
         Command::UpsertNode { node } => node.id,
         Command::RemoveNode { id }

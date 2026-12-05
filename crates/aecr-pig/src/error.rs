@@ -108,6 +108,55 @@ pub enum PigError {
     /// Underlying fire sprinkler hydraulic or hazard criteria error.
     #[error("MEP fire sprinkler error: {0}")]
     MeprFire(#[from] mepr::fire::FireError),
+
+    /// Persistent `redb` + `rkyv` project store error.
+    #[cfg(feature = "store")]
+    #[error("project store error: {0}")]
+    Store(#[from] PigStoreError),
+}
+
+/// Errors returned by the `redb` + `rkyv` persistent project store.
+#[cfg(feature = "store")]
+#[derive(Debug, Error)]
+pub enum PigStoreError {
+    /// Failed to open or initialize the underlying `redb` database.
+    #[error("redb database error: {0}")]
+    Database(#[from] redb::DatabaseError),
+
+    /// Failed to begin or manage a `redb` transaction.
+    #[error("redb transaction error: {0}")]
+    Transaction(#[from] redb::TransactionError),
+
+    /// Failed to open or delete a `redb` table.
+    #[error("redb table error: {0}")]
+    Table(#[from] redb::TableError),
+
+    /// Failed to commit a `redb` write transaction.
+    #[error("redb commit error: {0}")]
+    Commit(#[from] redb::CommitError),
+
+    /// Underlying `redb` storage error.
+    #[error("redb storage error: {0}")]
+    Storage(#[from] redb::StorageError),
+
+    /// Failed to compact the `redb` database file.
+    #[error("redb compaction error: {0}")]
+    Compaction(#[from] redb::CompactionError),
+
+    /// Failed to serialize, validate via bytecheck, or deserialize an `rkyv` archive.
+    #[error("rkyv archive error: {0}")]
+    Archive(String),
+
+    /// Persisted store metadata, revision preconditions, or root hash integrity check failed.
+    #[error("corrupt store state: {0}")]
+    CorruptState(String),
+}
+
+#[cfg(feature = "store")]
+impl From<rkyv::rancor::Error> for PigStoreError {
+    fn from(err: rkyv::rancor::Error) -> Self {
+        Self::Archive(err.to_string())
+    }
 }
 
 #[cfg(test)]

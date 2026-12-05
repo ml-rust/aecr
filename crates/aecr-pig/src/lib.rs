@@ -7,6 +7,8 @@ pub mod error;
 pub mod graph;
 pub mod ids;
 pub mod physics;
+#[cfg(feature = "store")]
+pub mod store;
 pub mod verify;
 
 pub use bridge::{CachedSolid, CadrGeometryCache, Mat4, eval_node_world_matrices};
@@ -16,6 +18,8 @@ pub use datum::{
     resolve_face_anchor,
 };
 pub use error::PigError;
+#[cfg(feature = "store")]
+pub use error::PigStoreError;
 pub use graph::{NodeKind, NodePayload, PigGraph, PigNode, PigSnapshot};
 pub use ids::{ActorId, ContentHash, ElementGuid, NodeId, RevisionId, Sha256Hasher};
 pub use physics::{
@@ -23,6 +27,8 @@ pub use physics::{
     register_and_run_tier2, register_and_run_tier2_cpu, verify_snapshot_tier2,
     verify_snapshot_tier2_cpu,
 };
+#[cfg(feature = "store")]
+pub use store::{CompactionPolicy, EDGE_ANCHOR, EDGE_INPUT, EDGE_PLACEMENT_PARENT, PigStore};
 pub use verify::{
     CheckKind, Diagnostic, DiagnosticSeverity, VerificationPipeline, VerificationRecord,
     VerificationState, VerificationTier, WaiverRecord,

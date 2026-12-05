@@ -305,13 +305,26 @@ impl PigGraph {
         self.mark_dirty_closure(dirty_seeds, &[]);
     }
 
-    pub(crate) fn transitive_downstream_from(&self, seeds: &[NodeId]) -> Vec<NodeId> {
-        let mut dependents: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
-        for (&uid, node) in &self.nodes {
-            for &dep in &node.inputs {
-                dependents.entry(dep).or_default().push(uid);
-            }
+    #[cfg(feature = "store")]
+    pub(crate) fn from_persisted_parts(
+        revision: RevisionId,
+        root_hash: ContentHash,
+        nodes: BTreeMap<NodeId, PigNode>,
+        dirty_set: BTreeSet<NodeId>,
+    ) -> Self {
+        Self {
+            revision,
+            root_hash,
+            nodes,
+            dirty_set,
         }
+    }
+
+    pub(crate) fn transitive_downstream_from(&self, seeds: &[NodeId]) -> Vec<NodeId> {
+        if seeds.is_empty() {
+            return Vec::new();
+        }
+        let dependents = self.build_dependents_map(None);
 
         let mut visited: BTreeSet<NodeId> = BTreeSet::new();
         let mut stack: Vec<NodeId> = Vec::new();
@@ -332,6 +345,19 @@ impl PigGraph {
         visited.into_iter().collect()
     }
 
+    fn build_dependents_map(&self, skip_id: Option<NodeId>) -> BTreeMap<NodeId, Vec<NodeId>> {
+        let mut dependents: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+        for (&uid, node) in &self.nodes {
+            if skip_id == Some(uid) {
+                continue;
+            }
+            for &dep in &node.inputs {
+                dependents.entry(dep).or_default().push(uid);
+            }
+        }
+        dependents
+    }
+
     fn check_no_cycle(&self, target_id: NodeId, new_inputs: &[NodeId]) -> Result<(), PigError> {
         if new_inputs.contains(&target_id) {
             return Err(PigError::CycleDetected {
@@ -344,15 +370,7 @@ impl PigGraph {
         }
 
         let input_set: HashSet<NodeId> = new_inputs.iter().copied().collect();
-        let mut dependents: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
-        for (&uid, existing) in &self.nodes {
-            if uid == target_id {
-                continue;
-            }
-            for &dep in &existing.inputs {
-                dependents.entry(dep).or_default().push(uid);
-            }
-        }
+        let dependents = self.build_dependents_map(Some(target_id));
 
         let mut visited: HashSet<NodeId> = HashSet::new();
         let mut stack: Vec<NodeId> = vec![target_id];
@@ -407,18 +425,25 @@ impl PigGraph {
             }
         }
 
-        let mut root_hasher = Sha256Hasher::new();
-        root_hasher.update(b"aecr-pig-root-v1");
-        hash_u64(&mut root_hasher, self.nodes.len() as u64);
-        for (&id, node) in &self.nodes {
-            hash_u64(&mut root_hasher, id.0);
-            root_hasher.update(node.content_hash.as_bytes());
-        }
-        self.root_hash = root_hasher.finalize();
+        self.root_hash = compute_root_hash(&self.nodes);
     }
 }
 
-fn kahn_topo_sort(
+pub(crate) fn compute_root_hash(nodes: &BTreeMap<NodeId, PigNode>) -> ContentHash {
+    if nodes.is_empty() {
+        return ContentHash::ZERO;
+    }
+    let mut root_hasher = Sha256Hasher::new();
+    root_hasher.update(b"aecr-pig-root-v1");
+    hash_u64(&mut root_hasher, nodes.len() as u64);
+    for (&id, node) in nodes {
+        hash_u64(&mut root_hasher, id.0);
+        root_hasher.update(node.content_hash.as_bytes());
+    }
+    root_hasher.finalize()
+}
+
+pub(crate) fn kahn_topo_sort(
     nodes: &BTreeMap<NodeId, PigNode>,
     subset: Option<&BTreeSet<NodeId>>,
 ) -> Result<Vec<NodeId>, PigError> {
@@ -616,7 +641,10 @@ fn check_json_finite(value: &serde_json::Value) -> Result<(), PigError> {
     }
 }
 
-fn compute_node_hash(node: &PigNode, all_nodes: &BTreeMap<NodeId, PigNode>) -> ContentHash {
+pub(crate) fn compute_node_hash(
+    node: &PigNode,
+    all_nodes: &BTreeMap<NodeId, PigNode>,
+) -> ContentHash {
     let mut hasher = Sha256Hasher::new();
     hasher.update(b"aecr-pig-node-v1");
     hash_u64(&mut hasher, node.id.0);
