@@ -1,12 +1,13 @@
 //! Pure-ASCII deterministic DXF R12 (`AC1009`) and R2000 (`AC1015`) CAD exporter.
 
+use std::f64::consts::TAU;
 use std::fmt::{self, Write as _};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::DrawError;
 use crate::layers::{DrawingLayer, LineType};
-use crate::paper::{SheetPrimitive, TextAlign};
+use crate::paper::{SheetPrimitive, TextAlign, ccw_arc_sweep};
 use crate::sheet::{EvaluatedSheet, Fmt4, primitives_by_layer, validate_evaluated_sheet};
 
 /// Supported AutoCAD ASCII DXF format versions.
@@ -282,15 +283,9 @@ fn build_entities_section(
         for prim in items {
             match prim {
                 SheetPrimitive::Line { a, b, .. } => {
-                    dxf_pair(&mut buf, 0, "LINE")?;
-                    if version == DxfVersion::R2000 {
-                        dxf_pair(&mut buf, 5, handles.next_hex())?;
-                        dxf_pair(&mut buf, 100, "AcDbEntity")?;
-                    }
-                    dxf_pair(&mut buf, 8, layer_name)?;
-                    if version == DxfVersion::R2000 {
-                        dxf_pair(&mut buf, 100, "AcDbLine")?;
-                    }
+                    write_dxf_entity_header(
+                        &mut buf, version, handles, "LINE", layer_name, "AcDbLine",
+                    )?;
                     dxf_pair(&mut buf, 10, Fmt4(a[0]))?;
                     dxf_pair(&mut buf, 20, Fmt4(a[1]))?;
                     dxf_pair(&mut buf, 30, "0.0000")?;
@@ -305,11 +300,14 @@ fn build_entities_section(
                         }
                         match version {
                             DxfVersion::R2000 => {
-                                dxf_pair(&mut buf, 0, "LWPOLYLINE")?;
-                                dxf_pair(&mut buf, 5, handles.next_hex())?;
-                                dxf_pair(&mut buf, 100, "AcDbEntity")?;
-                                dxf_pair(&mut buf, 8, layer_name)?;
-                                dxf_pair(&mut buf, 100, "AcDbPolyline")?;
+                                write_dxf_entity_header(
+                                    &mut buf,
+                                    version,
+                                    handles,
+                                    "LWPOLYLINE",
+                                    layer_name,
+                                    "AcDbPolyline",
+                                )?;
                                 dxf_pair(&mut buf, 90, ring.len())?;
                                 dxf_pair(&mut buf, 70, "1")?;
                                 for &[x, y] in ring {
@@ -339,19 +337,42 @@ fn build_entities_section(
                     }
                 }
                 SheetPrimitive::Circle { center, radius, .. } => {
-                    dxf_pair(&mut buf, 0, "CIRCLE")?;
-                    if version == DxfVersion::R2000 {
-                        dxf_pair(&mut buf, 5, handles.next_hex())?;
-                        dxf_pair(&mut buf, 100, "AcDbEntity")?;
+                    write_dxf_circle(&mut buf, version, handles, layer_name, *center, *radius)?;
+                }
+                SheetPrimitive::Arc {
+                    center,
+                    radius,
+                    start_angle_rad,
+                    end_angle_rad,
+                    ..
+                } => {
+                    let sweep = ccw_arc_sweep(*start_angle_rad, *end_angle_rad);
+                    if sweep <= 1e-9 {
+                        continue;
                     }
-                    dxf_pair(&mut buf, 8, layer_name)?;
-                    if version == DxfVersion::R2000 {
-                        dxf_pair(&mut buf, 100, "AcDbCircle")?;
+                    if sweep >= TAU - 1e-6 {
+                        write_dxf_circle(&mut buf, version, handles, layer_name, *center, *radius)?;
+                    } else {
+                        let start_deg = start_angle_rad.to_degrees().rem_euclid(360.0);
+                        let end_deg = (*start_angle_rad + sweep).to_degrees().rem_euclid(360.0);
+                        write_dxf_entity_header(
+                            &mut buf,
+                            version,
+                            handles,
+                            "ARC",
+                            layer_name,
+                            "AcDbCircle",
+                        )?;
+                        dxf_pair(&mut buf, 10, Fmt4(center[0]))?;
+                        dxf_pair(&mut buf, 20, Fmt4(center[1]))?;
+                        dxf_pair(&mut buf, 30, "0.0000")?;
+                        dxf_pair(&mut buf, 40, Fmt4(*radius))?;
+                        if version == DxfVersion::R2000 {
+                            dxf_pair(&mut buf, 100, "AcDbArc")?;
+                        }
+                        dxf_pair(&mut buf, 50, Fmt4(start_deg))?;
+                        dxf_pair(&mut buf, 51, Fmt4(end_deg))?;
                     }
-                    dxf_pair(&mut buf, 10, Fmt4(center[0]))?;
-                    dxf_pair(&mut buf, 20, Fmt4(center[1]))?;
-                    dxf_pair(&mut buf, 30, "0.0000")?;
-                    dxf_pair(&mut buf, 40, Fmt4(*radius))?;
                 }
                 SheetPrimitive::Text {
                     pos,
@@ -365,15 +386,9 @@ fn build_entities_section(
                         TextAlign::Center => "1",
                         TextAlign::Right => "2",
                     };
-                    dxf_pair(&mut buf, 0, "TEXT")?;
-                    if version == DxfVersion::R2000 {
-                        dxf_pair(&mut buf, 5, handles.next_hex())?;
-                        dxf_pair(&mut buf, 100, "AcDbEntity")?;
-                    }
-                    dxf_pair(&mut buf, 8, layer_name)?;
-                    if version == DxfVersion::R2000 {
-                        dxf_pair(&mut buf, 100, "AcDbText")?;
-                    }
+                    write_dxf_entity_header(
+                        &mut buf, version, handles, "TEXT", layer_name, "AcDbText",
+                    )?;
                     dxf_pair(&mut buf, 10, Fmt4(pos[0]))?;
                     dxf_pair(&mut buf, 20, Fmt4(pos[1]))?;
                     dxf_pair(&mut buf, 30, "0.0000")?;
@@ -395,6 +410,41 @@ fn build_entities_section(
 
     dxf_pair(&mut buf, 0, "ENDSEC")?;
     Ok(buf)
+}
+
+fn write_dxf_entity_header(
+    buf: &mut String,
+    version: DxfVersion,
+    handles: &mut HandleGen,
+    entity_type: &str,
+    layer_name: &str,
+    subclass: &str,
+) -> Result<(), DrawError> {
+    dxf_pair(buf, 0, entity_type)?;
+    if version == DxfVersion::R2000 {
+        dxf_pair(buf, 5, handles.next_hex())?;
+        dxf_pair(buf, 100, "AcDbEntity")?;
+    }
+    dxf_pair(buf, 8, layer_name)?;
+    if version == DxfVersion::R2000 {
+        dxf_pair(buf, 100, subclass)?;
+    }
+    Ok(())
+}
+
+fn write_dxf_circle(
+    buf: &mut String,
+    version: DxfVersion,
+    handles: &mut HandleGen,
+    layer_name: &str,
+    center: [f64; 2],
+    radius: f64,
+) -> Result<(), DrawError> {
+    write_dxf_entity_header(buf, version, handles, "CIRCLE", layer_name, "AcDbCircle")?;
+    dxf_pair(buf, 10, Fmt4(center[0]))?;
+    dxf_pair(buf, 20, Fmt4(center[1]))?;
+    dxf_pair(buf, 30, "0.0000")?;
+    dxf_pair(buf, 40, Fmt4(radius))
 }
 
 fn dxf_pair(buf: &mut String, code: i32, value: impl fmt::Display) -> Result<(), DrawError> {
@@ -419,6 +469,8 @@ impl fmt::Display for DxfAsciiText<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::FRAC_PI_2;
+
     use aecr_pig::RevisionId;
 
     use super::{DxfVersion, to_dxf};
@@ -452,6 +504,13 @@ mod tests {
                     radius: 4.0,
                     layer: DrawingLayer::Grid,
                 },
+                SheetPrimitive::Arc {
+                    center: [80.0, 80.0],
+                    radius: 9.0,
+                    start_angle_rad: 0.0,
+                    end_angle_rad: FRAC_PI_2,
+                    layer: DrawingLayer::DoorWind,
+                },
                 SheetPrimitive::Text {
                     pos: [120.0, 120.0],
                     height_mm: 3.0,
@@ -479,6 +538,7 @@ mod tests {
         assert!(r12_a.contains("0\nSEQEND\n"));
         assert!(r12_a.contains("0\nLINE\n"));
         assert!(r12_a.contains("0\nCIRCLE\n"));
+        assert!(r12_a.contains("0\nARC\n"));
         assert!(r12_a.contains("0\nTEXT\n"));
         assert!(r12_a.ends_with("0\nEOF\n"));
 
@@ -488,6 +548,8 @@ mod tests {
         assert!(r2000_a.is_ascii());
         assert!(r2000_a.contains("$ACADVER\n1\nAC1015\n"));
         assert!(r2000_a.contains("0\nLWPOLYLINE\n"));
+        assert!(r2000_a.contains("0\nARC\n"));
+        assert!(r2000_a.contains("100\nAcDbArc\n"));
         assert!(r2000_a.contains("370\n50\n"));
         assert!(r2000_a.contains("370\n13\n"));
         assert!(r2000_a.ends_with("0\nEOF\n"));

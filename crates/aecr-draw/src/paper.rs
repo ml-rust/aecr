@@ -1,5 +1,7 @@
 //! ISO paper sizes, metric drawing scales, 2D sheet primitives, title blocks, and scale bars.
 
+use std::f64::consts::TAU;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::DrawError;
@@ -189,6 +191,19 @@ pub enum SheetPrimitive {
         /// Assigned drawing layer.
         layer: DrawingLayer,
     },
+    /// Counter-clockwise circular arc centered at `center` from `start_angle_rad` to `end_angle_rad`.
+    Arc {
+        /// Center coordinates `[x_mm, y_mm]`.
+        center: [f64; 2],
+        /// Radius in millimeters.
+        radius: f64,
+        /// Start angle in radians measured CCW from `+X`.
+        start_angle_rad: f64,
+        /// End angle in radians measured CCW from `+X`.
+        end_angle_rad: f64,
+        /// Assigned drawing layer.
+        layer: DrawingLayer,
+    },
     /// Text annotation placed at `pos` with cap height `height_mm`.
     Text {
         /// Anchor point `[x_mm, y_mm]`.
@@ -212,8 +227,25 @@ impl SheetPrimitive {
             Self::Line { layer, .. }
             | Self::Polygon { layer, .. }
             | Self::Circle { layer, .. }
+            | Self::Arc { layer, .. }
             | Self::Text { layer, .. } => *layer,
         }
+    }
+}
+
+/// Computes the positive CCW angular sweep in `[0, TAU]` from `start_rad` to `end_rad`.
+#[inline]
+#[must_use]
+pub(crate) fn ccw_arc_sweep(start_rad: f64, end_rad: f64) -> f64 {
+    let raw = end_rad - start_rad;
+    if raw.abs() <= 1e-12 {
+        return 0.0;
+    }
+    if raw > 0.0 {
+        if raw >= TAU - 1e-12 { TAU } else { raw }
+    } else {
+        let wrapped = raw.rem_euclid(TAU);
+        if wrapped <= 1e-12 { 0.0 } else { wrapped }
     }
 }
 

@@ -1,9 +1,10 @@
 //! Deterministic SVG 1.1 vector exporter with layer grouping, even-odd fills, and XML escaping.
 
+use std::f64::consts::{PI, TAU};
 use std::fmt::{self, Write as _};
 
 use crate::error::DrawError;
-use crate::paper::{SheetPrimitive, TextAlign};
+use crate::paper::{SheetPrimitive, TextAlign, ccw_arc_sweep};
 use crate::sheet::{EvaluatedSheet, Fmt4, primitives_by_layer, validate_evaluated_sheet};
 
 /// Exports `sheet` to a deterministic UTF-8 SVG document with `viewBox="0 0 {w} {h}"` in mm.
@@ -105,6 +106,57 @@ pub fn to_svg(sheet: &EvaluatedSheet) -> Result<String, DrawError> {
                     )
                     .map_err(export_err)?;
                 }
+                SheetPrimitive::Arc {
+                    center,
+                    radius,
+                    start_angle_rad,
+                    end_angle_rad,
+                    ..
+                } => {
+                    let sweep = ccw_arc_sweep(*start_angle_rad, *end_angle_rad);
+                    if sweep <= 1e-9 {
+                        continue;
+                    }
+                    let (s0, c0) = start_angle_rad.sin_cos();
+                    let p0 = [center[0] + radius * c0, to_svg_y(center[1] + radius * s0)];
+                    if sweep >= TAU - 1e-6 {
+                        let mid_ang = *start_angle_rad + PI;
+                        let (sm, cm) = mid_ang.sin_cos();
+                        let pm = [center[0] + radius * cm, to_svg_y(center[1] + radius * sm)];
+                        writeln!(
+                            out,
+                            "    <path d=\"M {} {} A {} {} 0 0 0 {} {} A {} {} 0 0 0 {} {}\"/>",
+                            Fmt4(p0[0]),
+                            Fmt4(p0[1]),
+                            Fmt4(*radius),
+                            Fmt4(*radius),
+                            Fmt4(pm[0]),
+                            Fmt4(pm[1]),
+                            Fmt4(*radius),
+                            Fmt4(*radius),
+                            Fmt4(p0[0]),
+                            Fmt4(p0[1]),
+                        )
+                        .map_err(export_err)?;
+                    } else {
+                        let end_ang = *start_angle_rad + sweep;
+                        let (s1, c1) = end_ang.sin_cos();
+                        let p1 = [center[0] + radius * c1, to_svg_y(center[1] + radius * s1)];
+                        let large_arc = u8::from(sweep > PI);
+                        // Sheet +Y is up while SVG +Y is down, so sheet-CCW sweep maps to SVG sweep-flag=0.
+                        writeln!(
+                            out,
+                            "    <path d=\"M {} {} A {} {} 0 {large_arc} 0 {} {}\"/>",
+                            Fmt4(p0[0]),
+                            Fmt4(p0[1]),
+                            Fmt4(*radius),
+                            Fmt4(*radius),
+                            Fmt4(p1[0]),
+                            Fmt4(p1[1]),
+                        )
+                        .map_err(export_err)?;
+                    }
+                }
                 SheetPrimitive::Text {
                     pos,
                     height_mm,
@@ -146,7 +198,7 @@ impl fmt::Display for HexRgb {
     }
 }
 
-struct XmlEscaped<'a>(&'a str);
+pub(crate) struct XmlEscaped<'a>(pub(crate) &'a str);
 
 impl fmt::Display for XmlEscaped<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -170,6 +222,8 @@ fn export_err(err: fmt::Error) -> DrawError {
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::{FRAC_PI_2, PI};
+
     use aecr_pig::RevisionId;
 
     use super::to_svg;
@@ -205,6 +259,20 @@ mod tests {
                     radius: 4.0,
                     layer: DrawingLayer::Grid,
                 },
+                SheetPrimitive::Arc {
+                    center: [50.0, 50.0],
+                    radius: 9.0,
+                    start_angle_rad: 0.0,
+                    end_angle_rad: FRAC_PI_2,
+                    layer: DrawingLayer::DoorWind,
+                },
+                SheetPrimitive::Arc {
+                    center: [70.0, 50.0],
+                    radius: 9.0,
+                    start_angle_rad: 0.0,
+                    end_angle_rad: 1.5 * PI,
+                    layer: DrawingLayer::DoorWind,
+                },
                 SheetPrimitive::Text {
                     pos: [120.0, 80.0],
                     height_mm: 3.0,
@@ -223,11 +291,18 @@ mod tests {
         assert!(svg1.contains("viewBox=\"0 0 297.0000 210.0000\""));
         assert!(svg1.contains("id=\"layer-A-HATCH\""));
         assert!(svg1.contains("id=\"layer-A-WALL-CUT\""));
+        assert!(svg1.contains("id=\"layer-A-DOOR-WIND\""));
         assert!(svg1.contains("id=\"layer-A-GRID\""));
         assert!(svg1.contains("id=\"layer-A-ANNO-TEXT\""));
         assert!(svg1.contains("fill-rule=\"evenodd\""));
         assert!(svg1.contains("<line "));
         assert!(svg1.contains("<circle "));
+        assert!(
+            svg1.contains(
+                "<path d=\"M 59.0000 160.0000 A 9.0000 9.0000 0 0 0 50.0000 151.0000\"/>"
+            )
+        );
+        assert!(svg1.contains("A 9.0000 9.0000 0 1 0 70.0000 169.0000\"/>"));
         assert!(svg1.contains("WALL &amp; &lt;WINDOW&gt; &quot;A&quot; &apos;1&apos;"));
         assert_eq!(svg1.matches("<g ").count(), svg1.matches("</g>").count());
         assert!(svg1.trim_end().ends_with("</svg>"));
