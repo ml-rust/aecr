@@ -8,11 +8,24 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+server = ["dep:tokio", "dep:axum"]
+
 [dependencies]
 aecr-pig = { workspace = true }
+axum = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+futures-util = "0.3"
+http-body-util = "0.1"
+hyper = { version = "1.13", features = ["client", "http1"] }
+tokio = { workspace = true }
+tokio-tungstenite = "0.30"
 
 [lints]
 workspace = true
