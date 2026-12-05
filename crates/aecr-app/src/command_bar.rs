@@ -20,7 +20,7 @@ const HELP_TEXT: &str = "Commands: help | undo | redo | fit | section | verify |
 role <arch|struct|civil|mep|qs|codes> | level <name> <elev_m> | \
 box <name> <x,y,z> <dx,dy,dz> | cyl <name> <x,y,z> <r> <h> | \
 wall <name> <x0,y0> <x1,y1> <h> [t] | delete | \
-borrow | release | promote <shared|published> [waiver] | \
+borrow | release | promote <shared|published> [waiver] | sync-url <url> | \
 ai-tools | ai-failing | ai-boq | ai-endpoint <url> [model] | ai <json> | \
 save <path> | open <path> | export-ifc <path> | import-ifc <path> | \
 export-svg <path> | export-pdf <path> | export-dxf <path> | export-boq <path> | \
@@ -96,6 +96,8 @@ pub enum ParsedCommand {
         /// Optional signed waiver justification for `WIP -> Shared`.
         waiver: Option<String>,
     },
+    /// Configure the remote `aecr-sync` HTTP synchronization server base URL.
+    SyncUrl(String),
     /// List canonical Sovereign AI MCP tool names.
     AiTools,
     /// Query failing verification checks through the Sovereign AI MCP router.
@@ -214,6 +216,10 @@ pub fn parse_command_line(input: &str) -> Result<ParsedCommand, AppError> {
                 Some(rest.join(" "))
             };
             Ok(ParsedCommand::Promote { target, waiver })
+        }
+        "sync-url" => {
+            let [url] = expect_args(verb, args)?;
+            Ok(ParsedCommand::SyncUrl(url.to_owned()))
         }
         "ai-tools" => {
             expect_args::<0>(verb, args)?;
@@ -435,6 +441,10 @@ pub fn execute_command_line(state: &mut AppState, input: &str) -> Result<String,
         ParsedCommand::Promote { target, waiver } => {
             let next = state.promote_cde(target, waiver)?;
             format!("Promoted CDE container to {next}")
+        }
+        ParsedCommand::SyncUrl(url) => {
+            let normalized = state.cde.set_sync_url(&url)?;
+            format!("Sync server URL: {normalized}")
         }
         ParsedCommand::AiTools => {
             let tools = list_mcp_tools();
@@ -865,6 +875,10 @@ mod tests {
         let promote_pub = execute_command_line(&mut state, "promote published")?;
         assert!(promote_pub.contains("Published"));
         assert_eq!(state.cde.state(), CdeState::Published);
+
+        let sync_url_msg = execute_command_line(&mut state, "sync-url http://127.0.0.1:4040/")?;
+        assert!(sync_url_msg.contains("http://127.0.0.1:4040"));
+        assert_eq!(state.cde.sync_url.as_deref(), Some("http://127.0.0.1:4040"));
 
         let tools_msg = execute_command_line(&mut state, "ai-tools")?;
         assert!(tools_msg.contains("query_by_bbox"));

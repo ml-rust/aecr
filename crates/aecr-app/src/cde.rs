@@ -13,7 +13,7 @@ use crate::error::AppError;
 
 const DEFAULT_CONTAINER_ID: &str = "AECR-ARC-ZZ-00-M3-A-0001";
 const DEFAULT_WIP_REVISION: &str = "P01.01";
-const DEFAULT_ACTOR: &str = "local-engineer";
+pub(crate) const DEFAULT_ACTOR: &str = "local-engineer";
 
 /// Outcome of evaluating the ISO 19650 CDE promotion gate against the verification pipeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +81,14 @@ impl CdeSession {
             self.metadata.graph_revision = revision;
             self.metadata.root_hash = root_hash;
         }
+    }
+
+    /// Configures the remote `aecr-sync` HTTP server base URL (stripping any trailing `/`).
+    pub fn set_sync_url(&mut self, url: &str) -> Result<String, AppError> {
+        let trimmed = crate::sync_http::normalize_base_url(url)?;
+        self.sync_url = Some(trimmed.to_owned());
+        self.last_sync_summary = format!("Sync server: {trimmed}");
+        Ok(trimmed.to_owned())
     }
 
     /// Acquires exclusive single-writer borrow leases on `nodes` for the active actor.

@@ -10,6 +10,7 @@ pub mod io;
 pub mod screenshots;
 pub mod shortcuts;
 pub mod state;
+pub mod sync_http;
 pub mod viewport_bridge;
 
 pub use ai_bridge::{
@@ -29,6 +30,10 @@ pub use io::{
 };
 pub use shortcuts::{KeyChord, ShortcutAction, match_shortcut};
 pub use state::{AppState, DockTab, StudioView, ThemeMode, WorkspaceRole};
+pub use sync_http::{
+    sync_health, sync_remote_borrow, sync_remote_pull, sync_remote_push, sync_remote_push_as,
+    sync_remote_release,
+};
 pub use viewport_bridge::{
     AecrViewportWidget, SharedViewportBridge, ViewportBridgeState, ViewportSnapshot,
     render_cpu_rgba8,

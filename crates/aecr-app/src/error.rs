@@ -19,6 +19,9 @@ pub enum AppError {
     /// ISO 19650 CDE lifecycle, promotion gate, or workset borrow error.
     #[error("CDE sync error: {0}")]
     Sync(#[from] SyncError),
+    /// Remote CDE HTTP synchronization client error.
+    #[error("sync HTTP error: {0}")]
+    SyncHttp(String),
     /// 3D viewport, camera, section box, or scene build error.
     #[error("view error: {0}")]
     View(#[from] ViewError),
