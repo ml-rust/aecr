@@ -4,7 +4,7 @@ default-members = [".", "crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -30,15 +30,15 @@ tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "syn
 axum = { version = "0.8", features = ["ws", "json"] }
 redb = "4.4"
 rkyv = "0.8"
-aecr-pig = { path = "crates/aecr-pig", version = "=0.1.0", default-features = false }
-aecr-cost = { path = "crates/aecr-cost", version = "=0.1.0" }
-aecr-codes = { path = "crates/aecr-codes", version = "=0.1.0" }
-aecr-draw = { path = "crates/aecr-draw", version = "=0.1.0" }
-aecr-arch = { path = "crates/aecr-arch", version = "=0.1.0" }
-aecr-civil = { path = "crates/aecr-civil", version = "=0.1.0" }
-aecr-sync = { path = "crates/aecr-sync", version = "=0.1.0" }
-aecr-ai = { path = "crates/aecr-ai", version = "=0.1.0" }
-aecr-view = { path = "crates/aecr-view", version = "=0.1.0" }
+aecr-pig = { path = "crates/aecr-pig", version = "=0.2.0", default-features = false }
+aecr-cost = { path = "crates/aecr-cost", version = "=0.2.0" }
+aecr-codes = { path = "crates/aecr-codes", version = "=0.2.0" }
+aecr-draw = { path = "crates/aecr-draw", version = "=0.2.0" }
+aecr-arch = { path = "crates/aecr-arch", version = "=0.2.0" }
+aecr-civil = { path = "crates/aecr-civil", version = "=0.2.0" }
+aecr-sync = { path = "crates/aecr-sync", version = "=0.2.0" }
+aecr-ai = { path = "crates/aecr-ai", version = "=0.2.0" }
+aecr-view = { path = "crates/aecr-view", version = "=0.2.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

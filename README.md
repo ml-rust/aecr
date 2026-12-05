@@ -44,27 +44,27 @@ Parametric building and civil modeling, quantity takeoff, building code checking
 
 - Every edit runs through a transactional command log with undo/redo, so cost tables, compliance checks, and 2D drawings stay in sync with the 3D model.
 - Regional building codes, currencies, and cost rate books are loaded from JSON spec packs — nothing is hardcoded to a single country.
-- Built on [cadr](https://github.com/ml-rust/cadr) (3D CAD), [ifcr](https://github.com/ml-rust/ifcr) (IFC4 / IFC4.3 & IDS), [hydr](https://github.com/ml-rust/hydr) (hydraulics), [solvr](https://github.com/ml-rust/solvr), and [numr](https://github.com/ml-rust/numr) (CPU, CUDA, and WebGPU compute).
+- Built on [cadr](https://github.com/ml-rust/cadr) (3D CAD), [ifcr](https://github.com/ml-rust/ifcr) (IFC4 / IFC4.3 & IDS), [hydr](https://github.com/ml-rust/hydr) (hydraulics), [femr](https://github.com/ml-rust/femr) (FEA), [electr](https://github.com/ml-rust/electr) (power systems), [mepr](https://github.com/ml-rust/mepr) (HVAC/piping/fire), [solvr](https://github.com/ml-rust/solvr), and [numr](https://github.com/ml-rust/numr) (CPU, CUDA, and WebGPU compute).
 
 Not supported yet:
 
-- Interactive 3D desktop or web viewport UI (libraries and headless CLI work today).
-- Binary `.dwg` export and digitally signed PDF/A-2b (`aecr-draw` exports SVG, PDF 1.4, and ASCII DXF).
-- Live network sync server (`aecr-sync` provides the ISO 19650 workflow, workset locks, and delta merge engine).
+- Full desktop window shell (viewport rendering lives in `aecr-view`; desktop/web host shell is in progress).
+- Binary `.dwg` export (`aecr-draw` exports SVG, PDF 1.4, ISO 19005-2 PDF/A-2b, and ASCII DXF).
 
 ## Crates
 
 | Crate | What it does |
 | --- | --- |
-| [`aecr-pig`](crates/aecr-pig) | Parametric project graph, datum anchors, command log with undo/redo, and verification tracking |
+| [`aecr-pig`](crates/aecr-pig) | Parametric project graph, datum anchors, command log with undo/redo, Tier 2 physics verification (`femr`/`electr`/`mepr`), and optional `redb` + `rkyv` binary store (`store`) |
 | [`aecr-cost`](crates/aecr-cost) | Bill of Quantities (BOQ) takeoff, pluggable currency/region rate books, variation diffs, and CSV/JSON export |
 | [`aecr-codes`](crates/aecr-codes) | Configurable building code checker for fire safety, accessibility, lighting, and ventilation |
-| [`aecr-draw`](crates/aecr-draw) | 2D plans and sections with layers, hatches, dimensions, title blocks, and SVG, PDF, and DXF export |
+| [`aecr-draw`](crates/aecr-draw) | 2D symbolic plans and sections with layers, hatches, auto-dimensions, title blocks, and SVG, PDF/A-2b, and DXF export |
 | [`aecr-arch`](crates/aecr-arch) | Parametric walls, doors, windows, slabs, stairs, and roofs |
 | [`aecr-civil`](crates/aecr-civil) | Terrain surfaces, grading, road alignments, cut/fill earthworks, and stormwater detention sizing |
-| [`aecr-sync`](crates/aecr-sync) | ISO 19650 container workflow, review gates, element checkout locks, and branch merging |
-| [`aecr-ai`](crates/aecr-ai) | Structured tool router and dry-run diff review for local or remote AI assistants |
-| [`aecr-cli`](crates/aecr-cli) | Command-line tool (`init`, `info`, `validate`, `boq`, `check`, `draw`, `apply`) |
+| [`aecr-sync`](crates/aecr-sync) | ISO 19650 container workflow, review gates, element checkout locks, delta merge engine, and optional live `axum` HTTP/WebSocket sync server (`server`) |
+| [`aecr-ai`](crates/aecr-ai) | Structured tool router, MCP tool definitions, and dry-run diff review for local or remote AI assistants |
+| [`aecr-view`](crates/aecr-view) | Native and WASM `wgpu` 3D/2D viewport with orbit camera, section box, SAH BVH picking, overlays, and zero-copy `numr` GPU rendering (`wgpu`) |
+| [`aecr-cli`](crates/aecr-cli) | Command-line tool (`init`, `info`, `validate`, `boq`, `check`, `draw`, `apply`, `mcp-stdio`) |
 
 ## Country and Regional Packs
 
@@ -111,15 +111,11 @@ aecr-cli draw project.aecr --format pdf --out plan.pdf
 
 ## Building from Source
 
-Requires Rust 1.95 or newer. Clone the sibling repositories into the same parent folder and copy the example Cargo config:
+Requires Rust 1.95 or newer:
 
 ```bash
-git clone https://github.com/ml-rust/ifcr.git
-git clone https://github.com/ml-rust/cadr.git
-git clone https://github.com/ml-rust/hydr.git
 git clone https://github.com/ml-rust/aecr.git
 cd aecr
-cp .cargo/config.toml.example .cargo/config.toml
 cargo nextest run --workspace
 ```
 
