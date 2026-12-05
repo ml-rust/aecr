@@ -9,7 +9,7 @@ Parametric building and civil modeling, quantity takeoff, building code checking
 </p>
 
 <p>
-  <a href="#studio-screenshots"><strong>Studio</strong></a>
+  <a href="#desktop-studio"><strong>Studio</strong></a>
   ·
   <a href="#crates"><strong>Crates</strong></a>
   ·
@@ -42,7 +42,7 @@ Parametric building and civil modeling, quantity takeoff, building code checking
 
 </div>
 
-`aecr` is an open-source architecture, engineering, and construction (AEC) platform written in Rust. It brings parametric 3D modeling, cost estimation, code compliance, 2D drawing generation, civil site work, and team collaboration into one modular workspace with no C++ or Python dependencies.
+`aecr` is an open-source architecture, engineering, and construction (AEC) domain engine and CLI workspace written in Rust. It brings parametric 3D modeling, cost estimation, code compliance, 2D drawing generation, civil site work, and team collaboration into one modular workspace with no C++ or Python dependencies.
 
 - Every edit runs through a transactional command log with undo/redo, so cost tables, compliance checks, and 2D drawings stay in sync with the 3D model.
 - Regional building codes, currencies, and cost rate books are loaded from JSON spec packs — nothing is hardcoded to a single country.
@@ -53,23 +53,9 @@ Not supported yet:
 
 - Binary `.dwg` export (`aecr-draw` exports SVG, PDF 1.4, ISO 19005-2 PDF/A-2b, and ASCII DXF).
 
-## Studio Screenshots
+## Desktop Studio
 
-Captured automatically on every push to `main` from the real `dioxus-native` app (`dark` and `light` themes on the [`screenshots`](https://github.com/ml-rust/aecr/tree/screenshots) branch).
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/aecr/screenshots/dark/studio-3d-model.png">
-  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/aecr/screenshots/light/studio-3d-model.png">
-  <img alt="AECR Studio 3D Model" src="https://raw.githubusercontent.com/ml-rust/aecr/screenshots/dark/studio-3d-model.png">
-</picture>
-
-| 2D Plan Sheet (ISO A3) | AI Spatial Diff & MCP |
-| --- | --- |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/aecr/screenshots/dark/studio-2d-sheet.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/aecr/screenshots/light/studio-2d-sheet.png"><img alt="AECR Studio 2D Plan Sheet" src="https://raw.githubusercontent.com/ml-rust/aecr/screenshots/dark/studio-2d-sheet.png"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/aecr/screenshots/dark/studio-ai-diff.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/aecr/screenshots/light/studio-ai-diff.png"><img alt="AECR Studio AI Spatial Diff" src="https://raw.githubusercontent.com/ml-rust/aecr/screenshots/dark/studio-ai-diff.png"></picture> |
-
-| 5D Cost BOQ | Sync & ISO 19650 CDE |
-| --- | --- |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/aecr/screenshots/dark/studio-5d-boq.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/aecr/screenshots/light/studio-5d-boq.png"><img alt="AECR Studio 5D Cost BOQ" src="https://raw.githubusercontent.com/ml-rust/aecr/screenshots/dark/studio-5d-boq.png"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/aecr/screenshots/dark/studio-sync-cde.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/aecr/screenshots/light/studio-sync-cde.png"><img alt="AECR Studio Sync and CDE" src="https://raw.githubusercontent.com/ml-rust/aecr/screenshots/dark/studio-sync-cde.png"></picture> |
+The native `dioxus-native` desktop workbench lives in [ml-rust/aec-studio](https://github.com/ml-rust/aec-studio), built on top of the `aecr` domain engine crates.
 
 ## Crates
 
@@ -84,7 +70,6 @@ Captured automatically on every push to `main` from the real `dioxus-native` app
 | [`aecr-sync`](crates/aecr-sync) | ISO 19650 container workflow, review gates, element checkout locks, delta merge engine, and optional live `axum` HTTP/WebSocket sync server (`server`) |
 | [`aecr-ai`](crates/aecr-ai) | Structured tool router, MCP tool definitions, and dry-run diff review for local or remote AI assistants |
 | [`aecr-view`](crates/aecr-view) | Native and WASM `wgpu` 3D/2D viewport with orbit camera, section box, SAH BVH picking, overlays, and zero-copy `numr` GPU rendering (`wgpu`) |
-| [`aecr-app`](crates/aecr-app) | Pure-Rust `dioxus-native` desktop AECR Studio workbench with dark/light themes, 3D/2D views, 5D BOQ, AI Spatial Diff, ISO 19650 CDE, and headless screenshot capture |
 | [`aecr-cli`](crates/aecr-cli) | Command-line tool (`init`, `info`, `validate`, `boq`, `check`, `draw`, `apply`, `mcp-stdio`) |
 
 ## Country and Regional Packs
