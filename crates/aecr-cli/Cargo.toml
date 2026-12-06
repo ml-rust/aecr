@@ -9,7 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-aecr = { path = "../..", version = "=0.6.1", default-features = false }
+aecr = { path = "../..", version = "=0.7.0", default-features = false }
 aecr-ai = { workspace = true }
 aecr-codes = { workspace = true }
 aecr-cost = { workspace = true }

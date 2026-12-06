@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.0
+
+- `aecr-pig`: add binary MessagePack node payload variant (`NodePayload::CustomMsgPack(Vec<u8>)`) powered by `zerompk`, with `encode_msgpack`/`decode_msgpack`, finite-float validation, deterministic Merkle hashing, and `PigStore` persistence.
+- `aecr-pig`, `aecr-ai`, `aecr-cli`, `aecr`: adopt `sonic-rs` for SIMD JSON parsing and serialization at external wire boundaries (`apply_json`, MCP JSON-RPC, SAF `.saf.json`, and `mcp-stdio`).
+
 ## 0.6.1
 
 - `workspace`: upgrade `cadr` and `ifcr` dependencies to `0.3`, enable `serde_json` `float_roundtrip` for exact Merkle hash parity on reload, and add `fluxbench` 20-storey tower benchmark suite (`benches/tower_scale.rs`).
