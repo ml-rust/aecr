@@ -7,6 +7,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-06
+
 ### Added
 
 - `aecr-sync`: add durable `redb`-backed `SyncServer::open(path)` persisting rooms, `CommandBus` history, `WorksetRegistry` borrow leases/requests, and `ContainerMetadata` across restarts, plus HTTP routes for borrow request/grant, admin force-relinquish, and remote CDE container promotion.
@@ -15,6 +17,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - `aecr-pig`: replace full-graph undo cloning with `UndoDeltaFrame` per-node diffs and incremental `PigGraph::recompute_dirty_hashes` maintaining bit-exact Merkle `root_hash` parity.
+- `workspace`: upgrade `ifcr` to `0.4`, `numr` to `1.1`, and `solvr` to `0.6.1`.
 
 ## [0.10.0] - 2026-12-06
 
@@ -124,7 +127,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `workspace`: initial pure-Rust `aecr` workspace (`aecr-pig`, `aecr-cost`, `aecr-codes`, `aecr-draw`, `aecr-arch`, `aecr-civil`, `aecr-sync`, `aecr-ai`, `aecr-cli`, `aecr`).
 
-[Unreleased]: https://github.com/ml-rust/aecr/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/ml-rust/aecr/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/ml-rust/aecr/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/ml-rust/aecr/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/ml-rust/aecr/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/ml-rust/aecr/compare/v0.7.0...v0.8.0
