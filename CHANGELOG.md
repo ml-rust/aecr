@@ -7,10 +7,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-06
+
 ### Added
 
 - `aecr-cost`: add automatic BS 8666:2020 stock-length lap splice splitting (`RebarSpec::with_stock_length_m`, `STANDARD_BS8666_STOCK_LENGTH_M = 12.0`, `l_0 = 40d` staggered overlaps with `1.1d` lateral offset) to `RebarCage3D`.
-
 - `aecr::ifc`: export 3D `RebarCage3D` assemblies as IFC4.3 ADD2 `IFCREINFORCINGBAR` entities with swept disk solids (`IFCSWEPTDISKSOLID`), `Pset_ReinforcingBarPitchOfSteel`, and `Qto_ReinforcingElementBaseQuantities` via `export_rebar_cage_ifc43`, `export_rebar_cage_ifc43_with_config`, and `append_rebar_cage_to_ifc`.
 
 ## [0.9.0] - 2026-12-06
@@ -114,7 +115,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `workspace`: initial pure-Rust `aecr` workspace (`aecr-pig`, `aecr-cost`, `aecr-codes`, `aecr-draw`, `aecr-arch`, `aecr-civil`, `aecr-sync`, `aecr-ai`, `aecr-cli`, `aecr`).
 
-[Unreleased]: https://github.com/ml-rust/aecr/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/ml-rust/aecr/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/ml-rust/aecr/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/ml-rust/aecr/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/ml-rust/aecr/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/ml-rust/aecr/compare/v0.6.1...v0.7.0
