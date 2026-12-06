@@ -10,6 +10,12 @@ pub use aecr_arch as arch;
 pub use aecr_civil as civil;
 pub use aecr_codes as codes;
 pub use aecr_cost as cost;
+pub use aecr_cost::rebar_cage;
+pub use aecr_cost::rebar_cage::{
+    H10, H12, H16, H20, H25, REBAR_MASS_FACTOR_KG_PER_M_MM2, RebarCage3D, RebarMemberKind,
+    RebarPolyline3D, RebarSpec, centerline_bend_radius_mm, mandrel_diameter_mm, polyline_length_m,
+    rebar_mass_kg,
+};
 pub use aecr_draw as draw;
 pub use aecr_pig as pig;
 pub use aecr_sync as sync;

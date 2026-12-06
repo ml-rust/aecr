@@ -9,6 +9,7 @@ pub mod export;
 pub mod export_xlsx;
 pub mod rates;
 pub mod rebar;
+pub mod rebar_cage;
 pub mod units;
 
 pub use boq::{
@@ -30,6 +31,11 @@ pub use rebar::{
     BarBendingSchedule, BbsLine, Bs8666ShapeCode, MAX_BAR_DIAMETER_MM, MIN_BAR_DIAMETER_MM,
     RebarEntry, RebarGrade, bbs_to_csv, bbs_to_quantity_items, compile_bbs, cutting_length_mm,
     generate_beam_cage, generate_column_cage, min_mandrel_radius_mm, nominal_mass_kg_per_m,
+};
+pub use rebar_cage::{
+    H10, H12, H16, H20, H25, REBAR_MASS_FACTOR_KG_PER_M_MM2, RebarCage3D, RebarMemberKind,
+    RebarPolyline3D, RebarSpec, centerline_bend_radius_mm, mandrel_diameter_mm, polyline_length_m,
+    rebar_mass_kg,
 };
 pub use units::{
     CurrencyCode, DEFAULT_OPENING_DEDUCTION_THRESHOLD_M2, MeasureUnit, MeasurementConfig,

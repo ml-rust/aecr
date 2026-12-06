@@ -186,7 +186,11 @@ pub struct BarBendingSchedule {
     pub mass_by_diameter_kg: BTreeMap<u16, f64>,
 }
 
-fn ensure_positive_dim(element_id: &str, field: &str, value: f64) -> Result<f64, CostError> {
+pub(crate) fn ensure_positive_dim(
+    element_id: &str,
+    field: &str,
+    value: f64,
+) -> Result<f64, CostError> {
     if !value.is_finite() || value <= 0.0 {
         return Err(CostError::InvalidGeometry {
             element_id: element_id.to_owned(),
@@ -196,7 +200,7 @@ fn ensure_positive_dim(element_id: &str, field: &str, value: f64) -> Result<f64,
     Ok(value)
 }
 
-fn validate_diameter_mm(diameter_mm: u16) -> Result<f64, CostError> {
+pub(crate) fn validate_diameter_mm(diameter_mm: u16) -> Result<f64, CostError> {
     if !(MIN_BAR_DIAMETER_MM..=MAX_BAR_DIAMETER_MM).contains(&diameter_mm) {
         return Err(CostError::InvalidGeometry {
             element_id: format!("rebar-dia-{diameter_mm}mm"),
