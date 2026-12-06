@@ -11,7 +11,7 @@ use ifcr::schema::IfcModelBuilder;
 use ifcr::step::StepValue;
 
 use super::error::AecrIfcError;
-use super::export::{ExportCtx, validate_guid};
+use super::export::{ExportCtx, HostMemberTarget, validate_guid};
 use super::pset::{
     ExportMemberEndpoints, attach_member_pset, attach_pig_pset, attach_roof_pset, attach_stair_pset,
 };
@@ -259,6 +259,14 @@ pub(crate) fn export_physics_element(
         )?;
     }
     ctx.record_contained(parent.spatial_id, member_id);
+    ctx.structural_hosts.insert(
+        node.id,
+        HostMemberTarget {
+            entity_id: member_id,
+            placement_id: member_pl,
+            name: node.name.clone(),
+        },
+    );
     Ok(())
 }
 

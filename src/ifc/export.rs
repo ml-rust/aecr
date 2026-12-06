@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 
+use aecr_cost::rebar_cage::RebarCage3D;
 use aecr_pig::{
     DatumAnchor, ElementGuid, NodeId, NodeKind, NodePayload, PigNode, PigSnapshot,
     parse_physics_spec,
@@ -20,6 +21,7 @@ use super::export_civil::{CustomDomain, detect_custom_domain, export_alignment, 
 use super::export_domain::{
     eval_pig_placements, export_physics_element, export_roof, export_stair,
 };
+use super::export_rebar::export_pig_rebar_cage;
 use super::pset::attach_pig_pset;
 
 #[derive(Debug, Clone, Copy)]
@@ -27,6 +29,21 @@ pub(crate) struct ParentTarget {
     pub spatial_id: u64,
     pub placement_id: u64,
     pub origin_shifted_m: [f64; 3],
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct HostMemberTarget {
+    pub entity_id: u64,
+    pub placement_id: u64,
+    pub name: String,
+}
+
+pub(crate) struct SpatialRoot {
+    pub builder: IfcModelBuilder,
+    pub shift: [f64; 3],
+    pub scale: f64,
+    pub site: ParentTarget,
+    pub building: ParentTarget,
 }
 
 pub(crate) struct ExportCtx<'a> {
@@ -39,6 +56,7 @@ pub(crate) struct ExportCtx<'a> {
     pub building: ParentTarget,
     pub levels: BTreeMap<NodeId, ParentTarget>,
     pub placements: BTreeMap<NodeId, [f64; 16]>,
+    pub structural_hosts: BTreeMap<NodeId, HostMemberTarget>,
     pub contained: BTreeMap<u64, Vec<u64>>,
     pub building_children: Vec<u64>,
     pub storey_children: BTreeMap<u64, Vec<u64>>,
@@ -101,15 +119,15 @@ pub fn write_pig_to_ifc<W: Write>(
     Ok(ctx.builder.write_step_to(writer)?)
 }
 
-fn build_ifc_model<'a>(
-    snapshot: &'a PigSnapshot,
-    cfg: &'a IfcExportConfig,
-) -> Result<ExportCtx<'a>, AecrIfcError> {
+pub(crate) fn init_spatial_root(
+    cfg: &IfcExportConfig,
+    file_stem: &str,
+) -> Result<SpatialRoot, AecrIfcError> {
     let (shift, scale) = cfg.validated_transform()?;
     let model_cfg = IfcModelConfig {
         schema: IfcSchemaVersion::Ifc4x3Add2,
         length_unit: cfg.length_unit,
-        file_name: format!("{}.ifc", sanitize_file_stem(&cfg.project_name)),
+        file_name: format!("{}.ifc", sanitize_file_stem(file_stem)),
         author: vec![cfg.author.clone()],
         organization: vec![cfg.organization.clone()],
         preprocessor_version: "aecr".to_owned(),
@@ -130,10 +148,7 @@ fn build_ifc_model<'a>(
     let _ = builder.add_rel_aggregates(proj_id, &[site_id])?;
     let _ = builder.add_rel_aggregates(site_id, &[bldg_id])?;
 
-    let placements = eval_pig_placements(snapshot)?;
-    let mut ctx = ExportCtx {
-        snapshot,
-        cfg,
+    Ok(SpatialRoot {
         builder,
         shift,
         scale,
@@ -147,8 +162,26 @@ fn build_ifc_model<'a>(
             placement_id: bldg_pl,
             origin_shifted_m: [0.0, 0.0, 0.0],
         },
+    })
+}
+
+fn build_ifc_model<'a>(
+    snapshot: &'a PigSnapshot,
+    cfg: &'a IfcExportConfig,
+) -> Result<ExportCtx<'a>, AecrIfcError> {
+    let root = init_spatial_root(cfg, &cfg.project_name)?;
+    let placements = eval_pig_placements(snapshot)?;
+    let mut ctx = ExportCtx {
+        snapshot,
+        cfg,
+        builder: root.builder,
+        shift: root.shift,
+        scale: root.scale,
+        site: root.site,
+        building: root.building,
         levels: BTreeMap::new(),
         placements,
+        structural_hosts: BTreeMap::new(),
         contained: BTreeMap::new(),
         building_children: Vec::new(),
         storey_children: BTreeMap::new(),
@@ -319,6 +352,7 @@ fn export_spaces(ctx: &mut ExportCtx<'_>) -> Result<(), AecrIfcError> {
 }
 
 fn export_elements(ctx: &mut ExportCtx<'_>) -> Result<(), AecrIfcError> {
+    let mut deferred_rebar: Vec<(&PigNode, Box<RebarCage3D>)> = Vec::new();
     for node in ctx.snapshot.nodes.values() {
         if node.kind == NodeKind::Space {
             continue;
@@ -346,6 +380,7 @@ fn export_elements(ctx: &mut ExportCtx<'_>) -> Result<(), AecrIfcError> {
                         CustomDomain::Roof(roof) => export_roof(ctx, node, &roof)?,
                         CustomDomain::Alignment(align) => export_alignment(ctx, node, &align)?,
                         CustomDomain::Tin(tin) => export_tin(ctx, node, &tin)?,
+                        CustomDomain::RebarCage(cage) => deferred_rebar.push((node, cage)),
                     }
                 }
             }
@@ -356,6 +391,9 @@ fn export_elements(ctx: &mut ExportCtx<'_>) -> Result<(), AecrIfcError> {
             | NodePayload::Placement { .. }
             | NodePayload::CustomMsgPack(_) => {}
         }
+    }
+    for (node, cage) in deferred_rebar {
+        export_pig_rebar_cage(ctx, node, &cage)?;
     }
     Ok(())
 }

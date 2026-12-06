@@ -55,6 +55,18 @@ impl RebarGrade {
             Self::S250 => "R",
         }
     }
+
+    /// Returns the BS 4449 / BS 8666:2020 steel grade designation (`"B500A"`, `"B500B"`,
+    /// `"B500C"`, or `"S250"`).
+    #[inline]
+    pub const fn steel_grade(&self) -> &'static str {
+        match self {
+            Self::B500A => "B500A",
+            Self::B500B => "B500B",
+            Self::B500C => "B500C",
+            Self::S250 => "S250",
+        }
+    }
 }
 
 impl fmt::Display for RebarGrade {

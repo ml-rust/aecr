@@ -17,6 +17,10 @@ pub enum AecrIfcError {
     #[error("civil engineering error: {0}")]
     Civil(#[from] aecr_civil::CivilError),
 
+    /// Underlying cost estimation or reinforcing cage validation error.
+    #[error("cost/rebar error: {0}")]
+    Cost(#[from] aecr_cost::CostError),
+
     /// Underlying STEP Part 21 lexing, indexing, or writing error.
     #[error("STEP Part 21 error: {0}")]
     Step(#[from] ifcr::step::StepError),

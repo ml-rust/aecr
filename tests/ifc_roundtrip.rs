@@ -8,8 +8,8 @@ use aecr::arch::{
 use aecr::civil::{Alignment3D, HorizontalElement, TinSurface, VerticalElement};
 use aecr::cost::WorkSection;
 use aecr::ifc::{
-    AecrIfcError, IfcExportConfig, IfcImportConfig, export_pig_to_ifc, import_ifc_bytes,
-    import_ifc_into_bus, write_pig_to_ifc,
+    AecrIfcError, IfcExportConfig, IfcImportConfig, export_pig_to_ifc, export_rebar_cage_ifc43,
+    import_ifc_bytes, import_ifc_into_bus, write_pig_to_ifc,
 };
 use aecr::pig::physics::resolve_node_position;
 use aecr::pig::physics::schema::{PigPhysicsSpec, StructuralMaterialSpec, StructuralSectionSpec};
@@ -17,6 +17,7 @@ use aecr::pig::{
     ActorId, CommandBus, ContentHash, DatumAnchor, ElementGuid, NodeId, NodeKind, NodePayload,
     PigGraph, PigNode, RevisionId, parse_physics_spec,
 };
+use aecr::{H10, H16, H20, H25, RebarCage3D, RebarSpec};
 use ifcr::geom::{TessellationConfig, tessellate_products_bytes};
 use ifcr::schema::{IfcLengthUnit, IfcModelBuilder, IfcModelConfig, build_placement_table_bytes};
 use ifcr::step::{ScanLimits, build_inverse_graph, index_bytes};
@@ -886,5 +887,175 @@ fn export_millimetres_origin_shift_and_no_pset_roundtrip() -> Result<(), AecrIfc
     assert!((rt_wall.end[0] - 415_008.0).abs() < 1e-6);
     assert!((rt_wall.base_elevation_m - 50.0).abs() < 1e-6);
     assert!((rt_wall.length_m() - 6.0).abs() < 1e-6);
+    Ok(())
+}
+
+#[test]
+fn pig_rebar_cage_export_and_ifcr_verification() -> Result<(), AecrIfcError> {
+    let mut g = PigGraph::new();
+    g.insert_node(PigNode {
+        id: NodeId(1),
+        guid: ElementGuid::from_seed(b"rebar-pig-lvl-1"),
+        name: "Level 01".to_owned(),
+        kind: NodeKind::Datum,
+        inputs: Vec::new(),
+        anchors: Vec::new(),
+        payload: NodePayload::Level {
+            elevation_m: 0.0,
+            name: "Level 01".to_owned(),
+        },
+        content_hash: ContentHash::ZERO,
+    })?;
+    g.insert_node(PigNode {
+        id: NodeId(2),
+        guid: ElementGuid::from_seed(b"rebar-pig-sn-0"),
+        name: "SN-0".to_owned(),
+        kind: NodeKind::SolidFeature,
+        inputs: Vec::new(),
+        anchors: Vec::new(),
+        payload: make_structural_node_payload([0.0, 0.0, 0.0])?,
+        content_hash: ContentHash::ZERO,
+    })?;
+    g.insert_node(PigNode {
+        id: NodeId(3),
+        guid: ElementGuid::from_seed(b"rebar-pig-sn-1"),
+        name: "SN-1".to_owned(),
+        kind: NodeKind::SolidFeature,
+        inputs: Vec::new(),
+        anchors: Vec::new(),
+        payload: make_structural_node_payload([0.0, 0.0, 3.6])?,
+        content_hash: ContentHash::ZERO,
+    })?;
+    g.insert_node(PigNode {
+        id: NodeId(4),
+        guid: ElementGuid::from_seed(b"rebar-pig-sn-2"),
+        name: "SN-2".to_owned(),
+        kind: NodeKind::SolidFeature,
+        inputs: Vec::new(),
+        anchors: Vec::new(),
+        payload: make_structural_node_payload([6.0, 0.0, 3.6])?,
+        content_hash: ContentHash::ZERO,
+    })?;
+
+    let col_spec = PigPhysicsSpec::StructuralColumn {
+        start_node: NodeId(2),
+        end_node: NodeId(3),
+        material: StructuralMaterialSpec::ConcreteC30,
+        section: StructuralSectionSpec::Rectangular {
+            width_m: 0.45,
+            depth_m: 0.45,
+        },
+        member_design: None,
+        ref_vector: None,
+        timoshenko: false,
+        story_drift_limit_ratio: None,
+    };
+    g.insert_node(PigNode {
+        id: NodeId(5),
+        guid: ElementGuid::from_seed(b"rebar-pig-col-1"),
+        name: "C-101".to_owned(),
+        kind: NodeKind::SolidFeature,
+        inputs: vec![NodeId(1), NodeId(2), NodeId(3)],
+        anchors: vec![DatumAnchor::LevelDatum {
+            level_id: NodeId(1),
+            elevation_offset_m: 0.0,
+        }],
+        payload: col_spec.to_payload()?,
+        content_hash: ContentHash::ZERO,
+    })?;
+
+    let beam_spec = PigPhysicsSpec::StructuralBeam {
+        start_node: NodeId(3),
+        end_node: NodeId(4),
+        material: StructuralMaterialSpec::ConcreteC30,
+        section: StructuralSectionSpec::Rectangular {
+            width_m: 0.30,
+            depth_m: 0.60,
+        },
+        member_design: None,
+        ref_vector: None,
+        timoshenko: false,
+    };
+    g.insert_node(PigNode {
+        id: NodeId(6),
+        guid: ElementGuid::from_seed(b"rebar-pig-bm-1"),
+        name: "B-101".to_owned(),
+        kind: NodeKind::SolidFeature,
+        inputs: vec![NodeId(1), NodeId(3), NodeId(4)],
+        anchors: vec![DatumAnchor::LevelDatum {
+            level_id: NodeId(1),
+            elevation_offset_m: 0.0,
+        }],
+        payload: beam_spec.to_payload()?,
+        content_hash: ContentHash::ZERO,
+    })?;
+
+    let col_cage = RebarCage3D::generate_column(
+        &RebarSpec::column("C-101", 0.45, 0.45, 3.6, 0.04, 3, 3, H25, H10, 0.15)
+            .with_side_bars(2, H20),
+    )?;
+    let beam_cage = RebarCage3D::generate_beam(
+        &RebarSpec::beam("B-101", 0.30, 0.60, 6.0, 0.035, 2, H16, 3, H20, H10, 0.20)
+            .with_end_hooks(true),
+    )?;
+
+    g.insert_node(PigNode {
+        id: NodeId(7),
+        guid: ElementGuid::from_seed(b"rebar-pig-cage-col"),
+        name: "C-101-Rebar".to_owned(),
+        kind: NodeKind::Assembly,
+        inputs: vec![NodeId(5)],
+        anchors: Vec::new(),
+        payload: NodePayload::CustomJson(serde_json::to_value(&col_cage)?),
+        content_hash: ContentHash::ZERO,
+    })?;
+    g.insert_node(PigNode {
+        id: NodeId(8),
+        guid: ElementGuid::from_seed(b"rebar-pig-cage-beam"),
+        name: "B-101-Rebar".to_owned(),
+        kind: NodeKind::Assembly,
+        inputs: vec![NodeId(6)],
+        anchors: Vec::new(),
+        payload: NodePayload::CustomJson(serde_json::to_value(&beam_cage)?),
+        content_hash: ContentHash::ZERO,
+    })?;
+
+    let snap = g.snapshot();
+    let cfg = IfcExportConfig::default();
+    let step_a = export_pig_to_ifc(&snap, &cfg)?;
+    let step_b = export_pig_to_ifc(&snap, &cfg)?;
+    assert_eq!(step_a, step_b);
+
+    let limits = ScanLimits::default();
+    let index = index_bytes(step_a.as_bytes(), &limits)?;
+    let count_of = |tname: &str| -> usize {
+        let Some(tid) = index.types.id_of(tname) else {
+            return 0;
+        };
+        index.type_ids().iter().filter(|&&t| t == tid).count()
+    };
+    let expected_bars = col_cage.bar_count() + beam_cage.bar_count();
+    assert_eq!(count_of("IFCREINFORCINGBAR"), expected_bars);
+    assert_eq!(count_of("IFCSWEPTDISKSOLID"), expected_bars);
+    assert_eq!(count_of("IFCPOLYLINE"), expected_bars);
+
+    // Crate-root standalone helper sanity check.
+    let standalone = export_rebar_cage_ifc43(&beam_cage, "B-101")?;
+    let standalone_idx = index_bytes(standalone.as_bytes(), &limits)?;
+    let bar_tid = standalone_idx
+        .types
+        .id_of("IFCREINFORCINGBAR")
+        .ok_or_else(|| test_err("missing IFCREINFORCINGBAR type"))?;
+    let standalone_bars = standalone_idx
+        .type_ids()
+        .iter()
+        .filter(|&&t| t == bar_tid)
+        .count();
+    assert_eq!(standalone_bars, beam_cage.bar_count());
+
+    // Structural members still import cleanly via import_ifc_bytes.
+    let (_rt_graph, report) = import_ifc_bytes(step_a.as_bytes(), &IfcImportConfig::default())?;
+    assert_eq!(report.columns, 1);
+    assert_eq!(report.beams, 1);
     Ok(())
 }

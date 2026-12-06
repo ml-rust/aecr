@@ -2,6 +2,7 @@
 
 use aecr_arch::{RoofSpec, SlabSpec, StairSpec, WallSpec};
 use aecr_civil::{Alignment3D, TinSurface};
+use aecr_cost::rebar_cage::RebarCage3D;
 use aecr_pig::PigNode;
 use ifcr::step::StepValue;
 
@@ -16,6 +17,7 @@ pub(crate) enum CustomDomain {
     Roof(RoofSpec),
     Alignment(Alignment3D),
     Tin(TinSurface),
+    RebarCage(Box<RebarCage3D>),
 }
 
 pub(crate) fn export_alignment(
@@ -226,6 +228,14 @@ pub(crate) fn detect_custom_domain(
         return Ok(Some(CustomDomain::Tin(serde_json::from_value(
             val.clone(),
         )?)));
+    }
+    if obj.contains_key("concrete_bounds_m")
+        && obj.contains_key("bars")
+        && obj.contains_key("member_ref")
+    {
+        return Ok(Some(CustomDomain::RebarCage(Box::new(
+            serde_json::from_value(val.clone())?,
+        ))));
     }
     Ok(None)
 }

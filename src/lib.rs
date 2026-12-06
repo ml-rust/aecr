@@ -21,7 +21,8 @@ pub use aecr_pig as pig;
 pub use aecr_sync as sync;
 pub use aecr_view as view;
 pub use ifc::{
-    AecrIfcError, IfcExportConfig, IfcImportConfig, IfcImportReport, export_pig_to_ifc,
+    AecrIfcError, IfcExportConfig, IfcImportConfig, IfcImportReport, append_rebar_cage_to_ifc,
+    export_pig_to_ifc, export_rebar_cage_ifc43, export_rebar_cage_ifc43_with_config,
     import_ifc_bytes, import_ifc_into_bus, write_pig_to_ifc,
 };
 pub use revit_bridge::{

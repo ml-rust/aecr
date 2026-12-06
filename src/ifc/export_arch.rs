@@ -504,14 +504,17 @@ pub(crate) fn export_slab(
     Ok(())
 }
 
-fn pig_node_world_mat(node: &PigNode, placements: &BTreeMap<NodeId, [f64; 16]>) -> [f64; 16] {
+pub(crate) fn pig_node_world_mat(
+    node: &PigNode,
+    placements: &BTreeMap<NodeId, [f64; 16]>,
+) -> [f64; 16] {
     node.inputs
         .iter()
         .find_map(|id| placements.get(id).copied())
         .unwrap_or(IDENTITY_MAT4)
 }
 
-fn mat_axes_if_rotated(m: [f64; 16]) -> (Option<[f64; 3]>, Option<[f64; 3]>) {
+pub(crate) fn mat_axes_if_rotated(m: [f64; 16]) -> (Option<[f64; 3]>, Option<[f64; 3]>) {
     let near_ident = (m[0] - 1.0).abs() < 1e-12
         && m[1].abs() < 1e-12
         && m[2].abs() < 1e-12
