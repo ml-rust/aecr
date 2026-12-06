@@ -3,6 +3,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI, SQRT_2};
 use crate::error::CostError;
 use crate::rebar::{Bs8666ShapeCode, RebarGrade, ensure_positive_dim, validate_diameter_mm};
 
+use super::splice::{StraightLayerSpec, emit_straight_or_hooked_layer};
 use super::{
     M_TO_MM, MM_TO_M, RebarCage3D, RebarMemberKind, RebarPolyline3D, RebarSpec,
     centerline_bend_radius_mm, mandrel_diameter_mm, polyline_length_m, rebar_mass_kg,
@@ -13,15 +14,15 @@ const BEND_SEGMENTS_135: usize = 12;
 const DEDUP_TOL_M: f64 = 1.0e-11;
 const MIN_STRAIGHT_TOL_M: f64 = 1.0e-9;
 
-struct BarRunParams<'a> {
-    bar_mark: &'a str,
-    grade: RebarGrade,
-    diameter_mm: u16,
-    start: [f64; 3],
-    end: [f64; 3],
-    hook_dir: [f64; 3],
-    bob_outer_m: Option<f64>,
-    outer_web_mm: f64,
+pub(super) struct BarRunParams<'a> {
+    pub bar_mark: &'a str,
+    pub grade: RebarGrade,
+    pub diameter_mm: u16,
+    pub start: [f64; 3],
+    pub end: [f64; 3],
+    pub hook_dir: [f64; 3],
+    pub bob_outer_m: Option<f64>,
+    pub outer_web_mm: f64,
 }
 
 struct ClosedLinkPlane {
@@ -93,6 +94,7 @@ pub(super) fn build_beam(spec: &RebarSpec) -> Result<RebarCage3D, CostError> {
     );
 
     let outer_span_mm = (spec.length_m - 2.0 * c) * M_TO_MM;
+    let concrete_bounds_m = ([0.0, 0.0, 0.0], [spec.length_m, spec.width_m, spec.depth_m]);
 
     // Top longitudinal bars (mark "01").
     let top_bob = if spec.end_hooks {
@@ -110,18 +112,35 @@ pub(super) fn build_beam(spec: &RebarSpec) -> Result<RebarCage3D, CostError> {
     let y_top_max = spec.width_m - c - d_link - 0.5 * d_top;
     let x_top_min = c + 0.5 * d_top;
     let x_top_max = spec.length_m - c - 0.5 * d_top;
-    for y in distribute_positions(y_top_min, y_top_max, spec.top_bar_count) {
-        bars.push(build_u_or_straight_bar(BarRunParams {
+    let top_runs: Vec<_> = distribute_positions(y_top_min, y_top_max, spec.top_bar_count)
+        .into_iter()
+        .map(|y| ([x_top_min, y, z_top], [x_top_max, y, z_top]))
+        .collect();
+    emit_straight_or_hooked_layer(
+        &mut bars,
+        StraightLayerSpec {
+            member_ref,
             bar_mark: "01",
             grade: spec.grade,
             diameter_mm: spec.top_bar_dia_mm,
-            start: [x_top_min, y, z_top],
-            end: [x_top_max, y, z_top],
-            hook_dir: [0.0, 0.0, -1.0],
+            runs: top_runs,
+            inward_dir: [0.0, 0.0, -1.0],
+            layer_axis: [0.0, 1.0, 0.0],
+            core_min: [
+                x_top_min,
+                y_top_min,
+                z_bot + 0.5 * d_bot + 0.5 * d_top + 0.05 * d_top,
+            ],
+            core_max: [x_top_max, y_top_max, z_top],
+            concrete_bounds_m,
+            cover_m: c,
+            prefer_layer_axis: true,
+            parity_offset: 0,
             bob_outer_m: top_bob,
             outer_web_mm: outer_span_mm,
-        })?);
-    }
+            max_stock_length_m: spec.max_stock_length_m,
+        },
+    )?;
 
     // Bottom longitudinal bars (mark "02").
     let bot_bob = if spec.end_hooks {
@@ -139,18 +158,35 @@ pub(super) fn build_beam(spec: &RebarSpec) -> Result<RebarCage3D, CostError> {
     let y_bot_max = spec.width_m - c - d_link - 0.5 * d_bot;
     let x_bot_min = c + 0.5 * d_bot;
     let x_bot_max = spec.length_m - c - 0.5 * d_bot;
-    for y in distribute_positions(y_bot_min, y_bot_max, spec.bottom_bar_count) {
-        bars.push(build_u_or_straight_bar(BarRunParams {
+    let bot_runs: Vec<_> = distribute_positions(y_bot_min, y_bot_max, spec.bottom_bar_count)
+        .into_iter()
+        .map(|y| ([x_bot_min, y, z_bot], [x_bot_max, y, z_bot]))
+        .collect();
+    emit_straight_or_hooked_layer(
+        &mut bars,
+        StraightLayerSpec {
+            member_ref,
             bar_mark: "02",
             grade: spec.grade,
             diameter_mm: spec.bottom_bar_dia_mm,
-            start: [x_bot_min, y, z_bot],
-            end: [x_bot_max, y, z_bot],
-            hook_dir: [0.0, 0.0, 1.0],
+            runs: bot_runs,
+            inward_dir: [0.0, 0.0, 1.0],
+            layer_axis: [0.0, 1.0, 0.0],
+            core_min: [x_bot_min, y_bot_min, z_bot],
+            core_max: [
+                x_bot_max,
+                y_bot_max,
+                z_top - 0.5 * d_top - 0.5 * d_bot - 0.05 * d_bot,
+            ],
+            concrete_bounds_m,
+            cover_m: c,
+            prefer_layer_axis: true,
+            parity_offset: 0,
             bob_outer_m: bot_bob,
             outer_web_mm: outer_span_mm,
-        })?);
-    }
+            max_stock_length_m: spec.max_stock_length_m,
+        },
+    )?;
 
     // Optional side-face longitudinal skin bars (mark "03").
     let link_mark = if spec.side_bar_count > 0 {
@@ -175,34 +211,62 @@ pub(super) fn build_beam(spec: &RebarSpec) -> Result<RebarCage3D, CostError> {
         let x_s_max = spec.length_m - c - 0.5 * d_side;
         let y_left = c + d_link + 0.5 * d_side;
         let y_right = spec.width_m - c - d_link - 0.5 * d_side;
+        let y_mid = 0.5 * (y_left + y_right);
 
         let left_count = spec.side_bar_count.div_ceil(2);
         let right_count = spec.side_bar_count / 2;
 
-        for z in distribute_interior(z_lo, z_hi, left_count) {
-            bars.push(build_u_or_straight_bar(BarRunParams {
+        let left_runs: Vec<_> = distribute_interior(z_lo, z_hi, left_count)
+            .into_iter()
+            .map(|z| ([x_s_min, y_left, z], [x_s_max, y_left, z]))
+            .collect();
+        emit_straight_or_hooked_layer(
+            &mut bars,
+            StraightLayerSpec {
+                member_ref,
                 bar_mark: "03",
                 grade: spec.grade,
                 diameter_mm: spec.side_bar_dia_mm,
-                start: [x_s_min, y_left, z],
-                end: [x_s_max, y_left, z],
-                hook_dir: [0.0, 1.0, 0.0],
+                runs: left_runs,
+                inward_dir: [0.0, 1.0, 0.0],
+                layer_axis: [0.0, 0.0, 1.0],
+                core_min: [x_s_min, y_left, z_lo],
+                core_max: [x_s_max, y_mid - 0.5 * d_side - 0.025 * d_side, z_hi],
+                concrete_bounds_m,
+                cover_m: c,
+                prefer_layer_axis: false,
+                parity_offset: 0,
                 bob_outer_m: side_bob,
                 outer_web_mm: outer_span_mm,
-            })?);
-        }
-        for z in distribute_interior(z_lo, z_hi, right_count) {
-            bars.push(build_u_or_straight_bar(BarRunParams {
+                max_stock_length_m: spec.max_stock_length_m,
+            },
+        )?;
+
+        let right_runs: Vec<_> = distribute_interior(z_lo, z_hi, right_count)
+            .into_iter()
+            .map(|z| ([x_s_min, y_right, z], [x_s_max, y_right, z]))
+            .collect();
+        emit_straight_or_hooked_layer(
+            &mut bars,
+            StraightLayerSpec {
+                member_ref,
                 bar_mark: "03",
                 grade: spec.grade,
                 diameter_mm: spec.side_bar_dia_mm,
-                start: [x_s_min, y_right, z],
-                end: [x_s_max, y_right, z],
-                hook_dir: [0.0, -1.0, 0.0],
+                runs: right_runs,
+                inward_dir: [0.0, -1.0, 0.0],
+                layer_axis: [0.0, 0.0, 1.0],
+                core_min: [x_s_min, y_mid + 0.5 * d_side + 0.025 * d_side, z_lo],
+                core_max: [x_s_max, y_right, z_hi],
+                concrete_bounds_m,
+                cover_m: c,
+                prefer_layer_axis: false,
+                parity_offset: left_count as usize,
                 bob_outer_m: side_bob,
                 outer_web_mm: outer_span_mm,
-            })?);
-        }
+                max_stock_length_m: spec.max_stock_length_m,
+            },
+        )?;
         "04"
     } else {
         "03"
@@ -298,6 +362,7 @@ pub(super) fn build_column(spec: &RebarSpec) -> Result<RebarCage3D, CostError> {
     );
 
     let outer_height_mm = (spec.length_m - 2.0 * c) * M_TO_MM;
+    let concrete_bounds_m = ([0.0, 0.0, 0.0], [spec.width_m, spec.depth_m, spec.length_m]);
 
     let top_bob = if spec.end_hooks {
         Some(compute_hook_bob(
@@ -329,41 +394,69 @@ pub(super) fn build_column(spec: &RebarSpec) -> Result<RebarCage3D, CostError> {
 
     // +Y face longitudinal bars (including top corners).
     let y_top = spec.depth_m - c - d_link - 0.5 * d_top;
+    let y_bot = c + d_link + 0.5 * d_bot;
+    let y_mid_hi = 0.5 * (y_bot + y_top) + 0.5 * d_top + 0.025 * d_top;
+    let y_mid_lo = 0.5 * (y_bot + y_top) - 0.5 * d_bot - 0.025 * d_bot;
     let x_top_min = c + d_link + 0.5 * d_top;
     let x_top_max = spec.width_m - c - d_link - 0.5 * d_top;
     let z_top_min = c + 0.5 * d_top;
     let z_top_max = spec.length_m - c - 0.5 * d_top;
-    for x in distribute_positions(x_top_min, x_top_max, spec.top_bar_count) {
-        bars.push(build_u_or_straight_bar(BarRunParams {
+    let top_runs: Vec<_> = distribute_positions(x_top_min, x_top_max, spec.top_bar_count)
+        .into_iter()
+        .map(|x| ([x, y_top, z_top_min], [x, y_top, z_top_max]))
+        .collect();
+    emit_straight_or_hooked_layer(
+        &mut bars,
+        StraightLayerSpec {
+            member_ref,
             bar_mark: top_mark,
             grade: spec.grade,
             diameter_mm: spec.top_bar_dia_mm,
-            start: [x, y_top, z_top_min],
-            end: [x, y_top, z_top_max],
-            hook_dir: [0.0, -1.0, 0.0],
+            runs: top_runs,
+            inward_dir: [0.0, -1.0, 0.0],
+            layer_axis: [1.0, 0.0, 0.0],
+            core_min: [x_top_min, y_mid_hi, z_top_min],
+            core_max: [x_top_max, y_top, z_top_max],
+            concrete_bounds_m,
+            cover_m: c,
+            prefer_layer_axis: false,
+            parity_offset: 0,
             bob_outer_m: top_bob,
             outer_web_mm: outer_height_mm,
-        })?);
-    }
+            max_stock_length_m: spec.max_stock_length_m,
+        },
+    )?;
 
     // -Y face longitudinal bars (including bottom corners).
-    let y_bot = c + d_link + 0.5 * d_bot;
     let x_bot_min = c + d_link + 0.5 * d_bot;
     let x_bot_max = spec.width_m - c - d_link - 0.5 * d_bot;
     let z_bot_min = c + 0.5 * d_bot;
     let z_bot_max = spec.length_m - c - 0.5 * d_bot;
-    for x in distribute_positions(x_bot_min, x_bot_max, spec.bottom_bar_count) {
-        bars.push(build_u_or_straight_bar(BarRunParams {
+    let bot_runs: Vec<_> = distribute_positions(x_bot_min, x_bot_max, spec.bottom_bar_count)
+        .into_iter()
+        .map(|x| ([x, y_bot, z_bot_min], [x, y_bot, z_bot_max]))
+        .collect();
+    emit_straight_or_hooked_layer(
+        &mut bars,
+        StraightLayerSpec {
+            member_ref,
             bar_mark: bot_mark,
             grade: spec.grade,
             diameter_mm: spec.bottom_bar_dia_mm,
-            start: [x, y_bot, z_bot_min],
-            end: [x, y_bot, z_bot_max],
-            hook_dir: [0.0, 1.0, 0.0],
+            runs: bot_runs,
+            inward_dir: [0.0, 1.0, 0.0],
+            layer_axis: [1.0, 0.0, 0.0],
+            core_min: [x_bot_min, y_bot, z_bot_min],
+            core_max: [x_bot_max, y_mid_lo, z_bot_max],
+            concrete_bounds_m,
+            cover_m: c,
+            prefer_layer_axis: false,
+            parity_offset: 1,
             bob_outer_m: bot_bob,
             outer_web_mm: outer_height_mm,
-        })?);
-    }
+            max_stock_length_m: spec.max_stock_length_m,
+        },
+    )?;
 
     // Optional intermediate side-face (-X/+X) bars strictly between corners.
     if spec.side_bar_count > 0 {
@@ -397,36 +490,64 @@ pub(super) fn build_column(spec: &RebarSpec) -> Result<RebarCage3D, CostError> {
 
         let x_left = c + d_link + 0.5 * d_side;
         let x_right = spec.width_m - c - d_link - 0.5 * d_side;
+        let x_mid = 0.5 * (x_left + x_right);
         let z_s_min = c + 0.5 * d_side;
         let z_s_max = spec.length_m - c - 0.5 * d_side;
 
         let left_count = spec.side_bar_count.div_ceil(2);
         let right_count = spec.side_bar_count / 2;
 
-        for y in distribute_interior(y_lo, y_hi, left_count) {
-            bars.push(build_u_or_straight_bar(BarRunParams {
+        let left_runs: Vec<_> = distribute_interior(y_lo, y_hi, left_count)
+            .into_iter()
+            .map(|y| ([x_left, y, z_s_min], [x_left, y, z_s_max]))
+            .collect();
+        emit_straight_or_hooked_layer(
+            &mut bars,
+            StraightLayerSpec {
+                member_ref,
                 bar_mark: side_mark,
                 grade: spec.grade,
                 diameter_mm: spec.side_bar_dia_mm,
-                start: [x_left, y, z_s_min],
-                end: [x_left, y, z_s_max],
-                hook_dir: [1.0, 0.0, 0.0],
+                runs: left_runs,
+                inward_dir: [1.0, 0.0, 0.0],
+                layer_axis: [0.0, 1.0, 0.0],
+                core_min: [x_left, y_lo, z_s_min],
+                core_max: [x_mid - 0.5 * d_side - 0.025 * d_side, y_hi, z_s_max],
+                concrete_bounds_m,
+                cover_m: c,
+                prefer_layer_axis: false,
+                parity_offset: 0,
                 bob_outer_m: side_bob,
                 outer_web_mm: outer_height_mm,
-            })?);
-        }
-        for y in distribute_interior(y_lo, y_hi, right_count) {
-            bars.push(build_u_or_straight_bar(BarRunParams {
+                max_stock_length_m: spec.max_stock_length_m,
+            },
+        )?;
+
+        let right_runs: Vec<_> = distribute_interior(y_lo, y_hi, right_count)
+            .into_iter()
+            .map(|y| ([x_right, y, z_s_min], [x_right, y, z_s_max]))
+            .collect();
+        emit_straight_or_hooked_layer(
+            &mut bars,
+            StraightLayerSpec {
+                member_ref,
                 bar_mark: side_mark,
                 grade: spec.grade,
                 diameter_mm: spec.side_bar_dia_mm,
-                start: [x_right, y, z_s_min],
-                end: [x_right, y, z_s_max],
-                hook_dir: [-1.0, 0.0, 0.0],
+                runs: right_runs,
+                inward_dir: [-1.0, 0.0, 0.0],
+                layer_axis: [0.0, 1.0, 0.0],
+                core_min: [x_mid + 0.5 * d_side + 0.025 * d_side, y_lo, z_s_min],
+                core_max: [x_right, y_hi, z_s_max],
+                concrete_bounds_m,
+                cover_m: c,
+                prefer_layer_axis: false,
+                parity_offset: left_count as usize,
                 bob_outer_m: side_bob,
                 outer_web_mm: outer_height_mm,
-            })?);
-        }
+                max_stock_length_m: spec.max_stock_length_m,
+            },
+        )?;
     }
 
     let link_mark = format!("{next_mark_num:02}");
@@ -507,6 +628,7 @@ pub(super) fn build_pad_footing(spec: &RebarSpec) -> Result<RebarCage3D, CostErr
     } else {
         core_z
     };
+    let concrete_bounds_m = ([0.0, 0.0, 0.0], [spec.width_m, spec.length_m, spec.depth_m]);
 
     // Bottom X-direction bars (mark "01").
     let z_bot_x = c + 0.5 * d_x;
@@ -526,18 +648,31 @@ pub(super) fn build_pad_footing(spec: &RebarSpec) -> Result<RebarCage3D, CostErr
         None
     };
     let outer_x_mm = core_x * M_TO_MM;
-    for y in distribute_positions(y_dist_min, y_dist_max, spec.bottom_bar_count) {
-        bars.push(build_u_or_straight_bar(BarRunParams {
+    let bot_x_runs: Vec<_> = distribute_positions(y_dist_min, y_dist_max, spec.bottom_bar_count)
+        .into_iter()
+        .map(|y| ([x_min, y, z_bot_x], [x_max, y, z_bot_x]))
+        .collect();
+    emit_straight_or_hooked_layer(
+        &mut bars,
+        StraightLayerSpec {
+            member_ref,
             bar_mark: "01",
             grade: spec.grade,
             diameter_mm: spec.bottom_bar_dia_mm,
-            start: [x_min, y, z_bot_x],
-            end: [x_max, y, z_bot_x],
-            hook_dir: [0.0, 0.0, 1.0],
+            runs: bot_x_runs,
+            inward_dir: [0.0, 0.0, 1.0],
+            layer_axis: [0.0, 1.0, 0.0],
+            core_min: [x_min, y_dist_min, z_bot_x],
+            core_max: [x_max, y_dist_max, z_bot_x],
+            concrete_bounds_m,
+            cover_m: c,
+            prefer_layer_axis: true,
+            parity_offset: 0,
             bob_outer_m: bob_bot_x,
             outer_web_mm: outer_x_mm,
-        })?);
-    }
+            max_stock_length_m: spec.max_stock_length_m,
+        },
+    )?;
 
     // Bottom Y-direction bars sitting on top of X-bars (mark "02").
     let z_bot_y = c + d_x + 0.5 * d_y;
@@ -557,18 +692,31 @@ pub(super) fn build_pad_footing(spec: &RebarSpec) -> Result<RebarCage3D, CostErr
         None
     };
     let outer_y_mm = core_y * M_TO_MM;
-    for x in distribute_positions(x_dist_min, x_dist_max, y_count) {
-        bars.push(build_u_or_straight_bar(BarRunParams {
+    let bot_y_runs: Vec<_> = distribute_positions(x_dist_min, x_dist_max, y_count)
+        .into_iter()
+        .map(|x| ([x, y_min, z_bot_y], [x, y_max, z_bot_y]))
+        .collect();
+    emit_straight_or_hooked_layer(
+        &mut bars,
+        StraightLayerSpec {
+            member_ref,
             bar_mark: "02",
             grade: spec.grade,
             diameter_mm: y_dia_mm,
-            start: [x, y_min, z_bot_y],
-            end: [x, y_max, z_bot_y],
-            hook_dir: [0.0, 0.0, 1.0],
+            runs: bot_y_runs,
+            inward_dir: [0.0, 0.0, 1.0],
+            layer_axis: [1.0, 0.0, 0.0],
+            core_min: [x_dist_min, y_min, z_bot_y],
+            core_max: [x_dist_max, y_max, z_bot_y],
+            concrete_bounds_m,
+            cover_m: c,
+            prefer_layer_axis: true,
+            parity_offset: 0,
             bob_outer_m: bob_bot_y,
             outer_web_mm: outer_y_mm,
-        })?);
-    }
+            max_stock_length_m: spec.max_stock_length_m,
+        },
+    )?;
 
     // Optional top orthogonal mat (marks "03" and "04").
     if spec.top_bar_count > 0 {
@@ -589,18 +737,31 @@ pub(super) fn build_pad_footing(spec: &RebarSpec) -> Result<RebarCage3D, CostErr
         } else {
             None
         };
-        for y in distribute_positions(y_tdist_min, y_tdist_max, spec.top_bar_count) {
-            bars.push(build_u_or_straight_bar(BarRunParams {
+        let top_x_runs: Vec<_> = distribute_positions(y_tdist_min, y_tdist_max, spec.top_bar_count)
+            .into_iter()
+            .map(|y| ([x_t_min, y, z_top_x], [x_t_max, y, z_top_x]))
+            .collect();
+        emit_straight_or_hooked_layer(
+            &mut bars,
+            StraightLayerSpec {
+                member_ref,
                 bar_mark: "03",
                 grade: spec.grade,
                 diameter_mm: spec.top_bar_dia_mm,
-                start: [x_t_min, y, z_top_x],
-                end: [x_t_max, y, z_top_x],
-                hook_dir: [0.0, 0.0, -1.0],
+                runs: top_x_runs,
+                inward_dir: [0.0, 0.0, -1.0],
+                layer_axis: [0.0, 1.0, 0.0],
+                core_min: [x_t_min, y_tdist_min, z_top_x],
+                core_max: [x_t_max, y_tdist_max, z_top_x],
+                concrete_bounds_m,
+                cover_m: c,
+                prefer_layer_axis: true,
+                parity_offset: 0,
                 bob_outer_m: bob_top_x,
                 outer_web_mm: outer_x_mm,
-            })?);
-        }
+                max_stock_length_m: spec.max_stock_length_m,
+            },
+        )?;
 
         let z_top_y = spec.depth_m - c - d_top - 0.5 * d_top;
         let y_t_min = c + 0.5 * d_top;
@@ -618,18 +779,31 @@ pub(super) fn build_pad_footing(spec: &RebarSpec) -> Result<RebarCage3D, CostErr
         } else {
             None
         };
-        for x in distribute_positions(x_tdist_min, x_tdist_max, spec.top_bar_count) {
-            bars.push(build_u_or_straight_bar(BarRunParams {
+        let top_y_runs: Vec<_> = distribute_positions(x_tdist_min, x_tdist_max, spec.top_bar_count)
+            .into_iter()
+            .map(|x| ([x, y_t_min, z_top_y], [x, y_t_max, z_top_y]))
+            .collect();
+        emit_straight_or_hooked_layer(
+            &mut bars,
+            StraightLayerSpec {
+                member_ref,
                 bar_mark: "04",
                 grade: spec.grade,
                 diameter_mm: spec.top_bar_dia_mm,
-                start: [x, y_t_min, z_top_y],
-                end: [x, y_t_max, z_top_y],
-                hook_dir: [0.0, 0.0, -1.0],
+                runs: top_y_runs,
+                inward_dir: [0.0, 0.0, -1.0],
+                layer_axis: [1.0, 0.0, 0.0],
+                core_min: [x_tdist_min, y_t_min, z_top_y],
+                core_max: [x_tdist_max, y_t_max, z_top_y],
+                concrete_bounds_m,
+                cover_m: c,
+                prefer_layer_axis: true,
+                parity_offset: 0,
                 bob_outer_m: bob_top_y,
                 outer_web_mm: outer_y_mm,
-            })?);
-        }
+                max_stock_length_m: spec.max_stock_length_m,
+            },
+        )?;
     }
 
     Ok(RebarCage3D {
@@ -670,6 +844,9 @@ fn validate_common(spec: &RebarSpec, expected_kind: RebarMemberKind) -> Result<&
     ensure_positive_dim(member_ref, "width_m - 2*cover_m", w - 2.0 * c)?;
     ensure_positive_dim(member_ref, "depth_m - 2*cover_m", d - 2.0 * c)?;
     ensure_positive_dim(member_ref, "length_m - 2*cover_m", l - 2.0 * c)?;
+    if let Some(max_len) = spec.max_stock_length_m {
+        ensure_positive_dim(member_ref, "max_stock_length_m", max_len)?;
+    }
     Ok(member_ref)
 }
 
@@ -827,7 +1004,9 @@ fn bay_count(member_ref: &str, span_m: f64, spacing_m: f64) -> Result<u32, CostE
     Ok(raw as u32)
 }
 
-fn build_u_or_straight_bar(params: BarRunParams<'_>) -> Result<RebarPolyline3D, CostError> {
+pub(super) fn build_u_or_straight_bar(
+    params: BarRunParams<'_>,
+) -> Result<RebarPolyline3D, CostError> {
     let delta = sub3(params.end, params.start);
     let web_cl = norm3(delta);
     let Some(bob_outer_m) = params.bob_outer_m else {
@@ -1104,21 +1283,21 @@ fn distribute_interior(min_v: f64, max_v: f64, count: u32) -> Vec<f64> {
 }
 
 #[inline]
-const fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(super) const fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
 #[inline]
-const fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(super) const fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
 #[inline]
-const fn scale3(v: [f64; 3], s: f64) -> [f64; 3] {
+pub(super) const fn scale3(v: [f64; 3], s: f64) -> [f64; 3] {
     [v[0] * s, v[1] * s, v[2] * s]
 }
 
 #[inline]
-fn norm3(v: [f64; 3]) -> f64 {
+pub(super) fn norm3(v: [f64; 3]) -> f64 {
     (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
 }

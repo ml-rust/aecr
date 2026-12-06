@@ -6,6 +6,7 @@
 //! (`Shape21`), denser end-zone transverse link spacing, and exact mass/BBS reconciliation.
 
 mod builders;
+mod splice;
 #[cfg(test)]
 mod tests;
 
@@ -22,6 +23,12 @@ use crate::rebar::{compile_bbs, cutting_length_mm, min_mandrel_radius_mm, valida
 
 /// BS 4449 / BS 8666:2020 unit mass factor (`0.006165 kg / (m * mm^2)`).
 pub const REBAR_MASS_FACTOR_KG_PER_M_MM2: f64 = 0.006_165;
+
+/// Standard BS 8666:2020 reinforcing bar mill stock length in meters (`12.0 m`).
+pub const STANDARD_BS8666_STOCK_LENGTH_M: f64 = 12.0;
+
+/// Default lap splice overlap multiplier in bar diameters (`40 * d`) per Eurocode 2 Clause 8.7.3.
+pub const DEFAULT_LAP_DIAMETER_MULTIPLIER: f64 = 40.0;
 
 /// Standard ribbed reinforcing bar diameter `H10` (`10 mm`).
 pub const H10: u16 = 10;
@@ -93,6 +100,9 @@ pub struct RebarSpec {
     pub end_hooks: bool,
     /// Reinforcing steel grade per BS 4449 / BS 8666:2020 (defaults to [`RebarGrade::B500B`]).
     pub grade: RebarGrade,
+    /// Optional maximum mill stock cut length in meters (`m`, typically [`STANDARD_BS8666_STOCK_LENGTH_M`]) for automatic lap splice splitting of straight `Shape 00` longitudinal bars.
+    #[serde(default)]
+    pub max_stock_length_m: Option<f64>,
 }
 
 impl RebarSpec {
@@ -130,6 +140,7 @@ impl RebarSpec {
             end_zone_length_m: None,
             end_hooks: false,
             grade: RebarGrade::B500B,
+            max_stock_length_m: None,
         }
     }
 
@@ -166,6 +177,7 @@ impl RebarSpec {
             end_zone_length_m: None,
             end_hooks: false,
             grade: RebarGrade::B500B,
+            max_stock_length_m: None,
         }
     }
 
@@ -202,6 +214,7 @@ impl RebarSpec {
             end_zone_length_m: None,
             end_hooks: true,
             grade: RebarGrade::B500B,
+            max_stock_length_m: None,
         }
     }
 
@@ -244,6 +257,13 @@ impl RebarSpec {
     #[must_use]
     pub const fn with_grade(mut self, grade: RebarGrade) -> Self {
         self.grade = grade;
+        self
+    }
+
+    /// Sets the maximum stock cut length in meters (`m`) for automatic lap splice splitting.
+    #[must_use]
+    pub const fn with_stock_length_m(mut self, max_stock_length_m: f64) -> Self {
+        self.max_stock_length_m = Some(max_stock_length_m);
         self
     }
 

@@ -9,6 +9,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `aecr-cost`: add automatic BS 8666:2020 stock-length lap splice splitting (`RebarSpec::with_stock_length_m`, `STANDARD_BS8666_STOCK_LENGTH_M = 12.0`, `l_0 = 40d` staggered overlaps with `1.1d` lateral offset) to `RebarCage3D`.
+
 - `aecr::ifc`: export 3D `RebarCage3D` assemblies as IFC4.3 ADD2 `IFCREINFORCINGBAR` entities with swept disk solids (`IFCSWEPTDISKSOLID`), `Pset_ReinforcingBarPitchOfSteel`, and `Qto_ReinforcingElementBaseQuantities` via `export_rebar_cage_ifc43`, `export_rebar_cage_ifc43_with_config`, and `append_rebar_cage_to_ifc`.
 
 ## [0.9.0] - 2026-12-06
