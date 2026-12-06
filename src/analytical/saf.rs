@@ -776,12 +776,12 @@ pub fn export_saf_json(
     project_name: &str,
 ) -> Result<String, AnalyticalError> {
     let model = export_pig_to_saf(snapshot, project_name)?;
-    Ok(serde_json::to_string_pretty(&model)?)
+    Ok(sonic_rs::to_string_pretty(&model)?)
 }
 
 /// Imports a SAF JSON string into a deterministic [`PigGraph`].
 pub fn import_saf_json(json: &str) -> Result<PigGraph, AnalyticalError> {
-    let model: SafModel = serde_json::from_str(json)?;
+    let model: SafModel = sonic_rs::from_str(json)?;
     import_saf_to_pig(&model)
 }
 

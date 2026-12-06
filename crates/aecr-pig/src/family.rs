@@ -1283,6 +1283,7 @@ fn translate_payload(
             }
             NodePayload::CustomJson(cloned)
         }
+        NodePayload::CustomMsgPack(bytes) => NodePayload::CustomMsgPack(bytes.clone()),
     }
 }
 

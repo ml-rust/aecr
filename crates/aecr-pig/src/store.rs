@@ -1336,6 +1336,7 @@ enum StoredPayload {
         matrix: [[f64; 4]; 4],
     },
     CustomJsonBytes(Vec<u8>),
+    CustomMsgPack(Vec<u8>),
 }
 
 impl TryFrom<&NodePayload> for StoredPayload {
@@ -1384,6 +1385,7 @@ impl TryFrom<&NodePayload> for StoredPayload {
                     .map_err(|err| PigStoreError::Archive(err.to_string()))?;
                 Self::CustomJsonBytes(bytes)
             }
+            NodePayload::CustomMsgPack(bytes) => Self::CustomMsgPack(bytes.clone()),
         })
     }
 }
@@ -1418,6 +1420,7 @@ impl TryFrom<StoredPayload> for NodePayload {
                     .map_err(|err| PigStoreError::Archive(err.to_string()))?;
                 Self::CustomJson(val)
             }
+            StoredPayload::CustomMsgPack(bytes) => Self::CustomMsgPack(bytes),
         })
     }
 }
@@ -2968,6 +2971,74 @@ mod tests {
         assert_eq!(stale_report.in_flight_draft, Some(stale_draft));
         assert!(!stale_report.draft_matches_head);
         reopened.clear_in_flight_draft()?;
+        Ok(())
+    }
+
+    #[test]
+    fn custom_msgpack_store_roundtrip_and_integrity() -> Result<(), Box<dyn std::error::Error>> {
+        #[derive(Debug, Clone, PartialEq, zerompk::ToMessagePack, zerompk::FromMessagePack)]
+        struct SensorMeta {
+            channel: String,
+            sample_hz: f64,
+            active: bool,
+        }
+
+        let meta = SensorMeta {
+            channel: "strain-gauge-01".to_owned(),
+            sample_hz: 100.0,
+            active: true,
+        };
+        let encoded = crate::graph::encode_msgpack(&meta)?;
+
+        let mut bus = CommandBus::new();
+        let actor = ActorId::new("sensor-sync");
+        bus.apply(
+            actor,
+            1_000,
+            Command::UpsertNode {
+                node: PigNode {
+                    id: NodeId(91),
+                    guid: ElementGuid::from_seed(b"gauge-01-91"),
+                    name: "Gauge-01".to_owned(),
+                    kind: NodeKind::Parameter,
+                    inputs: Vec::new(),
+                    anchors: Vec::new(),
+                    payload: NodePayload::CustomMsgPack(encoded.clone()),
+                    content_hash: ContentHash::ZERO,
+                },
+            },
+        )?;
+        let expected_root = bus.graph().root_hash();
+        let expected_node_hash = bus
+            .graph()
+            .get(NodeId(91))
+            .ok_or(PigError::NodeNotFound(NodeId(91)))?
+            .content_hash;
+
+        let dir = TempStoreDir::create("msgpack_roundtrip")?;
+        let db_path = dir.dir.join("project.aecr.redb");
+        let store = PigStore::open(&db_path)?;
+        store.save_full(&bus)?;
+        store.verify_integrity()?;
+
+        let reloaded_bus = store.load_bus()?;
+        assert_eq!(reloaded_bus.graph().root_hash(), expected_root);
+        let reloaded_node = store
+            .get_node(NodeId(91))?
+            .ok_or(PigError::NodeNotFound(NodeId(91)))?;
+        assert_eq!(reloaded_node.content_hash, expected_node_hash);
+        match &reloaded_node.payload {
+            NodePayload::CustomMsgPack(bytes) => {
+                assert_eq!(bytes, &encoded);
+                let decoded: SensorMeta = crate::graph::decode_msgpack(bytes)?;
+                assert_eq!(decoded, meta);
+            }
+            other => {
+                return Err(Box::new(PigError::InvalidParameter(format!(
+                    "expected CustomMsgPack payload, got {other:?}"
+                ))));
+            }
+        }
         Ok(())
     }
 }

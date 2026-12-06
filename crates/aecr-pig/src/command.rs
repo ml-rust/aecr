@@ -227,12 +227,11 @@ impl CommandBus {
         timestamp_utc_ns: u64,
         json: &str,
     ) -> Result<CommandRecord, PigError> {
-        let value: serde_json::Value = serde_json::from_str(json)?;
-        if value.is_array() {
-            let commands: Vec<Command> = serde_json::from_value(value)?;
+        if json.trim_start().starts_with('[') {
+            let commands: Vec<Command> = sonic_rs::from_str(json)?;
             self.apply_batch(actor, timestamp_utc_ns, commands)
         } else {
-            let command: Command = serde_json::from_value(value)?;
+            let command: Command = sonic_rs::from_str(json)?;
             self.apply(actor, timestamp_utc_ns, command)
         }
     }
@@ -514,6 +513,75 @@ mod tests {
                 .ok_or(PigError::NodeNotFound(NodeId(1)))?
                 .anchors
                 .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn custom_msgpack_command_bus_undo_redo_and_apply_json() -> Result<(), PigError> {
+        #[derive(Debug, Clone, PartialEq, zerompk::ToMessagePack, zerompk::FromMessagePack)]
+        struct RebarSpec {
+            bar_dia_mm: u16,
+            spacing_mm: f64,
+        }
+
+        let initial_bytes = crate::graph::encode_msgpack(&RebarSpec {
+            bar_dia_mm: 16,
+            spacing_mm: 200.0,
+        })?;
+        let updated_bytes = crate::graph::encode_msgpack(&RebarSpec {
+            bar_dia_mm: 20,
+            spacing_mm: 150.0,
+        })?;
+
+        let actor = ActorId::new("struct-eng");
+        let mut bus = CommandBus::new();
+
+        let insert_cmd = Command::UpsertNode {
+            node: PigNode {
+                id: NodeId(50),
+                guid: ElementGuid::from_seed(b"slab-rebar-50"),
+                name: "SlabRebar".to_owned(),
+                kind: NodeKind::Parameter,
+                inputs: Vec::new(),
+                anchors: Vec::new(),
+                payload: NodePayload::CustomMsgPack(initial_bytes.clone()),
+                content_hash: ContentHash::ZERO,
+            },
+        };
+        let insert_json = sonic_rs::to_string(&insert_cmd)?;
+        let rec1 = bus.apply_json(actor.clone(), 10, &insert_json)?;
+        let hash_after_insert = rec1.post_root_hash;
+        assert_eq!(bus.graph().root_hash(), hash_after_insert);
+
+        let update_cmd = Command::SetPayload {
+            id: NodeId(50),
+            payload: NodePayload::CustomMsgPack(updated_bytes.clone()),
+        };
+        let update_json = sonic_rs::to_string(&vec![update_cmd])?;
+        let rec2 = bus.apply_json(actor, 20, &update_json)?;
+        let hash_after_update = rec2.post_root_hash;
+        assert_ne!(hash_after_update, hash_after_insert);
+
+        // Undo restores initial CustomMsgPack payload and root_hash bit-for-bit.
+        bus.undo()?;
+        assert_eq!(bus.graph().root_hash(), hash_after_insert);
+        let node = bus
+            .graph()
+            .get(NodeId(50))
+            .ok_or(PigError::NodeNotFound(NodeId(50)))?;
+        assert_eq!(node.payload, NodePayload::CustomMsgPack(initial_bytes));
+
+        // Redo restores updated CustomMsgPack payload and root_hash bit-for-bit.
+        bus.redo()?;
+        assert_eq!(bus.graph().root_hash(), hash_after_update);
+        let node_after_redo = bus
+            .graph()
+            .get(NodeId(50))
+            .ok_or(PigError::NodeNotFound(NodeId(50)))?;
+        assert_eq!(
+            node_after_redo.payload,
+            NodePayload::CustomMsgPack(updated_bytes)
         );
         Ok(())
     }

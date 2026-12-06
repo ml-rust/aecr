@@ -91,6 +91,35 @@ pub enum NodePayload {
     },
     /// Extensible domain-specific JSON payload for downstream discipline crates.
     CustomJson(serde_json::Value),
+    /// Extensible domain-specific binary MessagePack payload encoded via `zerompk`.
+    CustomMsgPack(Vec<u8>),
+}
+
+/// Encodes a typed value into binary MessagePack bytes via `zerompk`.
+pub fn encode_msgpack<T: zerompk::ToMessagePack>(value: &T) -> Result<Vec<u8>, PigError> {
+    Ok(zerompk::to_msgpack_vec(value)?)
+}
+
+/// Decodes a typed value from binary MessagePack bytes via `zerompk`.
+///
+/// Rejects empty buffers and inputs with trailing unconsumed bytes.
+pub fn decode_msgpack<'a, T: zerompk::FromMessagePack<'a>>(bytes: &'a [u8]) -> Result<T, PigError> {
+    if bytes.is_empty() {
+        return Err(PigError::InvalidParameter(
+            "MessagePack payload must not be empty".to_owned(),
+        ));
+    }
+    let mut reader = zerompk::SliceReader::new(bytes);
+    let value = T::read(&mut reader)?;
+    if !matches!(
+        zerompk::Read::peek_marker(&mut reader),
+        Err(zerompk::Error::BufferTooSmall)
+    ) {
+        return Err(PigError::InvalidParameter(
+            "MessagePack payload contains trailing bytes".to_owned(),
+        ));
+    }
+    Ok(value)
 }
 
 /// Immutable node value stored in [`PigGraph`] with content-addressed digest.
@@ -814,6 +843,9 @@ pub(crate) fn validate_payload(payload: &NodePayload) -> Result<(), PigError> {
         NodePayload::CustomJson(value) => {
             check_json_finite(value)?;
         }
+        NodePayload::CustomMsgPack(bytes) => {
+            validate_msgpack_bytes(bytes)?;
+        }
     }
     Ok(())
 }
@@ -889,6 +921,38 @@ fn check_json_finite(value: &serde_json::Value) -> Result<(), PigError> {
         serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::String(_) => {
             Ok(())
         }
+    }
+}
+
+fn validate_msgpack_bytes(bytes: &[u8]) -> Result<(), PigError> {
+    let value: zerompk::Value<'_> = decode_msgpack(bytes)?;
+    check_msgpack_finite(&value)
+}
+
+fn check_msgpack_finite(value: &zerompk::Value<'_>) -> Result<(), PigError> {
+    match value {
+        zerompk::Value::Float32(f) => check_finite(f64::from(*f), "CustomMsgPack.f32"),
+        zerompk::Value::Float64(f) => check_finite(*f, "CustomMsgPack.f64"),
+        zerompk::Value::Array(items) => {
+            for item in items {
+                check_msgpack_finite(item)?;
+            }
+            Ok(())
+        }
+        zerompk::Value::Map(entries) => {
+            for (k, v) in entries {
+                check_msgpack_finite(k)?;
+                check_msgpack_finite(v)?;
+            }
+            Ok(())
+        }
+        zerompk::Value::Nil
+        | zerompk::Value::Boolean(_)
+        | zerompk::Value::Unsigned(_)
+        | zerompk::Value::Signed(_)
+        | zerompk::Value::String(_)
+        | zerompk::Value::Binary(_)
+        | zerompk::Value::Extension(_, _) => Ok(()),
     }
 }
 
@@ -1061,6 +1125,11 @@ fn hash_payload(hasher: &mut Sha256Hasher, payload: &NodePayload) {
         NodePayload::CustomJson(val) => {
             hasher.update(&[7]);
             hash_json_value(hasher, val);
+        }
+        NodePayload::CustomMsgPack(bytes) => {
+            hasher.update(&[8]);
+            hash_u64(hasher, bytes.len() as u64);
+            hasher.update(bytes);
         }
     }
 }
@@ -1382,6 +1451,85 @@ mod tests {
             true_north_rad: 0.25,
         })?;
         assert_ne!(graph.root_hash(), hash_before);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_msgpack_encode_decode_validation_and_deterministic_hash() -> Result<(), PigError> {
+        #[derive(Debug, Clone, PartialEq, zerompk::ToMessagePack, zerompk::FromMessagePack)]
+        struct BeamProfile {
+            designation: String,
+            depth_mm: f64,
+            flange_mm: f64,
+            grade: u32,
+        }
+
+        let spec = BeamProfile {
+            designation: "IPE300".to_owned(),
+            depth_mm: 300.0,
+            flange_mm: 150.0,
+            grade: 355,
+        };
+        let encoded = super::encode_msgpack(&spec)?;
+        let decoded: BeamProfile = super::decode_msgpack(&encoded)?;
+        assert_eq!(decoded, spec);
+
+        let make_node = |bytes: Vec<u8>| PigNode {
+            id: NodeId(77),
+            guid: ElementGuid::from_seed(b"beam-ipe300-77"),
+            name: "Beam-IPE300".to_owned(),
+            kind: NodeKind::SolidFeature,
+            inputs: Vec::new(),
+            anchors: Vec::new(),
+            payload: NodePayload::CustomMsgPack(bytes),
+            content_hash: ContentHash::ZERO,
+        };
+
+        let mut g1 = PigGraph::new();
+        g1.upsert_node(make_node(encoded.clone()))?;
+        let mut g2 = PigGraph::new();
+        g2.upsert_node(make_node(encoded.clone()))?;
+        assert_eq!(g1.root_hash(), g2.root_hash());
+        let h1 = g1
+            .get(NodeId(77))
+            .ok_or(PigError::NodeNotFound(NodeId(77)))?
+            .content_hash;
+        let h2 = g2
+            .get(NodeId(77))
+            .ok_or(PigError::NodeNotFound(NodeId(77)))?
+            .content_hash;
+        assert_eq!(h1, h2);
+
+        // Mutating a single field changes both node content_hash and graph root_hash.
+        let updated = BeamProfile { grade: 460, ..spec };
+        let updated_bytes = super::encode_msgpack(&updated)?;
+        g1.set_payload(NodeId(77), NodePayload::CustomMsgPack(updated_bytes))?;
+        assert_ne!(g1.root_hash(), g2.root_hash());
+
+        // Reject empty, truncated, trailing-byte, and non-finite payloads.
+        assert!(
+            g1.set_payload(NodeId(77), NodePayload::CustomMsgPack(Vec::new()))
+                .is_err()
+        );
+        assert!(
+            g1.set_payload(NodeId(77), NodePayload::CustomMsgPack(vec![0x93, 0x01]))
+                .is_err()
+        );
+        assert!(
+            g1.set_payload(NodeId(77), NodePayload::CustomMsgPack(vec![0x01, 0x02]))
+                .is_err()
+        );
+        let nan_bytes = super::encode_msgpack(&f64::NAN)?;
+        assert!(
+            g1.set_payload(NodeId(77), NodePayload::CustomMsgPack(nan_bytes))
+                .is_err()
+        );
+        let inf_bytes = super::encode_msgpack(&f64::INFINITY)?;
+        assert!(
+            g1.set_payload(NodeId(77), NodePayload::CustomMsgPack(inf_bytes))
+                .is_err()
+        );
+
         Ok(())
     }
 }

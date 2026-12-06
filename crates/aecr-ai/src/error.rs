@@ -40,6 +40,10 @@ pub enum AiError {
     /// JSON parsing or serialization error.
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+
+    /// SIMD JSON parsing or serialization error.
+    #[error("SIMD JSON error: {0}")]
+    SonicJson(#[from] sonic_rs::Error),
 }
 
 #[cfg(test)]

@@ -45,6 +45,14 @@ pub enum PigError {
     #[error("JSON serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
 
+    /// SIMD JSON command or payload serialization error.
+    #[error("SIMD JSON error: {0}")]
+    SonicJson(#[from] sonic_rs::Error),
+
+    /// Binary MessagePack payload encoding, decoding, or validation error.
+    #[error("MessagePack error: {0}")]
+    MsgPack(#[from] zerompk::Error),
+
     /// Undo requested when the undo stack is empty.
     #[error("nothing to undo")]
     NothingToUndo,

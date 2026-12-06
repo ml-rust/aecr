@@ -112,7 +112,7 @@ pub fn parse_tool_call_json(json: &str) -> Result<AiToolCall, AiError> {
             "tool call JSON must not be empty".to_owned(),
         ));
     }
-    let call: AiToolCall = serde_json::from_str(json)?;
+    let call: AiToolCall = sonic_rs::from_str(json)?;
     validate_tool_call(&call)?;
     Ok(call)
 }
@@ -578,7 +578,15 @@ fn schema_defs() -> Value {
                         "matrix": { "$ref": "#/$defs/Mat4" }
                     }
                 })),
-                wrapper_variant("CustomJson", json!({}))
+                wrapper_variant("CustomJson", json!({})),
+                wrapper_variant("CustomMsgPack", json!({
+                    "type": "array",
+                    "items": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 255
+                    }
+                }))
             ]
         },
         "PigNode": {

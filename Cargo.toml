@@ -23,6 +23,8 @@ solvr = { version = "0.6", default-features = false }
 thiserror = "2.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+sonic-rs = "0.5"
+zerompk = { version = "0.8", features = ["derive"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 wgpu = "30.0"
 pollster = "1.0"
@@ -82,6 +84,7 @@ ifcr = { workspace = true, default-features = false }
 mepr = { workspace = true, default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sonic-rs = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

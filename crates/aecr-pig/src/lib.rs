@@ -37,7 +37,9 @@ pub use family::{
     FamilyParamSpec, FamilyParamValue, FamilyType, GroupInstance, PlaceInstanceSpec,
     TypePropagationReport,
 };
-pub use graph::{NodeKind, NodePayload, PigGraph, PigNode, PigSnapshot};
+pub use graph::{
+    NodeKind, NodePayload, PigGraph, PigNode, PigSnapshot, decode_msgpack, encode_msgpack,
+};
 pub use ids::{ActorId, ContentHash, ElementGuid, NodeId, RevisionId, Sha256Hasher};
 pub use modify::{
     AlignAxis, AlignmentConstraint, PinRegistry, align_nodes, copy_nodes, linear_array,

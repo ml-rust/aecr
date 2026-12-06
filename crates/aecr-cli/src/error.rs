@@ -17,6 +17,10 @@ pub enum CliError {
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
+    /// SIMD JSON parsing or serialization error.
+    #[error("SIMD JSON error: {0}")]
+    SonicJson(#[from] sonic_rs::Error),
+
     /// STEP Part 21 lexing or indexing error.
     #[error("IFC STEP error: {0}")]
     IfcrStep(#[from] ifcr::step::StepError),

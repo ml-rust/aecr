@@ -353,7 +353,8 @@ fn export_elements(ctx: &mut ExportCtx<'_>) -> Result<(), AecrIfcError> {
             | NodePayload::GridAxis { .. }
             | NodePayload::Level { .. }
             | NodePayload::ScalarParam { .. }
-            | NodePayload::Placement { .. } => {}
+            | NodePayload::Placement { .. }
+            | NodePayload::CustomMsgPack(_) => {}
         }
     }
     Ok(())

@@ -708,7 +708,8 @@ fn extract_node_fields(node: &PigNode) -> (BTreeMap<String, ScheduleValue>, BTre
         }
         NodePayload::DatumPlane { .. }
         | NodePayload::Placement { .. }
-        | NodePayload::CustomJson(_) => {}
+        | NodePayload::CustomJson(_)
+        | NodePayload::CustomMsgPack(_) => {}
     }
 
     (fields, vars)

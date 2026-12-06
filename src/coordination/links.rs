@@ -559,7 +559,8 @@ fn extract_linked_element(
         | NodePayload::GridAxis { .. }
         | NodePayload::Level { .. }
         | NodePayload::ScalarParam { .. }
-        | NodePayload::Placement { .. } => Ok(None),
+        | NodePayload::Placement { .. }
+        | NodePayload::CustomMsgPack(_) => Ok(None),
     }
 }
 

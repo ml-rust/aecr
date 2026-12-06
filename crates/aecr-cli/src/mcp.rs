@@ -234,14 +234,15 @@ pub fn run_mcp_stdio<R: BufRead, W: Write>(
 }
 
 fn write_response_line<W: Write>(writer: &mut W, response: &Value) -> Result<(), CliError> {
-    serde_json::to_writer(&mut *writer, response)?;
+    let encoded = sonic_rs::to_vec(response)?;
+    writer.write_all(&encoded)?;
     writer.write_all(b"\n")?;
     writer.flush()?;
     Ok(())
 }
 
 fn handle_jsonrpc_line(line: &str, state: &mut McpServerState) -> Option<Value> {
-    let parsed: Value = match serde_json::from_str(line) {
+    let parsed: Value = match sonic_rs::from_str(line) {
         Ok(val) => val,
         Err(err) => {
             return Some(jsonrpc_error(
@@ -412,7 +413,7 @@ impl CallToolResult {
         Ok(Self {
             content: vec![TextContent {
                 kind: "text",
-                text: serde_json::to_string(value)?,
+                text: sonic_rs::to_string(value)?,
             }],
             is_error: false,
         })
@@ -573,7 +574,7 @@ fn dispatch_ai_tool(
     state: &mut McpServerState,
 ) -> Result<Value, CliError> {
     let tagged = json!({ "tool": name, "args": arguments });
-    let call = parse_tool_call_json(&serde_json::to_string(&tagged)?)?;
+    let call = parse_tool_call_json(&sonic_rs::to_string(&tagged)?)?;
     let router = McpRouter::new();
 
     if call.is_read_only() {

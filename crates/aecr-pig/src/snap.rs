@@ -500,7 +500,8 @@ fn extract_node_geometry(
         }
         NodePayload::DatumPlane { .. }
         | NodePayload::ScalarParam { .. }
-        | NodePayload::Placement { .. } => {}
+        | NodePayload::Placement { .. }
+        | NodePayload::CustomMsgPack(_) => {}
     }
 }
 

@@ -357,7 +357,8 @@ fn node_intersects_bbox(node: &PigNode, q_min: [f64; 3], q_max: [f64; 3]) -> boo
         NodePayload::Level { .. }
         | NodePayload::ScalarParam { .. }
         | NodePayload::Placement { .. }
-        | NodePayload::CustomJson(_) => false,
+        | NodePayload::CustomJson(_)
+        | NodePayload::CustomMsgPack(_) => false,
     }
 }
 
