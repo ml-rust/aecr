@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.0
+
+- `aecr-cost`: add 3D parametric rebar cage generation (`rebar_cage::RebarCage3D`) for beams, columns, and pad footings with 135-degree seismic hooks, BS 8666:2020 bend radii, and exact BBS mass reconciliation.
+- `aecr`: add open-source C# Revit bridge (`bridges/aecr-revit-bridge/`) and `sonic-rs` exchange contract (`revit_bridge`) with atomic `Command::SetSharedCoordinates`.
+
 ## 0.8.0
 
 - `aecr-pig`: expand `FamilyCatalog::with_starter_library()` from 12 to 54 typed parametric families (Roofs, Ceilings, Stairs, Ramps, Railings, Elevators, Doors/Windows, Furniture/Benches, Site/Landscape, Structural, and MEP/Fire) and add `FamilyCatalog::search`.

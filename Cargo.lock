@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "aecr"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "aecr-ai",
  "aecr-arch",
@@ -28,7 +28,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-ai"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "aecr-codes",
  "aecr-cost",
@@ -41,7 +41,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-arch"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "aecr-codes",
  "aecr-cost",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-civil"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "aecr-cost",
  "aecr-pig",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-cli"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "aecr",
  "aecr-ai",
@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-codes"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "aecr-pig",
  "serde",
@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-cost"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "aecr-pig",
  "serde",
@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-draw"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "aecr-arch",
  "aecr-cost",
@@ -119,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-pig"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "cadr",
  "electr",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-sync"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "aecr-pig",
  "axum",
@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-view"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "aecr-ai",
  "aecr-pig",
