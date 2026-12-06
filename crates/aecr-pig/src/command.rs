@@ -293,18 +293,22 @@ impl CommandBus {
         command: &Command,
     ) -> Result<(), PigError> {
         match command {
-            Command::UpsertNode { node } => working.upsert_node(node.clone()),
+            Command::UpsertNode { node } => working.upsert_node_deferred(node.clone()),
             Command::RemoveNode { id } => {
-                let _ = working.remove_node(*id)?;
+                let _ = working.remove_node_deferred(*id)?;
                 Ok(())
             }
-            Command::SetPayload { id, payload } => working.set_payload(*id, payload.clone()),
-            Command::AttachAnchor { id, anchor } => working.attach_anchor(*id, anchor.clone()),
+            Command::SetPayload { id, payload } => {
+                working.set_payload_deferred(*id, payload.clone())
+            }
+            Command::AttachAnchor { id, anchor } => {
+                working.attach_anchor_deferred(*id, anchor.clone())
+            }
             Command::RehostOrphan {
                 id,
                 anchor_index,
                 new_anchor,
-            } => working.rehost_anchor(*id, *anchor_index, new_anchor.clone()),
+            } => working.rehost_anchor_deferred(*id, *anchor_index, new_anchor.clone()),
             Command::ResolveConstraintConflict { id, resolution } => {
                 let Some(existing) = working.get_mut_internal(*id) else {
                     return Err(PigError::NodeNotFound(*id));
@@ -325,13 +329,13 @@ impl CommandBus {
                     ConflictResolution::Revert => {
                         if let Some(prev_frame) = self.undo_stack.last() {
                             if let Some(prev_node) = prev_frame.pre_snapshot.nodes.get(id) {
-                                working.upsert_node(prev_node.clone())
+                                working.upsert_node_deferred(prev_node.clone())
                             } else {
-                                let _ = working.remove_node(*id)?;
+                                let _ = working.remove_node_deferred(*id)?;
                                 Ok(())
                             }
                         } else if let Some(prev_node) = batch_pre_snapshot.nodes.get(id) {
-                            working.upsert_node(prev_node.clone())
+                            working.upsert_node_deferred(prev_node.clone())
                         } else {
                             Err(PigError::NothingToUndo)
                         }

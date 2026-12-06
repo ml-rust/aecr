@@ -157,6 +157,15 @@ impl PigGraph {
     /// Recomputes deterministic SHA-256 hashes in topological order and marks the mutated node
     /// together with its transitive downstream closure as dirty.
     pub fn upsert_node(&mut self, node: PigNode) -> Result<(), PigError> {
+        let id = node.id;
+        self.upsert_node_deferred(node)?;
+        self.mark_dirty_closure(&[id], &[]);
+        self.recompute_hashes();
+        self.revision = self.revision.next();
+        Ok(())
+    }
+
+    pub(crate) fn upsert_node_deferred(&mut self, node: PigNode) -> Result<(), PigError> {
         let _ = node.guid.to_ifc_guid()?;
         validate_payload(&node.payload)?;
         for anchor in &node.anchors {
@@ -165,11 +174,17 @@ impl PigGraph {
         self.check_no_cycle(node.id, &node.inputs)?;
 
         let id = node.id;
-        let old_dependents = self.transitive_downstream_from(&[id]);
-        self.nodes.insert(id, node);
-        self.mark_dirty_closure(&[id], &old_dependents);
-        self.recompute_hashes();
-        self.revision = self.revision.next();
+        if self.nodes.contains_key(&id) {
+            let old_dependents = self.transitive_downstream_from(&[id]);
+            self.nodes.insert(id, node);
+            for dep_id in old_dependents {
+                if self.nodes.contains_key(&dep_id) {
+                    self.dirty_set.insert(dep_id);
+                }
+            }
+        } else {
+            self.nodes.insert(id, node);
+        }
         Ok(())
     }
 
@@ -177,6 +192,13 @@ impl PigGraph {
     ///
     /// Marks remaining transitive downstream dependents dirty and recomputes hashes.
     pub fn remove_node(&mut self, id: NodeId) -> Result<PigNode, PigError> {
+        let removed = self.remove_node_deferred(id)?;
+        self.recompute_hashes();
+        self.revision = self.revision.next();
+        Ok(removed)
+    }
+
+    pub(crate) fn remove_node_deferred(&mut self, id: NodeId) -> Result<PigNode, PigError> {
         if !self.nodes.contains_key(&id) {
             return Err(PigError::NodeNotFound(id));
         }
@@ -191,39 +213,68 @@ impl PigGraph {
                 self.dirty_set.insert(dep_id);
             }
         }
-        self.recompute_hashes();
-        self.revision = self.revision.next();
         Ok(removed)
     }
 
     /// Updates the payload of an existing node, propagating dirty state and hashes downstream.
     pub fn set_payload(&mut self, id: NodeId, payload: NodePayload) -> Result<(), PigError> {
+        self.set_payload_deferred(id, payload)?;
+        self.mark_dirty_closure(&[id], &[]);
+        self.recompute_hashes();
+        self.revision = self.revision.next();
+        Ok(())
+    }
+
+    pub(crate) fn set_payload_deferred(
+        &mut self,
+        id: NodeId,
+        payload: NodePayload,
+    ) -> Result<(), PigError> {
         validate_payload(&payload)?;
         let Some(node) = self.nodes.get_mut(&id) else {
             return Err(PigError::NodeNotFound(id));
         };
         node.payload = payload;
-        self.mark_dirty_closure(&[id], &[]);
-        self.recompute_hashes();
-        self.revision = self.revision.next();
         Ok(())
     }
 
     /// Appends a semantic [`DatumAnchor`] to an existing node, propagating dirty state and hashes.
     pub fn attach_anchor(&mut self, id: NodeId, anchor: DatumAnchor) -> Result<(), PigError> {
-        validate_anchor(&anchor)?;
-        let Some(node) = self.nodes.get_mut(&id) else {
-            return Err(PigError::NodeNotFound(id));
-        };
-        node.anchors.push(anchor);
+        self.attach_anchor_deferred(id, anchor)?;
         self.mark_dirty_closure(&[id], &[]);
         self.recompute_hashes();
         self.revision = self.revision.next();
         Ok(())
     }
 
+    pub(crate) fn attach_anchor_deferred(
+        &mut self,
+        id: NodeId,
+        anchor: DatumAnchor,
+    ) -> Result<(), PigError> {
+        validate_anchor(&anchor)?;
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return Err(PigError::NodeNotFound(id));
+        };
+        node.anchors.push(anchor);
+        Ok(())
+    }
+
     /// Replaces the anchor at `anchor_index` on node `id`, propagating dirty state and hashes.
     pub fn rehost_anchor(
+        &mut self,
+        id: NodeId,
+        anchor_index: usize,
+        new_anchor: DatumAnchor,
+    ) -> Result<(), PigError> {
+        self.rehost_anchor_deferred(id, anchor_index, new_anchor)?;
+        self.mark_dirty_closure(&[id], &[]);
+        self.recompute_hashes();
+        self.revision = self.revision.next();
+        Ok(())
+    }
+
+    pub(crate) fn rehost_anchor_deferred(
         &mut self,
         id: NodeId,
         anchor_index: usize,
@@ -240,9 +291,6 @@ impl PigGraph {
             )));
         };
         *slot = new_anchor;
-        self.mark_dirty_closure(&[id], &[]);
-        self.recompute_hashes();
-        self.revision = self.revision.next();
         Ok(())
     }
 

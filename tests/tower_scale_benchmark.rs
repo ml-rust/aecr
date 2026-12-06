@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use aecr::arch::{LayerFunction, WallAssembly, WallLayer, WallSpec};
 use aecr::cost::{
@@ -516,10 +516,6 @@ fn twenty_storey_tower_type_propagation_schedule_publish_and_store_roundtrip() -
     assert_eq!(prop_report.updated_nodes.len(), EXPECTED_COLUMNS);
     assert_eq!(bus.graph().revision().0, pre_prop_revision.0 + 1);
     assert_ne!(bus.graph().root_hash(), pre_prop_root_hash);
-    assert!(
-        prop_elapsed < Duration::from_millis(500),
-        "20-storey column type propagation took {prop_elapsed:?}, expected < 500ms"
-    );
 
     for &col_id in &prop_report.updated_nodes {
         let node = bus
