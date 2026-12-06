@@ -282,7 +282,9 @@ pub(crate) fn collect_affected_nodes(records: &[CommandRecord]) -> BTreeSet<Node
 fn extend_record_affected_nodes(rec: &CommandRecord, out: &mut BTreeSet<NodeId>) {
     out.extend(rec.affected_nodes.iter().copied());
     for cmd in &rec.commands {
-        out.insert(command_target_id(cmd));
+        if let Some(id) = command_target_id(cmd) {
+            out.insert(id);
+        }
     }
 }
 
@@ -291,17 +293,19 @@ fn record_touches_any(rec: &CommandRecord, blocked: &BTreeSet<NodeId>) -> bool {
         || rec
             .commands
             .iter()
-            .any(|cmd| blocked.contains(&command_target_id(cmd)))
+            .filter_map(command_target_id)
+            .any(|id| blocked.contains(&id))
 }
 
-const fn command_target_id(cmd: &Command) -> NodeId {
+const fn command_target_id(cmd: &Command) -> Option<NodeId> {
     match cmd {
-        Command::UpsertNode { node } => node.id,
+        Command::UpsertNode { node } => Some(node.id),
         Command::RemoveNode { id }
         | Command::SetPayload { id, .. }
         | Command::AttachAnchor { id, .. }
         | Command::RehostOrphan { id, .. }
-        | Command::ResolveConstraintConflict { id, .. } => *id,
+        | Command::ResolveConstraintConflict { id, .. } => Some(*id),
+        Command::SetSharedCoordinates { .. } => None,
     }
 }
 

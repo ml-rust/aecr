@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::bim_context::SharedCoordinates;
 use crate::datum::DatumAnchor;
 use crate::error::PigError;
 use crate::graph::{NodePayload, PigGraph, PigNode, PigSnapshot};
@@ -63,6 +64,11 @@ pub enum Command {
         id: NodeId,
         /// Selected conflict resolution policy.
         resolution: ConflictResolution,
+    },
+    /// Update the project-wide shared coordinate system atomically.
+    SetSharedCoordinates {
+        /// Validated project-to-survey coordinate system definition.
+        coords: SharedCoordinates,
     },
 }
 
@@ -177,17 +183,20 @@ impl CommandBus {
         let mut affected: BTreeSet<NodeId> = BTreeSet::new();
 
         for cmd in &commands {
-            let target_id = command_target_id(cmd);
-            for downstream_id in working.transitive_downstream_from(&[target_id]) {
-                affected.insert(downstream_id);
+            if let Some(target_id) = command_target_id(cmd) {
+                for downstream_id in working.transitive_downstream_from(&[target_id]) {
+                    affected.insert(downstream_id);
+                }
+                seeds.insert(target_id);
+                affected.insert(target_id);
             }
-            seeds.insert(target_id);
-            affected.insert(target_id);
 
             self.execute_one(&mut working, &pre_snapshot, cmd)?;
 
-            for downstream_id in working.transitive_downstream_from(&[target_id]) {
-                affected.insert(downstream_id);
+            if let Some(target_id) = command_target_id(cmd) {
+                for downstream_id in working.transitive_downstream_from(&[target_id]) {
+                    affected.insert(downstream_id);
+                }
             }
         }
 
@@ -341,18 +350,20 @@ impl CommandBus {
                     }
                 }
             }
+            Command::SetSharedCoordinates { coords } => working.set_shared_coords_deferred(*coords),
         }
     }
 }
 
-pub(crate) const fn command_target_id(command: &Command) -> NodeId {
+pub(crate) const fn command_target_id(command: &Command) -> Option<NodeId> {
     match command {
-        Command::UpsertNode { node } => node.id,
+        Command::UpsertNode { node } => Some(node.id),
         Command::RemoveNode { id }
         | Command::SetPayload { id, .. }
         | Command::AttachAnchor { id, .. }
         | Command::RehostOrphan { id, .. }
-        | Command::ResolveConstraintConflict { id, .. } => *id,
+        | Command::ResolveConstraintConflict { id, .. } => Some(*id),
+        Command::SetSharedCoordinates { .. } => None,
     }
 }
 

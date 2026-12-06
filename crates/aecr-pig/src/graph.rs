@@ -448,10 +448,18 @@ impl PigGraph {
 
     /// Validates and updates the project [`SharedCoordinates`], updating hashes and revision.
     pub fn set_shared_coords(&mut self, coords: SharedCoordinates) -> Result<(), PigError> {
-        coords.validate()?;
-        self.bim_context.shared_coords = coords;
+        self.set_shared_coords_deferred(coords)?;
         self.recompute_hashes();
         self.revision = self.revision.next();
+        Ok(())
+    }
+
+    pub(crate) fn set_shared_coords_deferred(
+        &mut self,
+        coords: SharedCoordinates,
+    ) -> Result<(), PigError> {
+        coords.validate()?;
+        self.bim_context.shared_coords = coords;
         Ok(())
     }
 

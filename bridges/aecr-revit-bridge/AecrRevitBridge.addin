@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<RevitAddIns>
+  <AddIn Type="Command">
+    <Name>Export to AECR</Name>
+    <Assembly>AecrRevitBridge.dll</Assembly>
+    <AddInId>9E7C2F5A-4B18-4D6E-9A31-7F8B6C5D4E01</AddInId>
+    <FullClassName>Aecr.RevitBridge.ExportToAecrCommand</FullClassName>
+    <Text>Export to AECR</Text>
+    <Description>Export Revit project datums, shared coordinates, walls, and family instances to an AECR bridge JSON packet.</Description>
+    <VendorId>MLRS</VendorId>
+    <VendorDescription>ml-rust open-source AEC/BIM ecosystem (https://github.com/ml-rust/aecr)</VendorDescription>
+  </AddIn>
+  <AddIn Type="Command">
+    <Name>Import from AECR</Name>
+    <Assembly>AecrRevitBridge.dll</Assembly>
+    <AddInId>9E7C2F5A-4B18-4D6E-9A31-7F8B6C5D4E02</AddInId>
+    <FullClassName>Aecr.RevitBridge.ImportFromAecrCommand</FullClassName>
+    <Text>Import from AECR</Text>
+    <Description>Import parameter and dimension updates from an AECR bridge JSON packet into matching Revit elements.</Description>
+    <VendorId>MLRS</VendorId>
+    <VendorDescription>ml-rust open-source AEC/BIM ecosystem (https://github.com/ml-rust/aecr)</VendorDescription>
+  </AddIn>
+</RevitAddIns>

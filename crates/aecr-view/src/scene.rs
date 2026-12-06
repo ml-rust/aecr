@@ -503,7 +503,8 @@ fn collect_working_nodes_and_overlays<'a>(
                     }
                     Command::AttachAnchor { .. }
                     | Command::RehostOrphan { .. }
-                    | Command::ResolveConstraintConflict { .. } => {}
+                    | Command::ResolveConstraintConflict { .. }
+                    | Command::SetSharedCoordinates { .. } => {}
                 }
             }
         }
