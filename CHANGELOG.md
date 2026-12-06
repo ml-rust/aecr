@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.1
+
+- `workspace`: upgrade `cadr` and `ifcr` dependencies to `0.3`, enable `serde_json` `float_roundtrip` for exact Merkle hash parity on reload, and add `fluxbench` 20-storey tower benchmark suite (`benches/tower_scale.rs`).
+- `aecr-pig`: defer Merkle root-hash recomputation to the end of `CommandBus::apply_batch` for 15x faster multi-storey type propagation.
+
 ## 0.6.0
 
 - `workspace`: extract desktop studio into `ml-rust/aec-studio`; `aecr` is now a pure domain-engine and CLI workspace.
