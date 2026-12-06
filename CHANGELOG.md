@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.0
+
+- `aecr-pig`: expand `FamilyCatalog::with_starter_library()` from 12 to 54 typed parametric families (Roofs, Ceilings, Stairs, Ramps, Railings, Elevators, Doors/Windows, Furniture/Benches, Site/Landscape, Structural, and MEP/Fire) and add `FamilyCatalog::search`.
+- `aecr`: add `fluxbench` architectural B-Rep benchmark suite (`benches/arch_brep.rs` covering roofs, stairs, curtain walls, slanted walls, and arc walls).
+
 ## 0.7.0
 
 - `aecr-pig`: add binary MessagePack node payload variant (`NodePayload::CustomMsgPack(Vec<u8>)`) powered by `zerompk`, with `encode_msgpack`/`decode_msgpack`, finite-float validation, deterministic Merkle hashing, and `PigStore` persistence.
