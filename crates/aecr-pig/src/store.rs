@@ -409,7 +409,9 @@ impl PigStore {
 
             let mut touched: BTreeSet<NodeId> = record.affected_nodes.iter().copied().collect();
             for cmd in &record.commands {
-                touched.insert(command_target_id(cmd));
+                if let Some(id) = command_target_id(cmd) {
+                    touched.insert(id);
+                }
             }
 
             for id in touched {
@@ -1526,6 +1528,9 @@ enum StoredCommand {
         id: u64,
         resolution: StoredConflictResolution,
     },
+    SetSharedCoordinates {
+        coords: StoredSharedCoordinates,
+    },
 }
 
 impl TryFrom<&Command> for StoredCommand {
@@ -1561,6 +1566,14 @@ impl TryFrom<&Command> for StoredCommand {
                     resolution: (*resolution).into(),
                 }
             }
+            Command::SetSharedCoordinates { coords } => Self::SetSharedCoordinates {
+                coords: StoredSharedCoordinates {
+                    crs_epsg: coords.crs_epsg,
+                    project_base_point_m: coords.project_base_point_m,
+                    survey_point_m: coords.survey_point_m,
+                    true_north_rad: coords.true_north_rad,
+                },
+            },
         })
     }
 }
@@ -1601,6 +1614,14 @@ impl TryFrom<StoredCommand> for Command {
                     resolution: resolution.into(),
                 }
             }
+            StoredCommand::SetSharedCoordinates { coords } => Self::SetSharedCoordinates {
+                coords: SharedCoordinates {
+                    crs_epsg: coords.crs_epsg,
+                    project_base_point_m: coords.project_base_point_m,
+                    survey_point_m: coords.survey_point_m,
+                    true_north_rad: coords.true_north_rad,
+                },
+            },
         })
     }
 }
