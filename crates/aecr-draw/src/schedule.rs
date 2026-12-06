@@ -697,27 +697,13 @@ fn extract_node_fields(node: &PigNode) -> (BTreeMap<String, ScheduleValue>, BTre
             }
         }
         NodePayload::CustomJson(serde_json::Value::Object(map)) => {
-            for (k, v) in map {
-                match v {
-                    serde_json::Value::String(s) => {
-                        fields.insert(k.clone(), ScheduleValue::Text(s.clone()));
-                    }
-                    serde_json::Value::Number(n) => {
-                        if let Some(i) = n.as_i64() {
-                            fields.insert(k.clone(), ScheduleValue::Integer(i));
-                            vars.insert(k.clone(), i as f64);
-                        } else if let Some(f) = n.as_f64() {
-                            fields.insert(k.clone(), ScheduleValue::Number(f));
-                            if f.is_finite() {
-                                vars.insert(k.clone(), f);
-                            }
-                        }
-                    }
-                    serde_json::Value::Bool(b) => {
-                        fields.insert(k.clone(), ScheduleValue::Text(b.to_string()));
-                    }
-                    _ => {}
+            if let Some(serde_json::Value::Object(params)) = map.get("parameters") {
+                for (k, v) in params {
+                    insert_json_field(k, v, &mut fields, &mut vars);
                 }
+            }
+            for (k, v) in map {
+                insert_json_field(k, v, &mut fields, &mut vars);
             }
         }
         NodePayload::DatumPlane { .. }
@@ -726,6 +712,34 @@ fn extract_node_fields(node: &PigNode) -> (BTreeMap<String, ScheduleValue>, BTre
     }
 
     (fields, vars)
+}
+
+fn insert_json_field(
+    key: &str,
+    value: &serde_json::Value,
+    fields: &mut BTreeMap<String, ScheduleValue>,
+    vars: &mut BTreeMap<String, f64>,
+) {
+    match value {
+        serde_json::Value::String(s) => {
+            fields.insert(key.to_owned(), ScheduleValue::Text(s.clone()));
+        }
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                fields.insert(key.to_owned(), ScheduleValue::Integer(i));
+                vars.insert(key.to_owned(), i as f64);
+            } else if let Some(f) = n.as_f64() {
+                fields.insert(key.to_owned(), ScheduleValue::Number(f));
+                if f.is_finite() {
+                    vars.insert(key.to_owned(), f);
+                }
+            }
+        }
+        serde_json::Value::Bool(b) => {
+            fields.insert(key.to_owned(), ScheduleValue::Text(b.to_string()));
+        }
+        _ => {}
+    }
 }
 
 fn compare_opt_values(a: Option<&ScheduleValue>, b: Option<&ScheduleValue>) -> Ordering {
