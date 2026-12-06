@@ -1,10 +1,9 @@
-//! P5 Multi-Storey Tower Scale & Persistence Benchmark integration test spanning
+//! Multi-Storey Tower Scale & Persistence functional integration test spanning
 //! `aecr`, `aecr-pig` (with optional `store`), `aecr-cost`, `aecr-draw`, and `aecr-view`.
 
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::time::Instant;
 
 use aecr::arch::{LayerFunction, WallAssembly, WallLayer, WallSpec};
 use aecr::cost::{
@@ -278,7 +277,6 @@ fn twenty_storey_tower_type_propagation_schedule_publish_and_store_roundtrip() -
     // =========================================================================
     // 1. BUILD 20-STOREY TOWER (20 levels @ 3.6m, 0.0m..68.4m)
     // =========================================================================
-    let build_start = Instant::now();
     let mut bus = CommandBus::new();
     let mut catalog = FamilyCatalog::with_starter_library();
 
@@ -492,16 +490,14 @@ fn twenty_storey_tower_type_propagation_schedule_publish_and_store_roundtrip() -
             l20_first_col_id = Some(replicated[WALLS_PER_STOREY]);
         }
     }
-    let build_elapsed = build_start.elapsed();
     assert_eq!(bus.graph().nodes().len(), EXPECTED_TOTAL_NODES);
 
     // =========================================================================
-    // 2. TYPE PROPAGATION ACROSS 20 STOREYS (< 500 ms, 1 atomic transaction)
+    // 2. TYPE PROPAGATION ACROSS 20 STOREYS (1 atomic transaction)
     // =========================================================================
     let pre_prop_root_hash = bus.graph().root_hash();
     let pre_prop_revision = bus.graph().revision();
 
-    let prop_start = Instant::now();
     let prop_report = catalog.propagate_type_change(
         &mut bus,
         "col-rc-rect",
@@ -511,7 +507,6 @@ fn twenty_storey_tower_type_propagation_schedule_publish_and_store_roundtrip() -
         actor(),
         next_ts(),
     )?;
-    let prop_elapsed = prop_start.elapsed();
 
     assert_eq!(prop_report.updated_nodes.len(), EXPECTED_COLUMNS);
     assert_eq!(bus.graph().revision().0, pre_prop_revision.0 + 1);
@@ -533,7 +528,6 @@ fn twenty_storey_tower_type_propagation_schedule_publish_and_store_roundtrip() -
     // =========================================================================
     // 3. 5D BOQ + MULTI-STOREY FORMULA SCHEDULES + VIEWPORT BVH PICKING
     // =========================================================================
-    let boq_start = Instant::now();
     let rate_book = RateBook::builtin_pack("iso/generic")?;
     let compiler = BoqCompiler::new(rate_book, RegionCode::default_region());
     let mut takeoff_elements = Vec::with_capacity(EXPECTED_BUILDING_ELEMENTS);
@@ -624,7 +618,6 @@ fn twenty_storey_tower_type_propagation_schedule_publish_and_store_roundtrip() -
 
     assert_eq!(takeoff_elements.len(), EXPECTED_BUILDING_ELEMENTS);
     let boq = compiler.compile("20-Storey Commercial Tower", &takeoff_elements)?;
-    let boq_elapsed = boq_start.elapsed();
     assert!(boq.total_minor > 0);
 
     let find_boq_line = |code: &str| {
@@ -648,7 +641,6 @@ fn twenty_storey_tower_type_propagation_schedule_publish_and_store_roundtrip() -
     assert!((col_line.net_qty - expected_col_vol).abs() < 1e-6);
 
     // Multi-storey formula schedules across all 20 levels.
-    let sched_start = Instant::now();
     let door_schedule = compile_schedule(
         bus.graph(),
         &ScheduleSpec {
@@ -783,7 +775,6 @@ fn twenty_storey_tower_type_propagation_schedule_publish_and_store_roundtrip() -
         })
         .count();
     assert_eq!(scheduled_col_count, EXPECTED_COLUMNS);
-    let sched_elapsed = sched_start.elapsed();
 
     // Viewport BVH picking across all 20 storeys with a SectionBox isolating L20.
     let bvh = SceneBvh::build(scene_tris);
@@ -806,7 +797,6 @@ fn twenty_storey_tower_type_propagation_schedule_publish_and_store_roundtrip() -
     // =========================================================================
     // 4. 20-SHEET BATCH PUBLISH (A-101..A-120, PDF/A-2b + DXF R2000 + CSV)
     // =========================================================================
-    let pub_start = Instant::now();
     let mut sheets = Vec::with_capacity(STOREY_COUNT);
     let mut issues = Vec::with_capacity(STOREY_COUNT);
     for (storey, &level_id) in level_ids.iter().enumerate() {
@@ -818,7 +808,6 @@ fn twenty_storey_tower_type_propagation_schedule_publish_and_store_roundtrip() -
 
     let formats = [SheetFormat::PdfA2b, SheetFormat::DxfR2000];
     let (pub_report, artifacts) = publish_sheet_set(&sheets, &issues, &formats)?;
-    let pub_elapsed = pub_start.elapsed();
 
     assert_eq!(pub_report.items.len(), STOREY_COUNT * 2);
     assert_eq!(artifacts.len(), STOREY_COUNT * 2);
@@ -863,8 +852,7 @@ fn twenty_storey_tower_type_propagation_schedule_publish_and_store_roundtrip() -
     // 5. ACID STORE + CRASH RECOVERY ROUND-TRIP (feature = "store")
     // =========================================================================
     #[cfg(feature = "store")]
-    let store_elapsed = {
-        let store_start = Instant::now();
+    {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
@@ -901,16 +889,12 @@ fn twenty_storey_tower_type_propagation_schedule_publish_and_store_roundtrip() -
             .in_flight_draft
             .ok_or("expected recovered InFlightDraft")?;
         assert_eq!(recovered_draft.payload_json, draft_payload);
-
-        store_start.elapsed()
-    };
+    }
 
     // =========================================================================
     // 6. EXACT UNDO PARITY (pre-propagation Merkle root_hash restoration)
     // =========================================================================
-    let undo_start = Instant::now();
     let _ = bus.undo()?;
-    let undo_elapsed = undo_start.elapsed();
     assert_eq!(bus.graph().root_hash(), pre_prop_root_hash);
     for &col_id in &prop_report.updated_nodes {
         let node = bus
@@ -922,15 +906,6 @@ fn twenty_storey_tower_type_propagation_schedule_publish_and_store_roundtrip() -
         };
         assert!((size[0] - 0.60).abs() < 1e-12);
     }
-
-    #[cfg(feature = "store")]
-    eprintln!(
-        "tower_scale_benchmark timings: build={build_elapsed:?}, propagate_180_cols={prop_elapsed:?}, boq={boq_elapsed:?}, schedules={sched_elapsed:?}, publish_20_sheets={pub_elapsed:?}, store_roundtrip={store_elapsed:?}, undo={undo_elapsed:?}"
-    );
-    #[cfg(not(feature = "store"))]
-    eprintln!(
-        "tower_scale_benchmark timings: build={build_elapsed:?}, propagate_180_cols={prop_elapsed:?}, boq={boq_elapsed:?}, schedules={sched_elapsed:?}, publish_20_sheets={pub_elapsed:?}, undo={undo_elapsed:?}"
-    );
 
     Ok(())
 }

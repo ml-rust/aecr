@@ -84,6 +84,13 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
+[dev-dependencies]
+fluxbench = "0.2"
+
+[[bench]]
+name = "tower_scale"
+harness = false
+
 [features]
 default = ["rayon"]
 rayon = ["aecr-pig/rayon", "cadr/rayon", "ifcr/rayon"]
