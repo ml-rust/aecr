@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0
+
+- `workspace`: extract desktop studio into `ml-rust/aec-studio`; `aecr` is now a pure domain-engine and CLI workspace.
+- `aecr-pig`: add precision 2D/3D object snap and measurement engine (`snap`), atomic undoable CAD modify operations with `PinRegistry` (`modify`), and typed parametric `FamilyCatalog`, atomic type propagation, `ElementGroup`, `copy_nodes_to_level`, and 12-family starter library (`family`).
+- `aecr-arch`: add curtain wall B-Rep generation and takeoff (`curtain_wall`), wall layer join priorities 1-5 with reveal wrapping, and slanted/arc wall B-Rep generators (`wall_join`).
+- `aecr-draw`: add `ViewRegistry` with `ViewRange`, `UnderlaySpec`, rule-based view filters, and `compile_area_plan` (`view_registry`), two-way formula `ScheduleTable` with `apply_schedule_cell_edit` (`schedule`), `KeynoteDatabase` and per-sheet legends (`keynote`), and multi-format `publish_sheet_set` with `TransmittalMatrix` (`publisher`).
+
 ## 0.5.0
 
 - `aecr-pig`: add canonical BIM context (`bim_context`: phases, design options, named worksets, shared coordinates), ACID `v1 -> v2` store schema migration, and `DRAFT_WAL` crash-recovery journal (`recover_on_startup`, `write_in_flight_draft`, `clear_in_flight_draft`).
