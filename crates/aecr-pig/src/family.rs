@@ -27,18 +27,34 @@ pub enum FamilyCategory {
     Slab,
     /// Roof assembly.
     Roof,
+    /// Suspended or monolithic ceiling assembly.
+    Ceiling,
     /// Vertical circulation stair assembly.
     Stair,
+    /// Accessible or vehicular sloped ramp assembly.
+    Ramp,
+    /// Guardrail, handrail, or glazed balustrade assembly.
+    Railing,
+    /// Vertical transport elevator car or shaft assembly.
+    Elevator,
     /// Glazed curtain wall panel or mullion system.
     CurtainWall,
     /// Movable or built-in furniture element.
     Furniture,
+    /// Foundation pad, pile cap, or substructure element.
+    Foundation,
+    /// Sitework, streetscape, or landscape planting element.
+    SiteLandscape,
+    /// Mechanical or electrical plant equipment assembly.
+    Equipment,
     /// Sanitary or plumbing fixture.
     PlumbingFixture,
     /// Electrical luminaire or lighting fixture.
     LightingFixture,
     /// HVAC supply, return, or exhaust air terminal.
     HvacTerminal,
+    /// Fire suppression, hose reel, or life-safety assembly.
+    FireProtection,
     /// Uncategorized generic parametric model element.
     GenericModel,
 }
@@ -55,13 +71,50 @@ impl FamilyCategory {
             Self::Beam => "beam",
             Self::Slab => "slab",
             Self::Roof => "roof",
+            Self::Ceiling => "ceiling",
             Self::Stair => "stair",
+            Self::Ramp => "ramp",
+            Self::Railing => "railing",
+            Self::Elevator => "elevator",
             Self::CurtainWall => "curtain_wall",
             Self::Furniture => "furniture",
+            Self::Foundation => "foundation",
+            Self::SiteLandscape => "site_landscape",
+            Self::Equipment => "equipment",
             Self::PlumbingFixture => "plumbing_fixture",
             Self::LightingFixture => "lighting_fixture",
             Self::HvacTerminal => "hvac_terminal",
+            Self::FireProtection => "fire_protection",
             Self::GenericModel => "generic_model",
+        }
+    }
+
+    /// Returns a human-readable display label for this category.
+    #[inline]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Wall => "Wall",
+            Self::Door => "Door",
+            Self::Window => "Window",
+            Self::Column => "Column",
+            Self::Beam => "Beam",
+            Self::Slab => "Slab",
+            Self::Roof => "Roof",
+            Self::Ceiling => "Ceiling",
+            Self::Stair => "Stair",
+            Self::Ramp => "Ramp",
+            Self::Railing => "Railing",
+            Self::Elevator => "Elevator",
+            Self::CurtainWall => "Curtain Wall",
+            Self::Furniture => "Furniture",
+            Self::Foundation => "Foundation",
+            Self::SiteLandscape => "Site & Landscape",
+            Self::Equipment => "Equipment",
+            Self::PlumbingFixture => "Plumbing Fixture",
+            Self::LightingFixture => "Lighting Fixture",
+            Self::HvacTerminal => "HVAC Terminal",
+            Self::FireProtection => "Fire Protection",
+            Self::GenericModel => "Generic Model",
         }
     }
 
@@ -75,12 +128,20 @@ impl FamilyCategory {
             | Self::Beam
             | Self::Slab
             | Self::Roof
+            | Self::Ceiling
             | Self::Stair
+            | Self::Ramp
+            | Self::Railing
+            | Self::Elevator
             | Self::CurtainWall
             | Self::Furniture
+            | Self::Foundation
+            | Self::SiteLandscape
+            | Self::Equipment
             | Self::PlumbingFixture
             | Self::LightingFixture
             | Self::HvacTerminal
+            | Self::FireProtection
             | Self::GenericModel => NodeKind::SolidFeature,
         }
     }
@@ -435,13 +496,49 @@ impl FamilyCatalog {
         }
     }
 
-    /// Creates a [`FamilyCatalog`] pre-populated with 12 production starter families.
+    /// Creates a [`FamilyCatalog`] pre-populated with 54 production starter families.
     pub fn with_starter_library() -> Self {
         let mut catalog = Self::new();
         for def in starter_library_definitions() {
             catalog.families.insert(def.family_id.clone(), def);
         }
         catalog
+    }
+
+    /// Searches registered families by case-insensitive substring match against `family_id`,
+    /// `name`, `category.as_str()`, and type names, optionally filtered by `category`.
+    ///
+    /// Results are sorted deterministically by `(category, name)`.
+    pub fn search(&self, query: &str, category: Option<FamilyCategory>) -> Vec<&FamilyDefinition> {
+        let needle = query.trim().to_ascii_lowercase();
+        let mut matches: Vec<&FamilyDefinition> = self
+            .families
+            .values()
+            .filter(|def| {
+                if let Some(cat) = category
+                    && def.category != cat
+                {
+                    return false;
+                }
+                if needle.is_empty() {
+                    return true;
+                }
+                def.family_id.to_ascii_lowercase().contains(&needle)
+                    || def.name.to_ascii_lowercase().contains(&needle)
+                    || def.category.as_str().contains(&needle)
+                    || def
+                        .types
+                        .values()
+                        .any(|t| t.name.to_ascii_lowercase().contains(&needle))
+            })
+            .collect();
+        matches.sort_by(|a, b| {
+            a.category
+                .cmp(&b.category)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.family_id.cmp(&b.family_id))
+        });
+        matches
     }
 
     /// Returns all registered [`FamilyDefinition`]s keyed by `family_id`.
@@ -1092,15 +1189,26 @@ fn build_instance_payload(
         FamilyCategory::Door
         | FamilyCategory::Window
         | FamilyCategory::Roof
+        | FamilyCategory::Ceiling
         | FamilyCategory::Stair
+        | FamilyCategory::Ramp
+        | FamilyCategory::Railing
+        | FamilyCategory::Elevator
         | FamilyCategory::Furniture
+        | FamilyCategory::Foundation
+        | FamilyCategory::SiteLandscape
+        | FamilyCategory::Equipment
         | FamilyCategory::PlumbingFixture
         | FamilyCategory::LightingFixture
         | FamilyCategory::HvacTerminal
+        | FamilyCategory::FireProtection
         | FamilyCategory::GenericModel => {
-            let dx = get_length_or(effective, "width_m", 1.0);
+            let dx = get_length(effective, "width_m")
+                .or_else(|| get_length(effective, "length_m"))
+                .unwrap_or(1.0);
             let dy = get_length(effective, "depth_m")
                 .or_else(|| get_length(effective, "thickness_m"))
+                .or_else(|| get_length(effective, "length_m"))
                 .unwrap_or(0.1);
             let dz = get_length_or(effective, "height_m", 1.0);
             check_positive(dx, "FamilyInstance.width_m")?;
@@ -1494,14 +1602,24 @@ fn starter_library_definitions() -> Vec<FamilyDefinition> {
                 param_spec("sill_height_m", false, FamilyParamValue::LengthM(0.0)),
                 param_spec("mark", false, FamilyParamValue::Text("D-02".to_owned())),
             ],
-            types: BTreeMap::from([make_type(
-                "1800x2100",
-                "Double Glass 1800x2100",
-                [
-                    ("width_m", FamilyParamValue::LengthM(1.80)),
-                    ("height_m", FamilyParamValue::LengthM(2.10)),
-                ],
-            )]),
+            types: BTreeMap::from([
+                make_type(
+                    "1800x2100",
+                    "Double Glass 1800x2100",
+                    [
+                        ("width_m", FamilyParamValue::LengthM(1.80)),
+                        ("height_m", FamilyParamValue::LengthM(2.10)),
+                    ],
+                ),
+                make_type(
+                    "2000x2400",
+                    "Double Glass 2000x2400",
+                    [
+                        ("width_m", FamilyParamValue::LengthM(2.00)),
+                        ("height_m", FamilyParamValue::LengthM(2.40)),
+                    ],
+                ),
+            ]),
         },
         // 5. Hosted Casement Window
         FamilyDefinition {
@@ -1558,14 +1676,24 @@ fn starter_library_definitions() -> Vec<FamilyDefinition> {
                 ),
                 param_spec("mullion_count", false, FamilyParamValue::Count(2)),
             ],
-            types: BTreeMap::from([make_type(
-                "1500x3200",
-                "Curtain Panel 1500x3200",
-                [
-                    ("width_m", FamilyParamValue::LengthM(1.50)),
-                    ("height_m", FamilyParamValue::LengthM(3.20)),
-                ],
-            )]),
+            types: BTreeMap::from([
+                make_type(
+                    "1500x3200",
+                    "Curtain Panel 1500x3200",
+                    [
+                        ("width_m", FamilyParamValue::LengthM(1.50)),
+                        ("height_m", FamilyParamValue::LengthM(3.20)),
+                    ],
+                ),
+                make_type(
+                    "1200x3600",
+                    "Curtain Panel 1200x3600",
+                    [
+                        ("width_m", FamilyParamValue::LengthM(1.20)),
+                        ("height_m", FamilyParamValue::LengthM(3.60)),
+                    ],
+                ),
+            ]),
         },
         // 7. Rectangular RC Column
         FamilyDefinition {
@@ -1686,15 +1814,26 @@ fn starter_library_definitions() -> Vec<FamilyDefinition> {
                 param_spec("fixture_units", true, FamilyParamValue::Count(4)),
                 param_spec("mark", false, FamilyParamValue::Text("P-01".to_owned())),
             ],
-            types: BTreeMap::from([make_type(
-                "standard",
-                "Standard WC & Basin",
-                [
-                    ("width_m", FamilyParamValue::LengthM(0.90)),
-                    ("depth_m", FamilyParamValue::LengthM(0.70)),
-                    ("height_m", FamilyParamValue::LengthM(0.85)),
-                ],
-            )]),
+            types: BTreeMap::from([
+                make_type(
+                    "standard",
+                    "Standard WC & Basin",
+                    [
+                        ("width_m", FamilyParamValue::LengthM(0.90)),
+                        ("depth_m", FamilyParamValue::LengthM(0.70)),
+                        ("height_m", FamilyParamValue::LengthM(0.85)),
+                    ],
+                ),
+                make_type(
+                    "accessible",
+                    "Accessible WC & Basin",
+                    [
+                        ("width_m", FamilyParamValue::LengthM(1.50)),
+                        ("depth_m", FamilyParamValue::LengthM(0.90)),
+                        ("height_m", FamilyParamValue::LengthM(0.85)),
+                    ],
+                ),
+            ]),
         },
         // 11. Recessed LED Panel 600x600
         FamilyDefinition {
@@ -1714,15 +1853,26 @@ fn starter_library_definitions() -> Vec<FamilyDefinition> {
                 param_spec("wattage", true, FamilyParamValue::Count(36)),
                 param_spec("mounting_height_m", false, FamilyParamValue::LengthM(2.70)),
             ],
-            types: BTreeMap::from([make_type(
-                "600x600",
-                "LED Panel 600x600 36W",
-                [
-                    ("width_m", FamilyParamValue::LengthM(0.60)),
-                    ("depth_m", FamilyParamValue::LengthM(0.60)),
-                    ("wattage", FamilyParamValue::Count(36)),
-                ],
-            )]),
+            types: BTreeMap::from([
+                make_type(
+                    "600x600",
+                    "LED Panel 600x600 36W",
+                    [
+                        ("width_m", FamilyParamValue::LengthM(0.60)),
+                        ("depth_m", FamilyParamValue::LengthM(0.60)),
+                        ("wattage", FamilyParamValue::Count(36)),
+                    ],
+                ),
+                make_type(
+                    "1200x300",
+                    "LED Panel 1200x300 40W",
+                    [
+                        ("width_m", FamilyParamValue::LengthM(1.20)),
+                        ("depth_m", FamilyParamValue::LengthM(0.30)),
+                        ("wattage", FamilyParamValue::Count(40)),
+                    ],
+                ),
+            ]),
         },
         // 12. 4-Way Supply Air Diffuser 600x600
         FamilyDefinition {
@@ -1742,17 +1892,733 @@ fn starter_library_definitions() -> Vec<FamilyDefinition> {
                 param_spec("airflow_ls", true, FamilyParamValue::Count(120)),
                 param_spec("mounting_height_m", false, FamilyParamValue::LengthM(2.70)),
             ],
-            types: BTreeMap::from([make_type(
-                "600x600",
-                "4-Way Diffuser 600x600",
-                [
-                    ("width_m", FamilyParamValue::LengthM(0.60)),
-                    ("depth_m", FamilyParamValue::LengthM(0.60)),
-                    ("airflow_ls", FamilyParamValue::Count(120)),
-                ],
-            )]),
+            types: BTreeMap::from([
+                make_type(
+                    "600x600",
+                    "4-Way Diffuser 600x600",
+                    [
+                        ("width_m", FamilyParamValue::LengthM(0.60)),
+                        ("depth_m", FamilyParamValue::LengthM(0.60)),
+                        ("airflow_ls", FamilyParamValue::Count(120)),
+                    ],
+                ),
+                make_type(
+                    "300x300",
+                    "4-Way Diffuser 300x300",
+                    [
+                        ("width_m", FamilyParamValue::LengthM(0.30)),
+                        ("depth_m", FamilyParamValue::LengthM(0.30)),
+                        ("airflow_ls", FamilyParamValue::Count(60)),
+                    ],
+                ),
+            ]),
         },
+        // 13-18. Roofs & Ceilings (6)
+        box_family(
+            "roof-flat-parapet",
+            "Flat Parapet Roof Assembly",
+            FamilyCategory::Roof,
+            false,
+            "MembraneConcrete",
+            [12.0, 10.0, 0.35],
+            [
+                ("tpo-350mm", "Flat Roof TPO 350mm", [12.0, 10.0, 0.35]),
+                ("green-450mm", "Flat Green Roof 450mm", [15.0, 12.0, 0.45]),
+            ],
+        ),
+        box_family(
+            "roof-gable-pitched",
+            "Gable Pitched Roof",
+            FamilyCategory::Roof,
+            false,
+            "StandingSeamMetal",
+            [12.0, 8.0, 2.40],
+            [
+                ("25deg-metal", "Gable 25deg Metal", [12.0, 8.0, 2.00]),
+                ("35deg-tile", "Gable 35deg Clay Tile", [14.0, 10.0, 3.50]),
+            ],
+        ),
+        box_family(
+            "roof-hip-pitched",
+            "Hip Pitched Roof",
+            FamilyCategory::Roof,
+            false,
+            "ClayRoofTile",
+            [14.0, 10.0, 2.80],
+            [
+                ("22deg-tile", "Hip 22deg Clay Tile", [14.0, 10.0, 2.20]),
+                ("30deg-slate", "Hip 30deg Slate", [16.0, 12.0, 3.40]),
+            ],
+        ),
+        box_family(
+            "roof-monopitch",
+            "Monopitch Shed Roof",
+            FamilyCategory::Roof,
+            false,
+            "ColorbondSteel",
+            [10.0, 6.0, 1.20],
+            [
+                ("10deg-steel", "Monopitch 10deg Steel", [10.0, 6.0, 1.10]),
+                ("15deg-steel", "Monopitch 15deg Steel", [12.0, 8.0, 2.15]),
+            ],
+        ),
+        box_family(
+            "roof-skylight",
+            "Architectural Roof Skylight",
+            FamilyCategory::Roof,
+            false,
+            "LaminatedLowEGlass",
+            [1.80, 1.20, 0.25],
+            [
+                ("1800x1200", "Fixed Skylight 1800x1200", [1.80, 1.20, 0.25]),
+                ("2400x1500", "Vented Skylight 2400x1500", [2.40, 1.50, 0.30]),
+            ],
+        ),
+        box_family(
+            "ceiling-acoustic-grid",
+            "Suspended Acoustic Grid Ceiling",
+            FamilyCategory::Ceiling,
+            false,
+            "MineralFiberTile",
+            [6.00, 6.00, 0.08],
+            [
+                ("600x600-grid", "Acoustic Grid 600x600", [6.00, 6.00, 0.08]),
+                (
+                    "1200x600-grid",
+                    "Acoustic Grid 1200x600",
+                    [8.00, 6.00, 0.10],
+                ),
+            ],
+        ),
+        // 19-23. Circulation (5)
+        box_family(
+            "stair-straight-rc",
+            "Straight RC Staircase",
+            FamilyCategory::Stair,
+            false,
+            "ConcreteC35",
+            [1.20, 4.80, 3.20],
+            [
+                (
+                    "1200-commercial",
+                    "Straight RC Stair 1200mm",
+                    [1.20, 4.80, 3.20],
+                ),
+                (
+                    "1500-egress",
+                    "Straight RC Stair 1500mm",
+                    [1.50, 5.10, 3.60],
+                ),
+            ],
+        ),
+        box_family(
+            "stair-uturn-dogleg",
+            "U-Turn Dogleg Staircase",
+            FamilyCategory::Stair,
+            false,
+            "ConcreteC35",
+            [2.60, 4.20, 3.20],
+            [
+                ("2600-core", "Dogleg Stair 2600mm Core", [2.60, 4.20, 3.20]),
+                (
+                    "3200-public",
+                    "Dogleg Stair 3200mm Public",
+                    [3.20, 4.80, 3.60],
+                ),
+            ],
+        ),
+        box_family(
+            "ramp-accessible-1-12",
+            "Accessible 1:12 Ramp",
+            FamilyCategory::Ramp,
+            false,
+            "BroomFinishedConcrete",
+            [1.50, 9.00, 0.75],
+            [
+                (
+                    "1500-single",
+                    "Accessible Ramp 1500mm 1:12",
+                    [1.50, 9.00, 0.75],
+                ),
+                (
+                    "1800-double",
+                    "Accessible Ramp 1800mm 1:12",
+                    [1.80, 12.0, 1.00],
+                ),
+            ],
+        ),
+        box_family(
+            "railing-glass-balustrade",
+            "Frameless Glass Balustrade",
+            FamilyCategory::Railing,
+            false,
+            "TemperedLaminatedGlass",
+            [3.00, 0.08, 1.10],
+            [
+                (
+                    "1100-balcony",
+                    "Glass Balustrade 1100mm",
+                    [3.00, 0.08, 1.10],
+                ),
+                ("1200-atrium", "Glass Balustrade 1200mm", [3.00, 0.10, 1.20]),
+            ],
+        ),
+        box_family(
+            "elevator-passenger-car",
+            "Passenger Elevator Car",
+            FamilyCategory::Elevator,
+            false,
+            "BrushedStainlessSteel",
+            [2.10, 2.20, 2.60],
+            [
+                (
+                    "1000kg-13p",
+                    "Passenger Elevator 1000kg",
+                    [1.80, 2.00, 2.50],
+                ),
+                (
+                    "1600kg-21p",
+                    "Passenger Elevator 1600kg",
+                    [2.10, 2.40, 2.60],
+                ),
+            ],
+        ),
+        // 24-25. Openings (2)
+        box_family(
+            "door-sliding-glass",
+            "Sliding Glass Patio Door",
+            FamilyCategory::Door,
+            true,
+            "AluminumLowEGlass",
+            [2.40, 0.12, 2.20],
+            [
+                ("2400x2200", "2-Panel Sliding 2400x2200", [2.40, 0.12, 2.20]),
+                ("3600x2400", "3-Panel Sliding 3600x2400", [3.60, 0.15, 2.40]),
+            ],
+        ),
+        box_family(
+            "window-awning",
+            "Top-Hung Awning Window",
+            FamilyCategory::Window,
+            true,
+            "AluminumDoubleGlazed",
+            [1.20, 0.08, 0.90],
+            [
+                ("1200x900", "Awning Window 1200x900", [1.20, 0.08, 0.90]),
+                ("1500x1000", "Awning Window 1500x1000", [1.50, 0.08, 1.00]),
+            ],
+        ),
+        // 26-35. Furniture & Interiors (10)
+        box_family(
+            "furn-plaza-bench",
+            "Precast Concrete Plaza Bench",
+            FamilyCategory::Furniture,
+            false,
+            "PrecastConcrete",
+            [2.20, 0.60, 0.45],
+            [
+                (
+                    "2200-backless",
+                    "Plaza Bench 2200mm Backless",
+                    [2.20, 0.60, 0.45],
+                ),
+                (
+                    "3000-backed",
+                    "Plaza Bench 3000mm Backed",
+                    [3.00, 0.65, 0.80],
+                ),
+            ],
+        ),
+        box_family(
+            "furn-timber-bench",
+            "Slatted Hardwood Timber Bench",
+            FamilyCategory::Furniture,
+            false,
+            "HardwoodTimber",
+            [1.80, 0.55, 0.45],
+            [
+                ("1800-park", "Timber Bench 1800mm", [1.80, 0.55, 0.45]),
+                ("2400-gallery", "Timber Bench 2400mm", [2.40, 0.60, 0.45]),
+            ],
+        ),
+        box_family(
+            "furn-office-desk",
+            "Modular Office Workstation Desk",
+            FamilyCategory::Furniture,
+            false,
+            "OakLaminateSteel",
+            [1.60, 0.80, 0.75],
+            [
+                ("1600x800", "Office Desk 1600x800", [1.60, 0.80, 0.75]),
+                (
+                    "1800x800-sitstand",
+                    "Sit-Stand Desk 1800x800",
+                    [1.80, 0.80, 1.15],
+                ),
+            ],
+        ),
+        box_family(
+            "furn-task-chair",
+            "Ergonomic Mesh Task Chair",
+            FamilyCategory::Furniture,
+            false,
+            "MeshAluminum",
+            [0.65, 0.65, 1.05],
+            [
+                ("mid-back", "Task Chair Mid-Back", [0.65, 0.65, 1.00]),
+                ("high-back", "Task Chair High-Back", [0.68, 0.68, 1.20]),
+            ],
+        ),
+        box_family(
+            "furn-conference-table",
+            "Boardroom Conference Table",
+            FamilyCategory::Furniture,
+            false,
+            "WalnutVeneerSteel",
+            [3.20, 1.20, 0.75],
+            [
+                ("8-seat", "Conference Table 8-Seat", [2.80, 1.20, 0.75]),
+                ("12-seat", "Conference Table 12-Seat", [4.20, 1.40, 0.75]),
+            ],
+        ),
+        box_family(
+            "furn-reception-counter",
+            "Lobby Reception Counter",
+            FamilyCategory::Furniture,
+            false,
+            "SolidSurfaceStone",
+            [3.00, 0.90, 1.10],
+            [
+                (
+                    "3000-straight",
+                    "Reception Counter 3000mm",
+                    [3.00, 0.90, 1.10],
+                ),
+                (
+                    "4500-accessible",
+                    "Reception Counter 4500mm Dual",
+                    [4.50, 1.00, 1.10],
+                ),
+            ],
+        ),
+        box_family(
+            "furn-kitchen-island",
+            "Pantry Kitchen Island",
+            FamilyCategory::Furniture,
+            false,
+            "QuartzJoinery",
+            [2.40, 1.00, 0.90],
+            [
+                ("2400x1000", "Kitchen Island 2400x1000", [2.40, 1.00, 0.90]),
+                ("3200x1100", "Kitchen Island 3200x1100", [3.20, 1.10, 0.90]),
+            ],
+        ),
+        box_family(
+            "furn-lounge-sofa",
+            "Upholstered Lounge Sofa",
+            FamilyCategory::Furniture,
+            false,
+            "WoolUpholstery",
+            [2.10, 0.90, 0.80],
+            [
+                ("2-seater", "Lounge Sofa 2-Seater", [1.65, 0.90, 0.80]),
+                ("3-seater", "Lounge Sofa 3-Seater", [2.25, 0.90, 0.80]),
+            ],
+        ),
+        box_family(
+            "furn-storage-cabinet",
+            "Full-Height Storage Cabinet",
+            FamilyCategory::Furniture,
+            false,
+            "PowderCoatedSteel",
+            [1.00, 0.45, 2.00],
+            [
+                ("low-1000", "Credenza Cabinet 1000mm", [1.20, 0.45, 0.75]),
+                (
+                    "tall-2000",
+                    "Tall Storage Cabinet 2000mm",
+                    [1.00, 0.45, 2.00],
+                ),
+            ],
+        ),
+        box_family(
+            "furn-shelving-unit",
+            "Modular Library Shelving Unit",
+            FamilyCategory::Furniture,
+            false,
+            "BirchPlySteel",
+            [1.20, 0.40, 2.10],
+            [
+                ("5-tier", "Shelving Unit 5-Tier", [1.20, 0.40, 1.80]),
+                ("6-tier", "Shelving Unit 6-Tier", [1.50, 0.45, 2.20]),
+            ],
+        ),
+        // 36-43. Site & Landscape (8)
+        box_family(
+            "site-planter-box",
+            "Architectural Concrete Planter Box",
+            FamilyCategory::SiteLandscape,
+            false,
+            "ArchitecturalConcrete",
+            [1.80, 0.80, 0.65],
+            [
+                ("1800x800", "Planter Box 1800x800", [1.80, 0.80, 0.65]),
+                (
+                    "2400x1200",
+                    "Tree Planter Box 2400x1200",
+                    [2.40, 1.20, 0.90],
+                ),
+            ],
+        ),
+        box_family(
+            "site-steel-bollard",
+            "Security Steel Bollard",
+            FamilyCategory::SiteLandscape,
+            false,
+            "GalvanizedSteel",
+            [0.22, 0.22, 0.90],
+            [
+                ("fixed-900", "Fixed Bollard D220 H900", [0.22, 0.22, 0.90]),
+                (
+                    "retractable-1000",
+                    "Retractable Bollard D275 H1000",
+                    [0.28, 0.28, 1.00],
+                ),
+            ],
+        ),
+        box_family(
+            "site-streetlight-pole",
+            "LED Streetlight Pole",
+            FamilyCategory::SiteLandscape,
+            false,
+            "AnodizedAluminum",
+            [0.35, 0.35, 6.00],
+            [
+                (
+                    "pedestrian-4m",
+                    "Pedestrian Light Pole 4m",
+                    [0.30, 0.30, 4.00],
+                ),
+                ("roadway-8m", "Roadway Light Pole 8m", [0.40, 0.40, 8.00]),
+            ],
+        ),
+        box_family(
+            "site-shade-pergola",
+            "Louvered Shade Pergola",
+            FamilyCategory::SiteLandscape,
+            false,
+            "PowderCoatedAluminum",
+            [4.50, 3.60, 2.80],
+            [
+                ("4500x3600", "Shade Pergola 4.5x3.6m", [4.50, 3.60, 2.80]),
+                ("6000x4200", "Shade Pergola 6.0x4.2m", [6.00, 4.20, 3.00]),
+            ],
+        ),
+        box_family(
+            "site-broadleaf-tree",
+            "Broadleaf Shade Tree",
+            FamilyCategory::SiteLandscape,
+            false,
+            "FoliageBroadleaf",
+            [5.00, 5.00, 7.50],
+            [
+                ("medium-6m", "Broadleaf Tree 6m Canopy", [4.50, 4.50, 6.00]),
+                (
+                    "mature-10m",
+                    "Broadleaf Tree 10m Canopy",
+                    [7.00, 7.00, 10.00],
+                ),
+            ],
+        ),
+        box_family(
+            "site-palm-tree",
+            "Ornamental Palm Tree",
+            FamilyCategory::SiteLandscape,
+            false,
+            "FoliagePalm",
+            [3.20, 3.20, 8.00],
+            [
+                ("6m-trunk", "Palm Tree 6m Clear Trunk", [3.00, 3.00, 7.50]),
+                ("9m-trunk", "Palm Tree 9m Clear Trunk", [3.80, 3.80, 10.50]),
+            ],
+        ),
+        box_family(
+            "site-retaining-wall",
+            "Cantilever RC Retaining Wall",
+            FamilyCategory::SiteLandscape,
+            false,
+            "ReinforcedConcrete",
+            [4.00, 0.35, 2.40],
+            [
+                ("h1800", "Retaining Wall H1800mm", [4.00, 0.30, 1.80]),
+                ("h3000", "Retaining Wall H3000mm", [4.00, 0.45, 3.00]),
+            ],
+        ),
+        box_family(
+            "site-precast-pad",
+            "Precast Equipment Concrete Pad",
+            FamilyCategory::SiteLandscape,
+            false,
+            "PrecastConcrete",
+            [2.40, 1.80, 0.20],
+            [
+                ("2400x1800", "Precast Pad 2400x1800", [2.40, 1.80, 0.20]),
+                ("3600x2400", "Precast Pad 3600x2400", [3.60, 2.40, 0.25]),
+            ],
+        ),
+        // 44-48. Structural (5)
+        FamilyDefinition {
+            family_id: "struct-steel-ub".to_owned(),
+            name: "Universal Steel I-Beam (UB)".to_owned(),
+            category: FamilyCategory::Beam,
+            hosted: false,
+            parameter_specs: vec![
+                param_spec("width_m", true, FamilyParamValue::LengthM(0.178)),
+                param_spec("depth_m", true, FamilyParamValue::LengthM(0.406)),
+                param_spec("span_m", false, FamilyParamValue::LengthM(7.50)),
+                param_spec(
+                    "material",
+                    true,
+                    FamilyParamValue::Material("SteelS355".to_owned()),
+                ),
+            ],
+            types: BTreeMap::from([
+                make_type(
+                    "406x178x60",
+                    "UB 406x178x60",
+                    [
+                        ("width_m", FamilyParamValue::LengthM(0.178)),
+                        ("depth_m", FamilyParamValue::LengthM(0.406)),
+                    ],
+                ),
+                make_type(
+                    "533x210x92",
+                    "UB 533x210x92",
+                    [
+                        ("width_m", FamilyParamValue::LengthM(0.210)),
+                        ("depth_m", FamilyParamValue::LengthM(0.533)),
+                    ],
+                ),
+            ]),
+        },
+        FamilyDefinition {
+            family_id: "struct-steel-uc".to_owned(),
+            name: "Universal Steel Column (UC)".to_owned(),
+            category: FamilyCategory::Column,
+            hosted: false,
+            parameter_specs: vec![
+                param_spec("width_m", true, FamilyParamValue::LengthM(0.254)),
+                param_spec("depth_m", true, FamilyParamValue::LengthM(0.254)),
+                param_spec("height_m", true, FamilyParamValue::LengthM(3.60)),
+                param_spec(
+                    "material",
+                    true,
+                    FamilyParamValue::Material("SteelS355".to_owned()),
+                ),
+            ],
+            types: BTreeMap::from([
+                make_type(
+                    "254x254x73",
+                    "UC 254x254x73",
+                    [
+                        ("width_m", FamilyParamValue::LengthM(0.254)),
+                        ("depth_m", FamilyParamValue::LengthM(0.254)),
+                    ],
+                ),
+                make_type(
+                    "305x305x118",
+                    "UC 305x305x118",
+                    [
+                        ("width_m", FamilyParamValue::LengthM(0.305)),
+                        ("depth_m", FamilyParamValue::LengthM(0.305)),
+                    ],
+                ),
+            ]),
+        },
+        FamilyDefinition {
+            family_id: "struct-steel-brace".to_owned(),
+            name: "Structural Steel Hollow Brace".to_owned(),
+            category: FamilyCategory::Beam,
+            hosted: false,
+            parameter_specs: vec![
+                param_spec("width_m", true, FamilyParamValue::LengthM(0.150)),
+                param_spec("depth_m", true, FamilyParamValue::LengthM(0.150)),
+                param_spec("span_m", false, FamilyParamValue::LengthM(5.00)),
+                param_spec(
+                    "material",
+                    true,
+                    FamilyParamValue::Material("SteelS355".to_owned()),
+                ),
+            ],
+            types: BTreeMap::from([
+                make_type(
+                    "shs-150x10",
+                    "SHS 150x150x10 Brace",
+                    [
+                        ("width_m", FamilyParamValue::LengthM(0.150)),
+                        ("depth_m", FamilyParamValue::LengthM(0.150)),
+                    ],
+                ),
+                make_type(
+                    "shs-200x12",
+                    "SHS 200x200x12 Brace",
+                    [
+                        ("width_m", FamilyParamValue::LengthM(0.200)),
+                        ("depth_m", FamilyParamValue::LengthM(0.200)),
+                    ],
+                ),
+            ]),
+        },
+        box_family(
+            "struct-pad-footing",
+            "Isolated RC Pad Footing",
+            FamilyCategory::Foundation,
+            false,
+            "ConcreteC35",
+            [2.00, 2.00, 0.55],
+            [
+                ("2000x2000", "Pad Footing 2000x2000x550", [2.00, 2.00, 0.55]),
+                ("3000x3000", "Pad Footing 3000x3000x750", [3.00, 3.00, 0.75]),
+            ],
+        ),
+        box_family(
+            "struct-pile-cap",
+            "Reinforced Concrete Pile Cap",
+            FamilyCategory::Foundation,
+            false,
+            "ConcreteC40",
+            [2.40, 2.40, 0.90],
+            [
+                ("2-pile", "2-Pile Cap 2400x1200x800", [2.40, 1.20, 0.80]),
+                ("4-pile", "4-Pile Cap 2400x2400x1000", [2.40, 2.40, 1.00]),
+            ],
+        ),
+        // 49-54. MEP & Fire (6)
+        box_family(
+            "mep-ahu-unit",
+            "Modular Air Handling Unit (AHU)",
+            FamilyCategory::Equipment,
+            false,
+            "InsulatedGalvanizedSteel",
+            [3.20, 1.60, 1.80],
+            [
+                ("10000cfm", "AHU 10000 CFM", [3.20, 1.60, 1.80]),
+                ("20000cfm", "AHU 20000 CFM", [4.40, 2.10, 2.20]),
+            ],
+        ),
+        box_family(
+            "mep-chiller",
+            "Water-Cooled Centrifugal Chiller",
+            FamilyCategory::Equipment,
+            false,
+            "PaintedCarbonSteel",
+            [4.20, 1.90, 2.30],
+            [
+                ("300rt", "Chiller 300 RT", [3.80, 1.80, 2.10]),
+                ("600rt", "Chiller 600 RT", [4.80, 2.10, 2.50]),
+            ],
+        ),
+        box_family(
+            "mep-booster-pump",
+            "Duplex Domestic Water Booster Pump Set",
+            FamilyCategory::Equipment,
+            false,
+            "StainlessSteel316",
+            [1.40, 0.90, 1.35],
+            [
+                (
+                    "duplex-15ls",
+                    "Booster Pump Duplex 15 L/s",
+                    [1.40, 0.90, 1.35],
+                ),
+                (
+                    "triplex-30ls",
+                    "Booster Pump Triplex 30 L/s",
+                    [1.90, 1.10, 1.50],
+                ),
+            ],
+        ),
+        box_family(
+            "elec-mdb-panel",
+            "Main Distribution Board (MDB)",
+            FamilyCategory::Equipment,
+            false,
+            "PowderCoatedSteel",
+            [2.40, 0.80, 2.10],
+            [
+                ("1600a", "MDB Switchboard 1600A", [2.40, 0.80, 2.10]),
+                ("3200a", "MDB Switchboard 3200A", [3.60, 1.00, 2.20]),
+            ],
+        ),
+        box_family(
+            "elec-transformer",
+            "Cast-Resin Dry-Type Transformer",
+            FamilyCategory::Equipment,
+            false,
+            "EpoxyCastCopperSteel",
+            [1.90, 1.25, 2.05],
+            [
+                ("1000kva", "Dry Transformer 1000 kVA", [1.90, 1.25, 2.05]),
+                ("2000kva", "Dry Transformer 2000 kVA", [2.30, 1.45, 2.30]),
+            ],
+        ),
+        box_family(
+            "fire-hose-reel",
+            "Recessed Fire Hose Reel Cabinet",
+            FamilyCategory::FireProtection,
+            false,
+            "RedEnamelSteel",
+            [0.80, 0.30, 0.80],
+            [
+                ("30m-swing", "Fire Hose Reel 30m Swing", [0.80, 0.30, 0.80]),
+                (
+                    "30m-dual-ext",
+                    "Fire Hose Reel + Extinguisher",
+                    [0.85, 0.32, 1.60],
+                ),
+            ],
+        ),
     ]
+}
+
+fn box_family(
+    family_id: &str,
+    name: &str,
+    category: FamilyCategory,
+    hosted: bool,
+    material: &str,
+    defaults: [f64; 3],
+    types: [(&str, &str, [f64; 3]); 2],
+) -> FamilyDefinition {
+    let [w, d, h] = defaults;
+    let type_map = BTreeMap::from(types.map(|(tid, tname, [tw, td, th])| {
+        make_type(
+            tid,
+            tname,
+            [
+                ("width_m", FamilyParamValue::LengthM(tw)),
+                ("depth_m", FamilyParamValue::LengthM(td)),
+                ("height_m", FamilyParamValue::LengthM(th)),
+            ],
+        )
+    }));
+    FamilyDefinition {
+        family_id: family_id.to_owned(),
+        name: name.to_owned(),
+        category,
+        hosted,
+        parameter_specs: vec![
+            param_spec("width_m", true, FamilyParamValue::LengthM(w)),
+            param_spec("depth_m", true, FamilyParamValue::LengthM(d)),
+            param_spec("height_m", true, FamilyParamValue::LengthM(h)),
+            param_spec(
+                "material",
+                true,
+                FamilyParamValue::Material(material.to_owned()),
+            ),
+        ],
+        types: type_map,
+    }
 }
 
 #[cfg(test)]
@@ -1796,7 +2662,7 @@ mod tests {
     #[test]
     fn starter_library_contains_12_valid_families() -> Result<(), PigError> {
         let catalog = FamilyCatalog::with_starter_library();
-        assert_eq!(catalog.families().len(), 12);
+        assert!(catalog.families().len() >= 12);
 
         let expected_ids = [
             "wall-ext-rc",
@@ -2285,6 +3151,126 @@ mod tests {
         assert!(prop.updated_nodes.contains(&door.node_id));
         assert!(prop.updated_nodes.contains(&cloned_door_id));
         assert!(prop.updated_nodes.contains(&l2_door_id));
+        Ok(())
+    }
+
+    #[test]
+    fn starter_library_contains_54_families_and_searches_cleanly() -> Result<(), PigError> {
+        let mut catalog = FamilyCatalog::with_starter_library();
+        assert_eq!(catalog.families().len(), 54);
+
+        let all_defs: Vec<(String, String, bool)> = catalog
+            .families()
+            .values()
+            .map(|def| {
+                def.validate()?;
+                assert!(
+                    def.types.len() >= 2,
+                    "family '{}' must have at least 2 types",
+                    def.family_id
+                );
+                assert!(!def.category.as_str().is_empty());
+                assert!(!def.category.display_label().is_empty());
+                let first_type_id =
+                    def.types.keys().next().cloned().ok_or_else(|| {
+                        PigError::InvalidParameter("missing family type".to_owned())
+                    })?;
+                Ok((def.family_id.clone(), first_type_id, def.hosted))
+            })
+            .collect::<Result<Vec<_>, PigError>>()?;
+
+        let mut bus = CommandBus::new();
+        let actor = ActorId::new("catalog-test");
+        let level_id = NodeId(9000);
+        insert_level(&mut bus, level_id, "Level 01", 0.0, &actor, 1)?;
+
+        let (_, host_wall) = catalog.place_instance(
+            &mut bus,
+            PlaceInstanceSpec {
+                node_id: None,
+                name: Some("Host-Wall".to_owned()),
+                family_id: "wall-ext-rc".to_owned(),
+                type_id: "200mm".to_owned(),
+                host_node_id: None,
+                level_id: Some(level_id),
+                origin: [0.0, 0.0, 0.0],
+                rotation_rad: 0.0,
+                flipped: false,
+                instance_overrides: BTreeMap::new(),
+            },
+            actor.clone(),
+            2,
+        )?;
+
+        let spotlight = [
+            "roof-gable-pitched",
+            "stair-straight-rc",
+            "furn-plaza-bench",
+            "site-broadleaf-tree",
+            "struct-pad-footing",
+        ];
+        let mut placed_ids = Vec::with_capacity(all_defs.len());
+        for (idx, (family_id, type_id, hosted)) in all_defs.iter().enumerate() {
+            let (_, inst) = catalog.place_instance(
+                &mut bus,
+                PlaceInstanceSpec {
+                    node_id: None,
+                    name: None,
+                    family_id: family_id.clone(),
+                    type_id: type_id.clone(),
+                    host_node_id: if *hosted {
+                        Some(host_wall.node_id)
+                    } else {
+                        None
+                    },
+                    level_id: Some(level_id),
+                    origin: [(idx as f64) * 3.0, 0.0, 0.0],
+                    rotation_rad: 0.0,
+                    flipped: false,
+                    instance_overrides: BTreeMap::new(),
+                },
+                actor.clone(),
+                10 + (idx as u64),
+            )?;
+            assert!(bus.graph().get(inst.node_id).is_some());
+            placed_ids.push(inst.family_id);
+        }
+        assert_eq!(placed_ids.len(), 54);
+        for required in spotlight {
+            assert!(
+                placed_ids.iter().any(|id| id == required),
+                "missing spotlight family '{required}'"
+            );
+        }
+
+        // Empty search returns all 54 sorted deterministically by (category, name).
+        let all_sorted = catalog.search("", None);
+        assert_eq!(all_sorted.len(), 54);
+        for pair in all_sorted.windows(2) {
+            assert!(
+                (pair[0].category, pair[0].name.as_str())
+                    <= (pair[1].category, pair[1].name.as_str())
+            );
+        }
+
+        // Case-insensitive match by name, family_id, category.as_str(), and type name.
+        let benches = catalog.search("BENCH", Some(FamilyCategory::Furniture));
+        assert_eq!(benches.len(), 2);
+        assert!(benches.iter().any(|d| d.family_id == "furn-plaza-bench"));
+        assert!(benches.iter().any(|d| d.family_id == "furn-timber-bench"));
+
+        let site_all = catalog.search("site_landscape", None);
+        assert_eq!(site_all.len(), 8);
+
+        let by_type_name = catalog.search("2000 kVA", Some(FamilyCategory::Equipment));
+        assert_eq!(by_type_name.len(), 1);
+        assert_eq!(by_type_name[0].family_id, "elec-transformer");
+
+        let by_id = catalog.search("fire-hose-reel", None);
+        assert_eq!(by_id.len(), 1);
+        assert_eq!(by_id[0].category, FamilyCategory::FireProtection);
+
+        assert!(catalog.search("nonexistent-xyz-999", None).is_empty());
         Ok(())
     }
 }

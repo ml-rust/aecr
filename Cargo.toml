@@ -95,6 +95,11 @@ name = "tower_scale"
 harness = false
 test = false
 
+[[bench]]
+name = "arch_brep"
+harness = false
+test = false
+
 [features]
 default = ["rayon"]
 rayon = ["aecr-pig/rayon", "cadr/rayon", "ifcr/rayon"]
