@@ -134,7 +134,7 @@ pub struct VerificationRecord {
 }
 
 /// Stateful 3-tier verification tracker enforcing stale invalidation and CDE promotion gates.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerificationPipeline {
     records: BTreeMap<CheckKind, VerificationRecord>,
     watched_nodes: BTreeMap<CheckKind, BTreeSet<NodeId>>,

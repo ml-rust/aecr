@@ -53,6 +53,18 @@ pub enum SyncError {
     #[error("invalid administrative workset action: {0}")]
     InvalidAdminAction(String),
 
+    /// Project room identifier already exists on the synchronization server.
+    #[error("project room '{0}' already exists")]
+    RoomAlreadyExists(String),
+
+    /// Requested project room identifier does not exist on the synchronization server.
+    #[error("project room '{0}' not found")]
+    RoomNotFound(String),
+
+    /// Persistent `redb` synchronization store or serialization error.
+    #[error("sync store error: {0}")]
+    Storage(String),
+
     /// Delta base root hash does not match any active revision in local Command Bus history.
     #[error("unknown base root hash {0}")]
     UnknownBaseHash(ContentHash),
@@ -118,6 +130,15 @@ mod tests {
 
         let bad_admin = SyncError::InvalidAdminAction("reason required".to_owned());
         assert!(bad_admin.to_string().contains("reason required"));
+
+        let dup_room = SyncError::RoomAlreadyExists("PRJ-1".to_owned());
+        assert!(dup_room.to_string().contains("PRJ-1"));
+
+        let missing_room = SyncError::RoomNotFound("PRJ-2".to_owned());
+        assert!(missing_room.to_string().contains("PRJ-2"));
+
+        let store_err = SyncError::Storage("disk i/o".to_owned());
+        assert!(store_err.to_string().contains("disk i/o"));
 
         let unknown = SyncError::UnknownBaseHash(ContentHash::ZERO);
         assert!(unknown.to_string().contains(&ContentHash::ZERO.to_hex()));

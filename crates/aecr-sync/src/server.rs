@@ -2,12 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, RwLock as StdRwLock};
 
-use aecr_pig::{ActorId, CommandBus, ContentHash, NodeId, PigSnapshot, RevisionId};
+use aecr_pig::{CommandBus, ContentHash, NodeId, PigGraph, PigSnapshot};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
+use axum::extract::{FromRequestParts, Path as AxumPath, Query, State};
 use axum::http::StatusCode;
+use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -15,37 +17,32 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{RwLock, broadcast};
 
-use crate::delta::{
-    DeltaEnvelope, SyncApplyOutcome, apply_delta, collect_affected_nodes, export_delta,
-};
+use crate::delta::{apply_delta, collect_affected_nodes, export_delta};
 use crate::error::SyncError;
-use crate::iso19650::{CdeState, ContainerMetadata};
-use crate::workset::{BorrowLease, WorksetRegistry};
+use crate::gate::{archive_container, promote_to_published, promote_to_shared};
+use crate::iso19650::{
+    CdeState, ContainerId, ContainerMetadata, SuitabilityCode, TransitionRecord,
+};
+pub use crate::protocol::{
+    AcquireWorksetRequest, AcquireWorksetResponse, CreateProjectRequest, CreateRoomRequest,
+    ForceRelinquishRequest, ForceRelinquishResponse, GrantBorrowRequest, GrantBorrowResponse,
+    HealthResponse, ListProjectsResponse, ProjectSummary, PromoteContainerRequest,
+    PromoteContainerResponse, PushDeltaRequest, PushDeltaResponse, ReleaseWorksetRequest,
+    ReleaseWorksetResponse, RequestBorrowResponse, RoomStateResponse, ServerHealthResponse,
+    SyncEvent,
+};
+pub use crate::room::SyncRoomState;
+#[cfg(feature = "store")]
+use crate::store::SyncServerStore;
+use crate::workset::{BorrowRequest, WorksetRegistry};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 
-/// Authoritative room state managed by the collaborative synchronization server.
+#[cfg(feature = "store")]
 #[derive(Debug, Clone)]
-pub struct SyncRoomState {
-    /// Authoritative Command Bus owning the Parametric Intent Graph and transaction history.
-    pub bus: CommandBus,
-    /// Exclusive single-writer element borrow lease registry.
-    pub worksets: WorksetRegistry,
-    /// ISO 19650 Common Data Environment metadata for this container.
-    pub metadata: ContainerMetadata,
-}
-
-impl SyncRoomState {
-    /// Creates a new [`SyncRoomState`] synchronized with `bus` and `metadata`.
-    pub fn new(bus: CommandBus, mut metadata: ContainerMetadata) -> Self {
-        metadata.graph_revision = bus.graph().revision();
-        metadata.root_hash = bus.graph().root_hash();
-        Self {
-            bus,
-            worksets: WorksetRegistry::new(),
-            metadata,
-        }
-    }
+struct RoomPersistence {
+    project_id: String,
+    store: Arc<SyncServerStore>,
 }
 
 /// Shared server state holding the synchronized room and live event broadcast channel.
@@ -53,6 +50,8 @@ impl SyncRoomState {
 pub struct SyncServerState {
     room: Arc<RwLock<SyncRoomState>>,
     events: broadcast::Sender<SyncEvent>,
+    #[cfg(feature = "store")]
+    persistence: Option<RoomPersistence>,
 }
 
 impl SyncServerState {
@@ -67,6 +66,22 @@ impl SyncServerState {
         Self {
             room: Arc::new(RwLock::new(room)),
             events,
+            #[cfg(feature = "store")]
+            persistence: None,
+        }
+    }
+
+    #[cfg(feature = "store")]
+    fn with_persistence(
+        room: SyncRoomState,
+        project_id: String,
+        store: Arc<SyncServerStore>,
+    ) -> Self {
+        let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        Self {
+            room: Arc::new(RwLock::new(room)),
+            events,
+            persistence: Some(RoomPersistence { project_id, store }),
         }
     }
 
@@ -80,132 +95,153 @@ impl SyncServerState {
     pub fn subscribe(&self) -> broadcast::Receiver<SyncEvent> {
         self.events.subscribe()
     }
+
+    #[cfg(feature = "store")]
+    const fn has_persistence(&self) -> bool {
+        self.persistence.is_some()
+    }
+
+    #[cfg(not(feature = "store"))]
+    const fn has_persistence(&self) -> bool {
+        false
+    }
+
+    fn persist_worksets(&self, worksets: &WorksetRegistry) -> Result<(), SyncError> {
+        #[cfg(feature = "store")]
+        if let Some(p) = &self.persistence {
+            p.store.save_worksets(&p.project_id, worksets)?;
+        }
+        #[cfg(not(feature = "store"))]
+        let _ = worksets;
+        Ok(())
+    }
+
+    fn persist_metadata(&self, metadata: &ContainerMetadata) -> Result<(), SyncError> {
+        #[cfg(feature = "store")]
+        if let Some(p) = &self.persistence {
+            p.store.save_metadata(&p.project_id, metadata)?;
+        }
+        #[cfg(not(feature = "store"))]
+        let _ = metadata;
+        Ok(())
+    }
+
+    fn persist_bus_and_metadata(
+        &self,
+        bus: &CommandBus,
+        metadata: &ContainerMetadata,
+    ) -> Result<(), SyncError> {
+        #[cfg(feature = "store")]
+        if let Some(p) = &self.persistence {
+            p.store
+                .save_bus_and_metadata(&p.project_id, bus, metadata)?;
+        }
+        #[cfg(not(feature = "store"))]
+        let _ = (bus, metadata);
+        Ok(())
+    }
 }
 
-/// Live WebSocket synchronization event streamed from the server to connected clients.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum SyncEvent {
-    /// Initial handshake snapshot emitted immediately when a WebSocket client connects.
-    Welcome {
-        /// Current authoritative PIG graph revision.
-        revision: RevisionId,
-        /// Current authoritative PIG Merkle root hash encoded as 64-hex.
-        root_hash: String,
-        /// Current ISO 19650 container lifecycle state.
-        cde_state: CdeState,
-    },
-    /// Broadcast emitted when an actor acquires exclusive borrow leases on one or more nodes.
-    WorksetAcquired {
-        /// Actor that acquired the borrow leases.
-        actor: ActorId,
-        /// Node identifiers locked for exclusive editing.
-        nodes: Vec<NodeId>,
-        /// UTC acquisition timestamp in nanoseconds.
-        timestamp_utc_ns: u64,
-    },
-    /// Broadcast emitted when an actor releases borrow leases.
-    WorksetReleased {
-        /// Actor that released the borrow leases.
-        actor: ActorId,
-        /// Node identifiers whose borrow leases were released.
-        nodes: Vec<NodeId>,
-    },
-    /// Broadcast emitted when a pushed delta envelope is applied onto the authoritative room.
-    DeltaApplied {
-        /// Actor that pushed the delta envelope.
-        actor: ActorId,
-        /// Authoritative PIG graph revision after delta application.
-        revision: RevisionId,
-        /// Authoritative PIG Merkle root hash encoded as 64-hex after delta application.
-        root_hash: String,
-        /// Merge or fast-forward outcome returned by [`apply_delta`].
-        outcome: SyncApplyOutcome,
-    },
+/// Multi-project synchronization server supporting in-memory and `redb`-backed durable rooms.
+#[derive(Debug, Clone, Default)]
+pub struct SyncServer {
+    rooms: Arc<StdRwLock<BTreeMap<String, SyncServerState>>>,
+    #[cfg(feature = "store")]
+    store: Option<Arc<SyncServerStore>>,
 }
 
-/// Response returned by `GET /health`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HealthResponse {
-    /// Health status string (`"ok"`).
-    pub status: String,
-    /// Current PIG graph revision counter.
-    pub revision: RevisionId,
-    /// Current PIG Merkle root hash encoded as 64-character lowercase hex.
-    pub root_hash: String,
-    /// Current ISO 19650 container lifecycle state.
-    pub cde_state: CdeState,
-}
+impl SyncServer {
+    /// Creates an empty in-memory [`SyncServer`] for fast ephemeral testing.
+    pub fn new() -> Self {
+        Self::default()
+    }
 
-/// Response returned by `GET /state`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RoomStateResponse {
-    /// ISO 19650 container metadata.
-    pub metadata: ContainerMetadata,
-    /// Complete deterministic PIG graph snapshot.
-    pub snapshot: PigSnapshot,
-    /// Active exclusive borrow leases keyed by [`NodeId`].
-    pub leases: BTreeMap<NodeId, BorrowLease>,
-}
+    /// Opens or initializes a durable `redb`-backed [`SyncServer`] at `path`, restoring all
+    /// persisted rooms, commits, workset borrow leases, borrow requests, and CDE metadata.
+    #[cfg(feature = "store")]
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, SyncError> {
+        let store = Arc::new(SyncServerStore::open(path)?);
+        let persisted_rooms = store.load_all_rooms()?;
+        let mut loaded = BTreeMap::new();
+        for (project_id, room) in persisted_rooms {
+            let state =
+                SyncServerState::with_persistence(room, project_id.clone(), Arc::clone(&store));
+            loaded.insert(project_id, state);
+        }
+        Ok(Self {
+            rooms: Arc::new(StdRwLock::new(loaded)),
+            store: Some(store),
+        })
+    }
 
-/// Request payload for `POST /worksets/acquire`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AcquireWorksetRequest {
-    /// Actor requesting exclusive edit leases.
-    pub actor: ActorId,
-    /// Raw `u64` node identifiers to lock exclusively.
-    pub nodes: Vec<u64>,
-    /// UTC acquisition timestamp in nanoseconds.
-    pub timestamp_utc_ns: u64,
-}
+    /// Creates and registers a new project room under `project_id`, persisting it if backed by
+    /// `SyncServerStore`.
+    pub fn create_room(
+        &self,
+        project_id: impl Into<String>,
+        bus: CommandBus,
+        metadata: ContainerMetadata,
+    ) -> Result<SyncServerState, SyncError> {
+        let project_id = normalize_project_id(&project_id.into())?;
+        metadata.id.validate()?;
 
-/// Response returned by `POST /worksets/acquire`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AcquireWorksetResponse {
-    /// Actor holding the acquired borrow leases.
-    pub actor: ActorId,
-    /// Acquired node identifiers.
-    pub nodes: Vec<NodeId>,
-    /// UTC acquisition timestamp in nanoseconds.
-    pub timestamp_utc_ns: u64,
-}
+        let mut guard = self
+            .rooms
+            .write()
+            .map_err(|_| SyncError::Storage("sync server room lock poisoned".to_owned()))?;
+        if guard.contains_key(&project_id) {
+            return Err(SyncError::RoomAlreadyExists(project_id));
+        }
 
-/// Request payload for `POST /worksets/release`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReleaseWorksetRequest {
-    /// Actor releasing exclusive borrow leases.
-    pub actor: ActorId,
-    /// Specific node identifiers to release, or `None` to release every lease held by `actor`.
-    pub nodes: Option<Vec<u64>>,
-}
+        let room = SyncRoomState::new(bus, metadata);
+        #[cfg(feature = "store")]
+        let state = if let Some(store) = &self.store {
+            store.save_room(&project_id, &room)?;
+            SyncServerState::with_persistence(room, project_id.clone(), Arc::clone(store))
+        } else {
+            SyncServerState::from_room(room)
+        };
+        #[cfg(not(feature = "store"))]
+        let state = SyncServerState::from_room(room);
 
-/// Response returned by `POST /worksets/release`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReleaseWorksetResponse {
-    /// Actor whose leases were released.
-    pub actor: ActorId,
-    /// Node identifiers released by this operation.
-    pub released: Vec<NodeId>,
-}
+        guard.insert(project_id, state.clone());
+        Ok(state)
+    }
 
-/// Request payload for `POST /delta/push`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PushDeltaRequest {
-    /// Actor pushing the delta envelope.
-    pub actor: ActorId,
-    /// Merkle-DAG delta envelope to validate and apply.
-    pub envelope: DeltaEnvelope,
-}
+    /// Returns the [`SyncServerState`] handle for `project_id`, or `None` if absent.
+    pub fn room(&self, project_id: &str) -> Result<Option<SyncServerState>, SyncError> {
+        let guard = self
+            .rooms
+            .read()
+            .map_err(|_| SyncError::Storage("sync server room lock poisoned".to_owned()))?;
+        Ok(guard.get(project_id).cloned())
+    }
 
-/// Response returned by `POST /delta/push`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PushDeltaResponse {
-    /// Outcome produced by [`apply_delta`].
-    pub outcome: SyncApplyOutcome,
-    /// Server PIG graph revision after applying the delta.
-    pub revision: RevisionId,
-    /// Server PIG Merkle root hash encoded as 64-character lowercase hex.
-    pub root_hash: String,
+    /// Lists all active project room identifiers sorted lexicographically.
+    pub fn list_rooms(&self) -> Result<Vec<String>, SyncError> {
+        let guard = self
+            .rooms
+            .read()
+            .map_err(|_| SyncError::Storage("sync server room lock poisoned".to_owned()))?;
+        Ok(guard.keys().cloned().collect())
+    }
+
+    /// Builds the multi-project Axum [`Router`] exposing `/v1/projects/{id}/...` endpoints.
+    pub fn router(&self) -> Router {
+        server_router(self.clone())
+    }
+
+    /// Serves this multi-project [`SyncServer`] on an already-bound [`TcpListener`] until
+    /// `shutdown`.
+    pub async fn serve_bound(
+        &self,
+        listener: TcpListener,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), std::io::Error> {
+        axum::serve(listener, self.router())
+            .with_graceful_shutdown(shutdown)
+            .await
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -218,17 +254,81 @@ struct ErrorBody {
     error: String,
 }
 
+struct ResolvedRoom(SyncServerState);
+
+impl FromRequestParts<SyncServerState> for ResolvedRoom {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &SyncServerState,
+    ) -> Result<Self, Self::Rejection> {
+        let params = AxumPath::<Vec<(String, String)>>::from_request_parts(parts, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        if let Some((_, id)) = params.iter().find(|(k, _)| k == "id") {
+            let room = single_room_if_matches(state, id)
+                .await
+                .map_err(sync_error_response)?;
+            Ok(Self(room))
+        } else {
+            Ok(Self(state.clone()))
+        }
+    }
+}
+
+impl FromRequestParts<SyncServer> for ResolvedRoom {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        server: &SyncServer,
+    ) -> Result<Self, Self::Rejection> {
+        let AxumPath(id) = AxumPath::<String>::from_request_parts(parts, server)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let room = project_room(server, &id).map_err(sync_error_response)?;
+        Ok(Self(room))
+    }
+}
+
+fn room_routes<S>() -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+    ResolvedRoom: FromRequestParts<S>,
+{
+    Router::new()
+        .route("/health", get(room_health_ep))
+        .route("/state", get(room_state_ep))
+        .route("/worksets/acquire", post(room_acquire_ep))
+        .route("/worksets/release", post(room_release_ep))
+        .route("/worksets/request-borrow", post(room_request_borrow_ep))
+        .route("/worksets/grant-borrow", post(room_grant_borrow_ep))
+        .route("/worksets/force-relinquish", post(room_force_relinquish_ep))
+        .route("/containers/promote", post(room_promote_ep))
+        .route("/delta", get(room_get_delta_ep))
+        .route("/delta/push", post(room_push_delta_ep))
+        .route("/ws", get(room_ws_ep))
+}
+
 /// Builds the Axum HTTP/WebSocket [`Router`] for collaborative workset and delta sync.
 pub fn router(state: SyncServerState) -> Router {
-    Router::new()
-        .route("/health", get(health_handler))
-        .route("/state", get(state_handler))
-        .route("/worksets/acquire", post(acquire_worksets_handler))
-        .route("/worksets/release", post(release_worksets_handler))
-        .route("/delta", get(get_delta_handler))
-        .route("/delta/push", post(push_delta_handler))
-        .route("/ws", get(ws_handler))
+    room_routes::<SyncServerState>()
+        .nest("/v1/projects/{id}", room_routes::<SyncServerState>())
         .with_state(state)
+}
+
+/// Builds the Axum HTTP/WebSocket [`Router`] for a multi-project [`SyncServer`].
+pub fn server_router(server: SyncServer) -> Router {
+    Router::new()
+        .route("/health", get(server_health_handler))
+        .route(
+            "/v1/projects",
+            get(list_projects_handler).post(create_project_handler),
+        )
+        .route("/v1/projects/{id}", post(create_project_with_id_handler))
+        .nest("/v1/projects/{id}", room_routes::<SyncServer>())
+        .with_state(server)
 }
 
 /// Serves the synchronization [`Router`] on an already-bound [`TcpListener`] until `shutdown`.
@@ -243,7 +343,139 @@ pub async fn serve_bound(
         .await
 }
 
-async fn health_handler(State(state): State<SyncServerState>) -> Json<HealthResponse> {
+async fn server_health_handler(State(server): State<SyncServer>) -> Response {
+    match server.list_rooms() {
+        Ok(rooms) => (
+            StatusCode::OK,
+            Json(ServerHealthResponse {
+                status: "ok".to_owned(),
+                project_count: rooms.len(),
+            }),
+        )
+            .into_response(),
+        Err(err) => sync_error_response(err),
+    }
+}
+
+async fn list_projects_handler(State(server): State<SyncServer>) -> Response {
+    let ids = match server.list_rooms() {
+        Ok(ids) => ids,
+        Err(err) => return sync_error_response(err),
+    };
+    let mut projects = Vec::with_capacity(ids.len());
+    for project_id in ids {
+        if let Ok(Some(state)) = server.room(&project_id) {
+            let room = state.room.read().await;
+            projects.push(ProjectSummary {
+                project_id,
+                metadata: room.metadata.clone(),
+            });
+        }
+    }
+    (StatusCode::OK, Json(ListProjectsResponse { projects })).into_response()
+}
+
+async fn create_project_handler(
+    State(server): State<SyncServer>,
+    Json(req): Json<CreateProjectRequest>,
+) -> Response {
+    let project_id = req
+        .project_id
+        .unwrap_or_else(|| req.container_id.canonical_code());
+    create_room_response(
+        &server,
+        project_id,
+        req.container_id,
+        req.revision,
+        req.snapshot,
+    )
+    .await
+}
+
+async fn create_project_with_id_handler(
+    State(server): State<SyncServer>,
+    AxumPath(project_id): AxumPath<String>,
+    Json(req): Json<CreateRoomRequest>,
+) -> Response {
+    create_room_response(
+        &server,
+        project_id,
+        req.container_id,
+        req.revision,
+        req.snapshot,
+    )
+    .await
+}
+
+async fn create_room_response(
+    server: &SyncServer,
+    project_id: String,
+    container_id: ContainerId,
+    revision: Option<String>,
+    snapshot: Option<PigSnapshot>,
+) -> Response {
+    if let Err(err) = container_id.validate() {
+        return sync_error_response(err);
+    }
+    let bus = match snapshot {
+        Some(snap) => match PigGraph::from_snapshot(snap) {
+            Ok(graph) => CommandBus::with_graph(graph),
+            Err(err) => return sync_error_response(SyncError::Pig(err)),
+        },
+        None => CommandBus::new(),
+    };
+    let rev_str = revision.unwrap_or_else(|| "P01.01".to_owned());
+    if rev_str.trim().is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "revision must not be empty");
+    }
+    let meta = ContainerMetadata::new_wip(
+        container_id,
+        rev_str,
+        bus.graph().revision(),
+        bus.graph().root_hash(),
+    );
+    let clean_id = match normalize_project_id(&project_id) {
+        Ok(id) => id,
+        Err(err) => return sync_error_response(err),
+    };
+    match server.create_room(clean_id.clone(), bus, meta) {
+        Ok(state) => {
+            let room = state.room.read().await;
+            (
+                StatusCode::CREATED,
+                Json(ProjectSummary {
+                    project_id: clean_id,
+                    metadata: room.metadata.clone(),
+                }),
+            )
+                .into_response()
+        }
+        Err(err) => sync_error_response(err),
+    }
+}
+
+async fn single_room_if_matches(
+    state: &SyncServerState,
+    id: &str,
+) -> Result<SyncServerState, SyncError> {
+    let matches = {
+        let room = state.room.read().await;
+        id == "default" || id == room.metadata.id.canonical_code()
+    };
+    if matches {
+        Ok(state.clone())
+    } else {
+        Err(SyncError::RoomNotFound(id.to_owned()))
+    }
+}
+
+fn project_room(server: &SyncServer, id: &str) -> Result<SyncServerState, SyncError> {
+    server
+        .room(id)?
+        .ok_or_else(|| SyncError::RoomNotFound(id.to_owned()))
+}
+
+async fn room_health_ep(ResolvedRoom(state): ResolvedRoom) -> Json<HealthResponse> {
     let room = state.room.read().await;
     Json(HealthResponse {
         status: "ok".to_owned(),
@@ -253,17 +485,18 @@ async fn health_handler(State(state): State<SyncServerState>) -> Json<HealthResp
     })
 }
 
-async fn state_handler(State(state): State<SyncServerState>) -> Json<RoomStateResponse> {
+async fn room_state_ep(ResolvedRoom(state): ResolvedRoom) -> Json<RoomStateResponse> {
     let room = state.room.read().await;
     Json(RoomStateResponse {
         metadata: room.metadata.clone(),
         snapshot: room.bus.snapshot(),
         leases: room.worksets.leases().clone(),
+        pending_requests: room.worksets.pending_requests().to_vec(),
     })
 }
 
-async fn acquire_worksets_handler(
-    State(state): State<SyncServerState>,
+async fn room_acquire_ep(
+    ResolvedRoom(state): ResolvedRoom,
     Json(req): Json<AcquireWorksetRequest>,
 ) -> Response {
     if req.actor.as_str().trim().is_empty() {
@@ -276,12 +509,14 @@ async fn acquire_worksets_handler(
         if room.metadata.is_immutable() {
             return sync_error_response(SyncError::ContainerLocked(room.metadata.state));
         }
-        if let Err(err) = room
-            .worksets
-            .acquire_batch(&node_ids, &req.actor, req.timestamp_utc_ns)
-        {
+        let mut next_worksets = room.worksets.clone();
+        if let Err(err) = next_worksets.acquire_batch(&node_ids, &req.actor, req.timestamp_utc_ns) {
             return sync_error_response(err);
         }
+        if let Err(err) = state.persist_worksets(&next_worksets) {
+            return sync_error_response(err);
+        }
+        room.worksets = next_worksets;
     }
 
     let _ = state.events.send(SyncEvent::WorksetAcquired {
@@ -301,8 +536,8 @@ async fn acquire_worksets_handler(
         .into_response()
 }
 
-async fn release_worksets_handler(
-    State(state): State<SyncServerState>,
+async fn room_release_ep(
+    ResolvedRoom(state): ResolvedRoom,
     Json(req): Json<ReleaseWorksetRequest>,
 ) -> Response {
     if req.actor.as_str().trim().is_empty() {
@@ -311,25 +546,31 @@ async fn release_worksets_handler(
 
     let released = {
         let mut room = state.room.write().await;
-        match req.nodes {
+        let mut next_worksets = room.worksets.clone();
+        let released = match req.nodes {
             Some(raw_nodes) => {
                 let unique: BTreeSet<NodeId> = raw_nodes.into_iter().map(NodeId).collect();
                 let node_ids: Vec<NodeId> = unique.into_iter().collect();
-                if let Err(err) = room.worksets.check_editable(&node_ids, &req.actor) {
+                if let Err(err) = next_worksets.check_editable(&node_ids, &req.actor) {
                     return sync_error_response(err);
                 }
                 let mut released = Vec::new();
                 for node in node_ids {
-                    if room.worksets.owner_of(node) == Some(&req.actor)
-                        && room.worksets.release(node, &req.actor).is_ok()
+                    if next_worksets.owner_of(node) == Some(&req.actor)
+                        && next_worksets.release(node, &req.actor).is_ok()
                     {
                         released.push(node);
                     }
                 }
                 released
             }
-            None => room.worksets.release_all_for(&req.actor),
+            None => next_worksets.release_all_for(&req.actor),
+        };
+        if let Err(err) = state.persist_worksets(&next_worksets) {
+            return sync_error_response(err);
         }
+        room.worksets = next_worksets;
+        released
     };
 
     let _ = state.events.send(SyncEvent::WorksetReleased {
@@ -347,8 +588,261 @@ async fn release_worksets_handler(
         .into_response()
 }
 
-async fn get_delta_handler(
-    State(state): State<SyncServerState>,
+async fn room_request_borrow_ep(
+    ResolvedRoom(state): ResolvedRoom,
+    Json(req): Json<BorrowRequest>,
+) -> Response {
+    if req.requester.as_str().trim().is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "requester must not be empty");
+    }
+
+    let (saved_req, pending_requests) = {
+        let mut room = state.room.write().await;
+        if room.metadata.is_immutable() {
+            return sync_error_response(SyncError::ContainerLocked(room.metadata.state));
+        }
+        let mut next_worksets = room.worksets.clone();
+        let saved = match next_worksets.request_borrow(
+            req.requester,
+            req.node_id,
+            req.requested_at_ms,
+            req.reason,
+        ) {
+            Ok(saved) => saved,
+            Err(err) => return sync_error_response(err),
+        };
+        if let Err(err) = state.persist_worksets(&next_worksets) {
+            return sync_error_response(err);
+        }
+        let pending = next_worksets.pending_requests().to_vec();
+        room.worksets = next_worksets;
+        (saved, pending)
+    };
+
+    let _ = state.events.send(SyncEvent::BorrowRequested {
+        requester: saved_req.requester.clone(),
+        node_id: saved_req.node_id,
+        requested_at_ms: saved_req.requested_at_ms,
+        reason: saved_req.reason.clone(),
+    });
+
+    (
+        StatusCode::OK,
+        Json(RequestBorrowResponse {
+            request: saved_req,
+            pending_requests,
+        }),
+    )
+        .into_response()
+}
+
+async fn room_grant_borrow_ep(
+    ResolvedRoom(state): ResolvedRoom,
+    Json(req): Json<GrantBorrowRequest>,
+) -> Response {
+    if req.granter.as_str().trim().is_empty() || req.requester.as_str().trim().is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "granter and requester must not be empty",
+        );
+    }
+
+    let lease = {
+        let mut room = state.room.write().await;
+        if room.metadata.is_immutable() {
+            return sync_error_response(SyncError::ContainerLocked(room.metadata.state));
+        }
+        let mut next_worksets = room.worksets.clone();
+        let lease = match next_worksets.grant_request(
+            &req.granter,
+            &req.requester,
+            req.node_id,
+            req.timestamp_utc_ns,
+        ) {
+            Ok(lease) => lease,
+            Err(err) => return sync_error_response(err),
+        };
+        if let Err(err) = state.persist_worksets(&next_worksets) {
+            return sync_error_response(err);
+        }
+        room.worksets = next_worksets;
+        lease
+    };
+
+    let _ = state.events.send(SyncEvent::BorrowGranted {
+        granter: req.granter,
+        requester: req.requester,
+        node_id: req.node_id,
+        timestamp_utc_ns: req.timestamp_utc_ns,
+    });
+
+    (
+        StatusCode::OK,
+        Json(GrantBorrowResponse {
+            node_id: req.node_id,
+            lease,
+        }),
+    )
+        .into_response()
+}
+
+async fn room_force_relinquish_ep(
+    ResolvedRoom(state): ResolvedRoom,
+    Json(req): Json<ForceRelinquishRequest>,
+) -> Response {
+    let evicted = {
+        let mut room = state.room.write().await;
+        let mut next_worksets = room.worksets.clone();
+        let evicted =
+            match next_worksets.admin_force_relinquish(&req.admin, req.node_id, &req.reason) {
+                Ok(evicted) => evicted,
+                Err(err) => return sync_error_response(err),
+            };
+        if let Err(err) = state.persist_worksets(&next_worksets) {
+            return sync_error_response(err);
+        }
+        room.worksets = next_worksets;
+        evicted
+    };
+
+    let _ = state.events.send(SyncEvent::WorksetForceRelinquished {
+        admin: req.admin.clone(),
+        node_id: req.node_id,
+        previous_owner: evicted.as_ref().map(|l| l.owner.clone()),
+        reason: req.reason,
+    });
+
+    (
+        StatusCode::OK,
+        Json(ForceRelinquishResponse {
+            admin: req.admin,
+            node_id: req.node_id,
+            evicted,
+        }),
+    )
+        .into_response()
+}
+
+async fn room_promote_ep(
+    ResolvedRoom(state): ResolvedRoom,
+    Json(req): Json<PromoteContainerRequest>,
+) -> Response {
+    if req.actor.as_str().trim().is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "actor must not be empty");
+    }
+
+    let (transition, updated_meta) = {
+        let mut room = state.room.write().await;
+        let mut next_meta = room.metadata.clone();
+        let current_revision = room.bus.graph().revision();
+        let root_hash = room.bus.graph().root_hash();
+
+        let transition = match req.target_state {
+            CdeState::Shared => {
+                let pipeline = req.pipeline.unwrap_or_default();
+                match promote_to_shared(
+                    &mut next_meta,
+                    &pipeline,
+                    current_revision,
+                    req.orphaned_anchors,
+                    root_hash,
+                    req.actor.clone(),
+                    req.suitability,
+                    req.timestamp_utc_ns,
+                    req.note,
+                ) {
+                    Ok(tx) => tx,
+                    Err(err) => return sync_error_response(err),
+                }
+            }
+            CdeState::Published => {
+                let rev = req.published_revision.unwrap_or_default();
+                match promote_to_published(
+                    &mut next_meta,
+                    req.actor.clone(),
+                    req.suitability,
+                    rev,
+                    req.timestamp_utc_ns,
+                    req.note,
+                ) {
+                    Ok(tx) => tx,
+                    Err(err) => return sync_error_response(err),
+                }
+            }
+            CdeState::Archived => {
+                if req.suitability != SuitabilityCode::Cr {
+                    return sync_error_response(SyncError::InvalidTransition {
+                        from: next_meta.state,
+                        to: CdeState::Archived,
+                        suitability: req.suitability,
+                    });
+                }
+                match archive_container(
+                    &mut next_meta,
+                    req.actor.clone(),
+                    req.timestamp_utc_ns,
+                    req.note,
+                ) {
+                    Ok(tx) => tx,
+                    Err(err) => return sync_error_response(err),
+                }
+            }
+            CdeState::WorkInProgress => {
+                if let Err(err) = next_meta.id.validate() {
+                    return sync_error_response(err);
+                }
+                if let Err(err) =
+                    next_meta.validate_transition(CdeState::WorkInProgress, req.suitability)
+                {
+                    return sync_error_response(err);
+                }
+                let from_state = next_meta.state;
+                next_meta.state = CdeState::WorkInProgress;
+                next_meta.suitability = req.suitability;
+                next_meta.graph_revision = current_revision;
+                next_meta.root_hash = root_hash;
+                let tx = TransitionRecord {
+                    from_state,
+                    to_state: CdeState::WorkInProgress,
+                    suitability: req.suitability,
+                    revision: next_meta.revision.clone(),
+                    actor: req.actor.clone(),
+                    timestamp_utc_ns: req.timestamp_utc_ns,
+                    root_hash,
+                    note: req.note,
+                };
+                next_meta.audit_trail.push(tx.clone());
+                tx
+            }
+        };
+
+        if let Err(err) = state.persist_metadata(&next_meta) {
+            return sync_error_response(err);
+        }
+        room.metadata = next_meta.clone();
+        (transition, next_meta)
+    };
+
+    let _ = state.events.send(SyncEvent::ContainerPromoted {
+        actor: req.actor,
+        from_state: transition.from_state,
+        to_state: transition.to_state,
+        suitability: transition.suitability,
+        revision: transition.revision.clone(),
+    });
+
+    (
+        StatusCode::OK,
+        Json(PromoteContainerResponse {
+            transition,
+            metadata: updated_meta,
+        }),
+    )
+        .into_response()
+}
+
+async fn room_get_delta_ep(
+    ResolvedRoom(state): ResolvedRoom,
     Query(query): Query<DeltaQuery>,
 ) -> Response {
     let Some(since) = parse_hex_hash(&query.since) else {
@@ -365,8 +859,8 @@ async fn get_delta_handler(
     }
 }
 
-async fn push_delta_handler(
-    State(state): State<SyncServerState>,
+async fn room_push_delta_ep(
+    ResolvedRoom(state): ResolvedRoom,
     Json(req): Json<PushDeltaRequest>,
 ) -> Response {
     if req.actor.as_str().trim().is_empty() {
@@ -385,15 +879,34 @@ async fn push_delta_handler(
         if let Err(err) = room.worksets.check_editable(&touched_nodes, &req.actor) {
             return sync_error_response(err);
         }
-        let outcome = match apply_delta(&mut room.bus, &req.envelope) {
-            Ok(outcome) => outcome,
-            Err(err) => return sync_error_response(err),
-        };
-        let revision = room.bus.graph().revision();
-        let root_hash = room.bus.graph().root_hash();
-        room.metadata.graph_revision = revision;
-        room.metadata.root_hash = root_hash;
-        (outcome, revision, root_hash.to_hex())
+        if state.has_persistence() {
+            let mut next_bus = room.bus.clone();
+            let outcome = match apply_delta(&mut next_bus, &req.envelope) {
+                Ok(outcome) => outcome,
+                Err(err) => return sync_error_response(err),
+            };
+            let revision = next_bus.graph().revision();
+            let root_hash = next_bus.graph().root_hash();
+            let mut next_meta = room.metadata.clone();
+            next_meta.graph_revision = revision;
+            next_meta.root_hash = root_hash;
+            if let Err(err) = state.persist_bus_and_metadata(&next_bus, &next_meta) {
+                return sync_error_response(err);
+            }
+            room.bus = next_bus;
+            room.metadata = next_meta;
+            (outcome, revision, root_hash.to_hex())
+        } else {
+            let outcome = match apply_delta(&mut room.bus, &req.envelope) {
+                Ok(outcome) => outcome,
+                Err(err) => return sync_error_response(err),
+            };
+            let revision = room.bus.graph().revision();
+            let root_hash = room.bus.graph().root_hash();
+            room.metadata.graph_revision = revision;
+            room.metadata.root_hash = root_hash;
+            (outcome, revision, root_hash.to_hex())
+        }
     };
 
     let _ = state.events.send(SyncEvent::DeltaApplied {
@@ -414,7 +927,7 @@ async fn push_delta_handler(
         .into_response()
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<SyncServerState>) -> Response {
+async fn room_ws_ep(ResolvedRoom(state): ResolvedRoom, ws: WebSocketUpgrade) -> Response {
     let (rx, welcome) = {
         let room = state.room.read().await;
         let rx = state.events.subscribe();
@@ -467,18 +980,29 @@ async fn send_ws_event(socket: &mut WebSocket, event: &SyncEvent) -> bool {
     socket.send(Message::Text(json.into())).await.is_ok()
 }
 
+fn normalize_project_id(raw: &str) -> Result<String, SyncError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('/') {
+        return Err(SyncError::InvalidAdminAction(format!(
+            "invalid project room id '{raw}'"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
 fn sync_error_response(err: SyncError) -> Response {
     let status = match &err {
-        SyncError::ContainerLocked(_) => StatusCode::CONFLICT,
+        SyncError::ContainerLocked(_) | SyncError::RoomAlreadyExists(_) => StatusCode::CONFLICT,
         SyncError::ElementBorrowed { .. } => StatusCode::LOCKED,
-        SyncError::UnknownBaseHash(_) | SyncError::BorrowRequestNotFound { .. } => {
-            StatusCode::NOT_FOUND
-        }
+        SyncError::UnknownBaseHash(_)
+        | SyncError::BorrowRequestNotFound { .. }
+        | SyncError::RoomNotFound(_) => StatusCode::NOT_FOUND,
         SyncError::HashMismatch { .. } | SyncError::Pig(_) => StatusCode::UNPROCESSABLE_ENTITY,
         SyncError::InvalidContainerId(_)
         | SyncError::InvalidTransition { .. }
         | SyncError::PromotionBlocked(_)
         | SyncError::InvalidAdminAction(_) => StatusCode::BAD_REQUEST,
+        SyncError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     error_response(status, err.to_string())
 }

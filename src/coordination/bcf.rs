@@ -1,9 +1,13 @@
-//! Pure-Rust buildingSMART BCF 3.0 (`.bcfzip`) STORED-ZIP and XML writer and reader.
+//! Pure-Rust buildingSMART BCF 3.0 (`.bcfzip`) Deflate/Stored ZIP and XML writer and reader.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::io::{Read as _, Write as _};
 
 use aecr_pig::{ElementGuid, Sha256Hasher};
+use flate2::Compression;
+use flate2::read::DeflateDecoder;
+use flate2::write::DeflateEncoder;
 use serde::{Deserialize, Serialize};
 
 use super::clash::{ClashKind, ClashRecord};
@@ -13,6 +17,7 @@ const ZIP_LFH_SIG: u32 = 0x0403_4b50;
 const ZIP_CDH_SIG: u32 = 0x0201_4b50;
 const ZIP_EOCD_SIG: u32 = 0x0605_4b50;
 const ZIP_METHOD_STORED: u16 = 0;
+const ZIP_METHOD_DEFLATED: u16 = 8;
 const ZIP_VERSION_NEEDED: u16 = 20;
 const ZIP_FLAG_UTF8: u16 = 1 << 11;
 
@@ -56,7 +61,7 @@ pub struct BcfTopic {
     pub comments: Vec<BcfComment>,
 }
 
-/// Exports `clashes` into a valid buildingSMART BCF 3.0 `.bcfzip` archive (STORED ZIP + CRC-32).
+/// Exports `clashes` into a valid buildingSMART BCF 3.0 `.bcfzip` archive (Deflate ZIP + CRC-32).
 pub fn export_clashes_to_bcf3_zip(
     clashes: &[ClashRecord],
     project_name: &str,
@@ -199,12 +204,12 @@ pub fn export_clashes_to_bcf3_zip(
         ));
     }
 
-    write_stored_zip(&entries)
+    write_zip_entries(&entries, ZIP_METHOD_DEFLATED)
 }
 
 /// Reads and validates a buildingSMART BCF 3.0 `.bcfzip` archive, returning all [`BcfTopic`]s.
 pub fn import_bcf3_zip(bytes: &[u8]) -> Result<Vec<BcfTopic>, CoordinationError> {
-    let files = read_stored_zip(bytes)?;
+    let files = read_zip(bytes)?;
 
     let version_bytes = files.get("bcf.version").ok_or_else(|| {
         CoordinationError::InvalidArchive("BCF archive missing bcf.version".to_owned())
@@ -438,12 +443,23 @@ fn crc32_ieee(data: &[u8]) -> u32 {
 
 struct CentralDirEntry {
     name_bytes: Vec<u8>,
+    method: u16,
     crc32: u32,
-    size: u32,
+    comp_size: u32,
+    uncomp_size: u32,
     local_offset: u32,
 }
 
-fn write_stored_zip(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, CoordinationError> {
+fn write_zip_entries(
+    entries: &[(String, Vec<u8>)],
+    method: u16,
+) -> Result<Vec<u8>, CoordinationError> {
+    if method != ZIP_METHOD_STORED && method != ZIP_METHOD_DEFLATED {
+        return Err(CoordinationError::InvalidArchive(format!(
+            "unsupported ZIP write compression method {method}"
+        )));
+    }
+
     let mut out = Vec::new();
     let mut cd_entries = Vec::with_capacity(entries.len());
 
@@ -452,7 +468,7 @@ fn write_stored_zip(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, Coordinati
         let name_len = u16::try_from(name_bytes.len()).map_err(|_| {
             CoordinationError::InvalidArchive(format!("ZIP entry name too long: {name}"))
         })?;
-        let size = u32::try_from(payload.len()).map_err(|_| {
+        let uncomp_size = u32::try_from(payload.len()).map_err(|_| {
             CoordinationError::InvalidArchive(format!("ZIP entry exceeds 4 GiB: {name}"))
         })?;
         let local_offset = u32::try_from(out.len()).map_err(|_| {
@@ -460,25 +476,49 @@ fn write_stored_zip(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, Coordinati
         })?;
         let crc = crc32_ieee(payload);
 
-        // Local File Header (30 bytes + filename + payload)
+        let compressed_buf;
+        let comp_payload: &[u8] = if method == ZIP_METHOD_DEFLATED {
+            let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(payload).map_err(|err| {
+                CoordinationError::InvalidArchive(format!(
+                    "Deflate compression failed for '{name}': {err}"
+                ))
+            })?;
+            compressed_buf = encoder.finish().map_err(|err| {
+                CoordinationError::InvalidArchive(format!(
+                    "Deflate stream finish failed for '{name}': {err}"
+                ))
+            })?;
+            &compressed_buf
+        } else {
+            payload.as_slice()
+        };
+
+        let comp_size = u32::try_from(comp_payload.len()).map_err(|_| {
+            CoordinationError::InvalidArchive(format!("compressed ZIP entry exceeds 4 GiB: {name}"))
+        })?;
+
+        // Local File Header (30 bytes + filename + compressed payload)
         out.extend_from_slice(&ZIP_LFH_SIG.to_le_bytes());
         out.extend_from_slice(&ZIP_VERSION_NEEDED.to_le_bytes());
         out.extend_from_slice(&ZIP_FLAG_UTF8.to_le_bytes());
-        out.extend_from_slice(&ZIP_METHOD_STORED.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
         out.extend_from_slice(&0_u16.to_le_bytes()); // mod time
         out.extend_from_slice(&0_u16.to_le_bytes()); // mod date
         out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&size.to_le_bytes()); // compressed size
-        out.extend_from_slice(&size.to_le_bytes()); // uncompressed size
+        out.extend_from_slice(&comp_size.to_le_bytes());
+        out.extend_from_slice(&uncomp_size.to_le_bytes());
         out.extend_from_slice(&name_len.to_le_bytes());
         out.extend_from_slice(&0_u16.to_le_bytes()); // extra len
         out.extend_from_slice(name_bytes);
-        out.extend_from_slice(payload);
+        out.extend_from_slice(comp_payload);
 
         cd_entries.push(CentralDirEntry {
             name_bytes: name_bytes.to_vec(),
+            method,
             crc32: crc,
-            size,
+            comp_size,
+            uncomp_size,
             local_offset,
         });
     }
@@ -495,12 +535,12 @@ fn write_stored_zip(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, Coordinati
         out.extend_from_slice(&ZIP_VERSION_NEEDED.to_le_bytes()); // version made by
         out.extend_from_slice(&ZIP_VERSION_NEEDED.to_le_bytes()); // version needed
         out.extend_from_slice(&ZIP_FLAG_UTF8.to_le_bytes());
-        out.extend_from_slice(&ZIP_METHOD_STORED.to_le_bytes());
+        out.extend_from_slice(&entry.method.to_le_bytes());
         out.extend_from_slice(&0_u16.to_le_bytes()); // mod time
         out.extend_from_slice(&0_u16.to_le_bytes()); // mod date
         out.extend_from_slice(&entry.crc32.to_le_bytes());
-        out.extend_from_slice(&entry.size.to_le_bytes());
-        out.extend_from_slice(&entry.size.to_le_bytes());
+        out.extend_from_slice(&entry.comp_size.to_le_bytes());
+        out.extend_from_slice(&entry.uncomp_size.to_le_bytes());
         out.extend_from_slice(&name_len.to_le_bytes());
         out.extend_from_slice(&0_u16.to_le_bytes()); // extra len
         out.extend_from_slice(&0_u16.to_le_bytes()); // comment len
@@ -531,7 +571,7 @@ fn write_stored_zip(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, Coordinati
     Ok(out)
 }
 
-fn read_stored_zip(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, CoordinationError> {
+fn read_zip(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, CoordinationError> {
     if bytes.len() < 22 {
         return Err(CoordinationError::InvalidArchive(
             "ZIP archive shorter than 22-byte EOCD record".to_owned(),
@@ -585,15 +625,15 @@ fn read_stored_zip(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, Coordinati
             ));
         }
         let method = read_u16_le(bytes, cursor + 10)?;
-        if method != ZIP_METHOD_STORED {
+        if method != ZIP_METHOD_STORED && method != ZIP_METHOD_DEFLATED {
             return Err(CoordinationError::InvalidArchive(format!(
-                "unsupported ZIP compression method {method} (only STORED=0 supported)"
+                "unsupported ZIP compression method {method} (supported: STORED=0, DEFLATE=8)"
             )));
         }
         let expected_crc = read_u32_le(bytes, cursor + 16)?;
         let comp_size = read_u32_le(bytes, cursor + 20)? as usize;
         let uncomp_size = read_u32_le(bytes, cursor + 24)? as usize;
-        if comp_size != uncomp_size {
+        if method == ZIP_METHOD_STORED && comp_size != uncomp_size {
             return Err(CoordinationError::InvalidArchive(format!(
                 "STORED ZIP size mismatch: compressed {comp_size} != uncompressed {uncomp_size}"
             )));
@@ -634,15 +674,15 @@ fn read_stored_zip(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, Coordinati
             )));
         }
         let lfh_method = read_u16_le(bytes, local_offset + 8)?;
-        if lfh_method != ZIP_METHOD_STORED {
+        if lfh_method != method {
             return Err(CoordinationError::InvalidArchive(format!(
-                "local header compression method {lfh_method} != STORED for '{name}'"
+                "local header compression method {lfh_method} != central directory method {method} for '{name}'"
             )));
         }
         let lfh_name_len = usize::from(read_u16_le(bytes, local_offset + 26)?);
         let lfh_extra_len = usize::from(read_u16_le(bytes, local_offset + 28)?);
         let data_start = local_offset + 30 + lfh_name_len + lfh_extra_len;
-        let data_end = data_start.checked_add(uncomp_size).ok_or_else(|| {
+        let data_end = data_start.checked_add(comp_size).ok_or_else(|| {
             CoordinationError::InvalidArchive(format!("ZIP payload overflow for '{name}'"))
         })?;
         if data_end > cd_offset {
@@ -651,17 +691,42 @@ fn read_stored_zip(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, Coordinati
             )));
         }
 
-        let payload = bytes.get(data_start..data_end).ok_or_else(|| {
+        let comp_slice = bytes.get(data_start..data_end).ok_or_else(|| {
             CoordinationError::InvalidArchive(format!("ZIP payload out of bounds for '{name}'"))
         })?;
-        let actual_crc = crc32_ieee(payload);
+
+        let payload = if method == ZIP_METHOD_DEFLATED {
+            let mut decoder = DeflateDecoder::new(comp_slice);
+            let max_read = (uncomp_size as u64).saturating_add(1);
+            let mut decompressed = Vec::with_capacity(uncomp_size.min(1024 * 1024));
+            decoder
+                .by_ref()
+                .take(max_read)
+                .read_to_end(&mut decompressed)
+                .map_err(|err| {
+                    CoordinationError::InvalidArchive(format!(
+                        "Deflate decompression failed for '{name}': {err}"
+                    ))
+                })?;
+            if decompressed.len() != uncomp_size {
+                return Err(CoordinationError::InvalidArchive(format!(
+                    "Deflate uncompressed size mismatch for '{name}': expected {uncomp_size}, got {}",
+                    decompressed.len()
+                )));
+            }
+            decompressed
+        } else {
+            comp_slice.to_vec()
+        };
+
+        let actual_crc = crc32_ieee(&payload);
         if actual_crc != expected_crc {
             return Err(CoordinationError::InvalidArchive(format!(
                 "CRC-32 mismatch for '{name}': expected {expected_crc:#010x}, got {actual_crc:#010x}"
             )));
         }
 
-        files.insert(name, payload.to_vec());
+        files.insert(name, payload);
         cursor = next_cursor;
     }
 
@@ -971,4 +1036,264 @@ fn parse_xml_document(src: &str) -> Result<XmlElem, CoordinationError> {
         ));
     }
     Ok(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use aecr_pig::ElementGuid;
+    use flate2::Compression;
+    use flate2::write::DeflateEncoder;
+
+    use super::{
+        ZIP_CDH_SIG, ZIP_EOCD_SIG, ZIP_LFH_SIG, ZIP_METHOD_DEFLATED, ZIP_METHOD_STORED, crc32_ieee,
+        export_clashes_to_bcf3_zip, import_bcf3_zip, read_u16_le, read_u32_le, write_zip_entries,
+    };
+    use crate::coordination::clash::{ClashKind, ClashRecord, ClashStatus};
+    use crate::coordination::error::CoordinationError;
+
+    fn sample_clashes() -> Vec<ClashRecord> {
+        vec![ClashRecord {
+            id: "CLASH-001".to_owned(),
+            rule_name: "Struct vs MEP Hard".to_owned(),
+            link_a: "LINK-STRUCT".to_owned(),
+            link_b: "LINK-MEP".to_owned(),
+            guid_a: ElementGuid::from_seed(b"bcf-beam-1"),
+            guid_b: ElementGuid::from_seed(b"bcf-duct-1"),
+            kind: ClashKind::Hard {
+                penetration_m: 0.25,
+            },
+            clash_point: [4.2, 5.1, 2.6],
+            status: ClashStatus::Reviewed,
+            assignee: Some("struct-lead@firm.com".to_owned()),
+            comment: Some("Lower duct by 300mm at grid B".to_owned()),
+            first_seen_rev: 1,
+            last_seen_rev: 2,
+        }]
+    }
+
+    #[test]
+    fn deflate_bcf3_zip_roundtrip_writes_method_8_and_verifies_crc() -> Result<(), CoordinationError>
+    {
+        let clashes = sample_clashes();
+        let zip_bytes = export_clashes_to_bcf3_zip(
+            &clashes,
+            "Tower-B Coordination",
+            "coord@firm.com",
+            "2026-12-06T12:00:00Z",
+        )?;
+        assert!(zip_bytes.starts_with(b"PK\x03\x04"));
+        // First LFH compression method (offset 8) must be Deflate (8).
+        assert_eq!(read_u16_le(&zip_bytes, 8)?, ZIP_METHOD_DEFLATED);
+
+        // Verify every Central Directory entry records method == 8 and Deflate shrinks markup XML.
+        let eocd_pos = zip_bytes.len() - 22;
+        assert_eq!(read_u32_le(&zip_bytes, eocd_pos)?, ZIP_EOCD_SIG);
+        let cd_count = usize::from(read_u16_le(&zip_bytes, eocd_pos + 10)?);
+        let cd_offset = read_u32_le(&zip_bytes, eocd_pos + 16)? as usize;
+        assert_eq!(cd_count, 4);
+
+        let mut cursor = cd_offset;
+        let mut saw_markup_compressed = false;
+        for _ in 0..cd_count {
+            assert_eq!(read_u32_le(&zip_bytes, cursor)?, ZIP_CDH_SIG);
+            assert_eq!(read_u16_le(&zip_bytes, cursor + 10)?, ZIP_METHOD_DEFLATED);
+            let comp_size = read_u32_le(&zip_bytes, cursor + 20)?;
+            let uncomp_size = read_u32_le(&zip_bytes, cursor + 24)?;
+            let name_len = usize::from(read_u16_le(&zip_bytes, cursor + 28)?);
+            let extra_len = usize::from(read_u16_le(&zip_bytes, cursor + 30)?);
+            let comment_len = usize::from(read_u16_le(&zip_bytes, cursor + 32)?);
+            let name = std::str::from_utf8(&zip_bytes[cursor + 46..cursor + 46 + name_len])
+                .map_err(|err| CoordinationError::InvalidArchive(err.to_string()))?;
+            if name.ends_with("/markup.bcf") {
+                assert!(comp_size < uncomp_size);
+                saw_markup_compressed = true;
+            }
+            cursor += 46 + name_len + extra_len + comment_len;
+        }
+        assert!(saw_markup_compressed);
+
+        let topics = import_bcf3_zip(&zip_bytes)?;
+        assert_eq!(topics.len(), 1);
+        let topic = topics
+            .first()
+            .ok_or_else(|| CoordinationError::InvalidArchive("missing topic".to_owned()))?;
+        assert_eq!(topic.status, "Reviewed");
+        assert_eq!(topic.priority, "Critical");
+        assert_eq!(topic.assigned_to.as_deref(), Some("struct-lead@firm.com"));
+        assert_eq!(topic.comments.len(), 1);
+        assert_eq!(
+            topic.comments.first().map(|c| c.comment.as_str()),
+            Some("Lower duct by 300mm at grid B")
+        );
+        assert_eq!(topic.component_guids.len(), 2);
+        assert_eq!(topic.clash_point, Some([4.2, 5.1, 2.6]));
+        Ok(())
+    }
+
+    #[test]
+    fn import_bcf3_zip_accepts_stored_0_and_streaming_deflate_8_with_data_descriptor()
+    -> Result<(), CoordinationError> {
+        let clashes = sample_clashes();
+        let topic_guid = "11111111-2222-4333-8444-555555555555";
+        let version_xml =
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Version VersionId=\"3.0\"/>\n".to_vec();
+        let markup_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<Markup>\n\
+  <Topic Guid=\"{topic_guid}\" TopicStatus=\"Active\">\n\
+    <Title>Stored vs Deflate Test</Title>\n\
+    <Priority>Major</Priority>\n\
+    <CreationDate>2026-12-06T00:00:00Z</CreationDate>\n\
+    <CreationAuthor>tester@firm.com</CreationAuthor>\n\
+    <Description>Rule test</Description>\n\
+  </Topic>\n\
+  <Comments/>\n\
+  <Viewpoints>\n\
+    <ViewPoint Guid=\"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\">\n\
+      <Viewpoint>viewpoint.bcfv</Viewpoint>\n\
+    </ViewPoint>\n\
+  </Viewpoints>\n\
+</Markup>\n"
+        )
+        .into_bytes();
+        let vp_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<VisualizationInfo Guid=\"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\">\n\
+  <Components><Selection><Component IfcGuid=\"{}\"/></Selection></Components>\n\
+</VisualizationInfo>\n",
+            clashes[0].guid_a.as_str()
+        )
+        .into_bytes();
+
+        // 1. Stored (0) archive must still import cleanly.
+        let stored_zip = write_zip_entries(
+            &[
+                ("bcf.version".to_owned(), version_xml.clone()),
+                (format!("{topic_guid}/markup.bcf"), markup_xml.clone()),
+                (format!("{topic_guid}/viewpoint.bcfv"), vp_xml.clone()),
+            ],
+            ZIP_METHOD_STORED,
+        )?;
+        assert_eq!(read_u16_le(&stored_zip, 8)?, ZIP_METHOD_STORED);
+        let stored_topics = import_bcf3_zip(&stored_zip)?;
+        assert_eq!(stored_topics.len(), 1);
+        assert_eq!(stored_topics[0].title, "Stored vs Deflate Test");
+
+        // 2. Deflate (8) archive with bit-3 data descriptor (LFH crc/sizes = 0, directory entry)
+        // matching Navisworks / Solibri / BIMcollab streaming writers.
+        let dir_name = format!("{topic_guid}/");
+        let markup_name = format!("{topic_guid}/markup.bcf");
+        let vp_name = format!("{topic_guid}/viewpoint.bcfv");
+        let raw_entries: Vec<(&str, &[u8], u16)> = vec![
+            ("bcf.version", &version_xml, ZIP_METHOD_DEFLATED),
+            (&dir_name, &[], ZIP_METHOD_STORED),
+            (&markup_name, &markup_xml, ZIP_METHOD_DEFLATED),
+            (&vp_name, &vp_xml, ZIP_METHOD_DEFLATED),
+        ];
+
+        let mut stream_zip = Vec::new();
+        struct CdMeta {
+            name: Vec<u8>,
+            method: u16,
+            crc: u32,
+            comp_size: u32,
+            uncomp_size: u32,
+            offset: u32,
+        }
+        let mut cd = Vec::new();
+        for (name, data, method) in &raw_entries {
+            let offset = u32::try_from(stream_zip.len())
+                .map_err(|_| CoordinationError::InvalidArchive("offset overflow".to_owned()))?;
+            let crc = crc32_ieee(data);
+            let comp = if *method == ZIP_METHOD_DEFLATED {
+                let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(data)
+                    .map_err(|e| CoordinationError::InvalidArchive(e.to_string()))?;
+                enc.finish()
+                    .map_err(|e| CoordinationError::InvalidArchive(e.to_string()))?
+            } else {
+                data.to_vec()
+            };
+            let comp_size = u32::try_from(comp.len())
+                .map_err(|_| CoordinationError::InvalidArchive("size overflow".to_owned()))?;
+            let uncomp_size = u32::try_from(data.len())
+                .map_err(|_| CoordinationError::InvalidArchive("size overflow".to_owned()))?;
+            let name_bytes = name.as_bytes();
+            let name_len = u16::try_from(name_bytes.len())
+                .map_err(|_| CoordinationError::InvalidArchive("name overflow".to_owned()))?;
+
+            // LFH with data-descriptor flag (1<<3) and zeroed CRC/sizes
+            stream_zip.extend_from_slice(&ZIP_LFH_SIG.to_le_bytes());
+            stream_zip.extend_from_slice(&20_u16.to_le_bytes());
+            stream_zip.extend_from_slice(&(1_u16 << 3 | (1_u16 << 11)).to_le_bytes());
+            stream_zip.extend_from_slice(&method.to_le_bytes());
+            stream_zip.extend_from_slice(&0_u32.to_le_bytes());
+            stream_zip.extend_from_slice(&0_u32.to_le_bytes()); // zeroed crc
+            stream_zip.extend_from_slice(&0_u32.to_le_bytes()); // zeroed comp
+            stream_zip.extend_from_slice(&0_u32.to_le_bytes()); // zeroed uncomp
+            stream_zip.extend_from_slice(&name_len.to_le_bytes());
+            stream_zip.extend_from_slice(&0_u16.to_le_bytes());
+            stream_zip.extend_from_slice(name_bytes);
+            stream_zip.extend_from_slice(&comp);
+            // 16-byte PK\x07\x08 data descriptor
+            stream_zip.extend_from_slice(&0x0807_4b50_u32.to_le_bytes());
+            stream_zip.extend_from_slice(&crc.to_le_bytes());
+            stream_zip.extend_from_slice(&comp_size.to_le_bytes());
+            stream_zip.extend_from_slice(&uncomp_size.to_le_bytes());
+
+            cd.push(CdMeta {
+                name: name_bytes.to_vec(),
+                method: *method,
+                crc,
+                comp_size,
+                uncomp_size,
+                offset,
+            });
+        }
+        let cd_offset = u32::try_from(stream_zip.len())
+            .map_err(|_| CoordinationError::InvalidArchive("cd offset overflow".to_owned()))?;
+        for entry in &cd {
+            let name_len = u16::try_from(entry.name.len())
+                .map_err(|_| CoordinationError::InvalidArchive("name overflow".to_owned()))?;
+            stream_zip.extend_from_slice(&ZIP_CDH_SIG.to_le_bytes());
+            stream_zip.extend_from_slice(&20_u16.to_le_bytes());
+            stream_zip.extend_from_slice(&20_u16.to_le_bytes());
+            stream_zip.extend_from_slice(&(1_u16 << 3 | (1_u16 << 11)).to_le_bytes());
+            stream_zip.extend_from_slice(&entry.method.to_le_bytes());
+            stream_zip.extend_from_slice(&0_u32.to_le_bytes());
+            stream_zip.extend_from_slice(&entry.crc.to_le_bytes());
+            stream_zip.extend_from_slice(&entry.comp_size.to_le_bytes());
+            stream_zip.extend_from_slice(&entry.uncomp_size.to_le_bytes());
+            stream_zip.extend_from_slice(&name_len.to_le_bytes());
+            stream_zip.extend_from_slice(&0_u16.to_le_bytes());
+            stream_zip.extend_from_slice(&0_u16.to_le_bytes());
+            stream_zip.extend_from_slice(&0_u16.to_le_bytes());
+            stream_zip.extend_from_slice(&0_u16.to_le_bytes());
+            stream_zip.extend_from_slice(&0_u32.to_le_bytes());
+            stream_zip.extend_from_slice(&entry.offset.to_le_bytes());
+            stream_zip.extend_from_slice(&entry.name);
+        }
+        let cd_size = u32::try_from(stream_zip.len() - cd_offset as usize)
+            .map_err(|_| CoordinationError::InvalidArchive("cd size overflow".to_owned()))?;
+        let count = u16::try_from(cd.len())
+            .map_err(|_| CoordinationError::InvalidArchive("cd count overflow".to_owned()))?;
+        stream_zip.extend_from_slice(&ZIP_EOCD_SIG.to_le_bytes());
+        stream_zip.extend_from_slice(&0_u32.to_le_bytes());
+        stream_zip.extend_from_slice(&count.to_le_bytes());
+        stream_zip.extend_from_slice(&count.to_le_bytes());
+        stream_zip.extend_from_slice(&cd_size.to_le_bytes());
+        stream_zip.extend_from_slice(&cd_offset.to_le_bytes());
+        stream_zip.extend_from_slice(&0_u16.to_le_bytes());
+
+        let stream_topics = import_bcf3_zip(&stream_zip)?;
+        assert_eq!(stream_topics.len(), 1);
+        assert_eq!(stream_topics[0].guid, topic_guid);
+        assert_eq!(
+            stream_topics[0].component_guids,
+            vec![clashes[0].guid_a.clone()]
+        );
+        Ok(())
+    }
 }

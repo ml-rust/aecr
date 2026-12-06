@@ -80,6 +80,7 @@ aecr-ai = { workspace = true }
 aecr-view = { workspace = true }
 cadr = { workspace = true, default-features = false }
 femr = { workspace = true, default-features = false }
+flate2 = "1"
 ifcr = { workspace = true, default-features = false }
 mepr = { workspace = true, default-features = false }
 serde = { workspace = true }

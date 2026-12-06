@@ -1,10 +1,10 @@
 //! Transactional JSON Command Bus with atomic batches and exact bit-for-bit undo/redo.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::bim_context::SharedCoordinates;
+use crate::bim_context::{NodeBimMeta, SharedCoordinates};
 use crate::datum::DatumAnchor;
 use crate::error::PigError;
 use crate::graph::{NodePayload, PigGraph, PigNode, PigSnapshot};
@@ -93,21 +93,29 @@ pub struct CommandRecord {
     pub affected_nodes: Vec<NodeId>,
 }
 
-#[derive(Debug, Clone)]
-struct UndoFrame {
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct UndoDeltaFrame {
+    seq: u64,
+    pre_revision: RevisionId,
+    post_revision: RevisionId,
+    pre_root_hash: ContentHash,
+    post_root_hash: ContentHash,
+    old_shared_coords: SharedCoordinates,
+    new_shared_coords: SharedCoordinates,
+    node_deltas: Vec<(NodeId, Option<PigNode>, Option<PigNode>)>,
+    #[serde(default)]
+    node_meta_deltas: Vec<(NodeId, Option<NodeBimMeta>, Option<NodeBimMeta>)>,
     record: CommandRecord,
-    pre_snapshot: PigSnapshot,
-    post_snapshot: PigSnapshot,
 }
 
 /// Single deterministic mutation gate over a [`PigGraph`] with atomic batches and undo/redo.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CommandBus {
     graph: PigGraph,
     next_seq: u64,
     history: Vec<CommandRecord>,
-    undo_stack: Vec<UndoFrame>,
-    redo_stack: Vec<UndoFrame>,
+    undo_stack: Vec<UndoDeltaFrame>,
+    redo_stack: Vec<UndoDeltaFrame>,
 }
 
 impl CommandBus {
@@ -174,40 +182,88 @@ impl CommandBus {
             ));
         }
 
-        let pre_snapshot = self.graph.snapshot();
-        let pre_root_hash = pre_snapshot.root_hash;
-        let target_revision = pre_snapshot.revision.next();
+        let pre_revision = self.graph.revision();
+        let pre_root_hash = self.graph.root_hash();
+        let target_revision = pre_revision.next();
+        let old_shared_coords = *self.graph.shared_coords();
 
-        let mut working = self.graph.clone();
+        let mut pre_nodes: BTreeMap<NodeId, Option<PigNode>> = BTreeMap::new();
+        let mut pre_node_meta: BTreeMap<NodeId, Option<NodeBimMeta>> = BTreeMap::new();
+        let mut pre_dirty: BTreeMap<NodeId, bool> = BTreeMap::new();
         let mut seeds: BTreeSet<NodeId> = BTreeSet::new();
         let mut affected: BTreeSet<NodeId> = BTreeSet::new();
 
         for cmd in &commands {
             if let Some(target_id) = command_target_id(cmd) {
-                for downstream_id in working.transitive_downstream_from(&[target_id]) {
+                pre_nodes
+                    .entry(target_id)
+                    .or_insert_with(|| self.graph.get(target_id).cloned());
+                pre_node_meta
+                    .entry(target_id)
+                    .or_insert_with(|| self.graph.bim_context().node_meta.get(&target_id).copied());
+                for downstream_id in self.graph.transitive_downstream_from(&[target_id]) {
                     affected.insert(downstream_id);
                 }
                 seeds.insert(target_id);
                 affected.insert(target_id);
             }
 
-            self.execute_one(&mut working, &pre_snapshot, cmd)?;
+            if let Err(err) = execute_one_in_place(
+                &mut self.graph,
+                &self.undo_stack,
+                &pre_nodes,
+                &mut pre_dirty,
+                cmd,
+            ) {
+                rollback_batch(
+                    &mut self.graph,
+                    pre_nodes,
+                    pre_node_meta,
+                    pre_dirty,
+                    old_shared_coords,
+                );
+                return Err(err);
+            }
 
             if let Some(target_id) = command_target_id(cmd) {
-                for downstream_id in working.transitive_downstream_from(&[target_id]) {
+                for downstream_id in self.graph.transitive_downstream_from(&[target_id]) {
                     affected.insert(downstream_id);
                 }
             }
         }
 
         let seed_vec: Vec<NodeId> = seeds.into_iter().collect();
-        working.finalize_mutation(&seed_vec, target_revision);
+        self.graph.finalize_mutation(&seed_vec, target_revision);
 
-        let post_snapshot = working.snapshot();
-        let post_root_hash = post_snapshot.root_hash;
+        let new_shared_coords = *self.graph.shared_coords();
+        let post_root_hash = self.graph.root_hash();
+        let post_revision = self.graph.revision();
+        let seq = self.next_seq;
+
+        let node_deltas: Vec<(NodeId, Option<PigNode>, Option<PigNode>)> = pre_nodes
+            .into_iter()
+            .map(|(id, before)| {
+                let after = self.graph.get(id).cloned();
+                (id, before, after)
+            })
+            .collect();
+
+        let node_meta_deltas: Vec<(NodeId, Option<NodeBimMeta>, Option<NodeBimMeta>)> =
+            pre_node_meta
+                .into_iter()
+                .filter_map(|(id, before)| {
+                    let after = self.graph.bim_context().node_meta.get(&id).copied();
+                    if before != after {
+                        Some((id, before, after))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
         let record = CommandRecord {
-            seq: self.next_seq,
-            revision: post_snapshot.revision,
+            seq,
+            revision: post_revision,
             actor,
             timestamp_utc_ns,
             commands,
@@ -218,13 +274,19 @@ impl CommandBus {
 
         self.next_seq = self.next_seq.saturating_add(1);
         self.redo_stack.clear();
-        self.undo_stack.push(UndoFrame {
+        self.undo_stack.push(UndoDeltaFrame {
+            seq,
+            pre_revision,
+            post_revision,
+            pre_root_hash,
+            post_root_hash,
+            old_shared_coords,
+            new_shared_coords,
+            node_deltas,
+            node_meta_deltas,
             record: record.clone(),
-            pre_snapshot,
-            post_snapshot,
         });
         self.history.push(record.clone());
-        self.graph = working;
         Ok(record)
     }
 
@@ -248,8 +310,18 @@ impl CommandBus {
     /// Reverts the most recent committed transaction, restoring `pre_root_hash` bit-for-bit.
     pub fn undo(&mut self) -> Result<CommandRecord, PigError> {
         let frame = self.undo_stack.pop().ok_or(PigError::NothingToUndo)?;
-        self.graph
-            .restore_snapshot(frame.pre_snapshot.clone(), &frame.record.affected_nodes);
+        let mut dirty_roots = Vec::with_capacity(frame.node_deltas.len());
+        for (id, before, _) in &frame.node_deltas {
+            self.graph.apply_node_delta_raw(*id, before.clone());
+            dirty_roots.push(*id);
+        }
+        for (id, before_meta, _) in &frame.node_meta_deltas {
+            self.graph.apply_node_meta_raw(*id, *before_meta);
+        }
+        self.graph.set_shared_coords_raw(frame.old_shared_coords);
+        self.graph.recompute_dirty_hashes(&dirty_roots);
+        self.graph.set_revision_raw(frame.pre_revision);
+        self.graph.reset_dirty_set(&frame.record.affected_nodes);
         let record = frame.record.clone();
         self.redo_stack.push(frame);
         Ok(record)
@@ -258,8 +330,18 @@ impl CommandBus {
     /// Re-applies the most recently undone transaction, restoring `post_root_hash` bit-for-bit.
     pub fn redo(&mut self) -> Result<CommandRecord, PigError> {
         let frame = self.redo_stack.pop().ok_or(PigError::NothingToRedo)?;
-        self.graph
-            .restore_snapshot(frame.post_snapshot.clone(), &frame.record.affected_nodes);
+        let mut dirty_roots = Vec::with_capacity(frame.node_deltas.len());
+        for (id, _, after) in &frame.node_deltas {
+            self.graph.apply_node_delta_raw(*id, after.clone());
+            dirty_roots.push(*id);
+        }
+        for (id, _, after_meta) in &frame.node_meta_deltas {
+            self.graph.apply_node_meta_raw(*id, *after_meta);
+        }
+        self.graph.set_shared_coords_raw(frame.new_shared_coords);
+        self.graph.recompute_dirty_hashes(&dirty_roots);
+        self.graph.set_revision_raw(frame.post_revision);
+        self.graph.reset_dirty_set(&frame.record.affected_nodes);
         let record = frame.record.clone();
         self.undo_stack.push(frame);
         Ok(record)
@@ -293,65 +375,108 @@ impl CommandBus {
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
     }
+}
 
-    fn execute_one(
-        &self,
-        working: &mut PigGraph,
-        batch_pre_snapshot: &PigSnapshot,
-        command: &Command,
-    ) -> Result<(), PigError> {
-        match command {
-            Command::UpsertNode { node } => working.upsert_node_deferred(node.clone()),
-            Command::RemoveNode { id } => {
-                let _ = working.remove_node_deferred(*id)?;
-                Ok(())
-            }
-            Command::SetPayload { id, payload } => {
-                working.set_payload_deferred(*id, payload.clone())
-            }
-            Command::AttachAnchor { id, anchor } => {
-                working.attach_anchor_deferred(*id, anchor.clone())
-            }
-            Command::RehostOrphan {
-                id,
-                anchor_index,
-                new_anchor,
-            } => working.rehost_anchor_deferred(*id, *anchor_index, new_anchor.clone()),
-            Command::ResolveConstraintConflict { id, resolution } => {
-                let Some(existing) = working.get_mut_internal(*id) else {
-                    return Err(PigError::NodeNotFound(*id));
-                };
-                match resolution {
-                    ConflictResolution::RelaxConstraint => {
-                        if let NodePayload::CustomJson(serde_json::Value::Object(map)) =
-                            &mut existing.payload
+fn rollback_batch(
+    graph: &mut PigGraph,
+    pre_nodes: BTreeMap<NodeId, Option<PigNode>>,
+    pre_node_meta: BTreeMap<NodeId, Option<NodeBimMeta>>,
+    pre_dirty: BTreeMap<NodeId, bool>,
+    old_shared_coords: SharedCoordinates,
+) {
+    for (id, before) in pre_nodes {
+        graph.apply_node_delta_raw(id, before);
+    }
+    for (id, meta) in pre_node_meta {
+        graph.apply_node_meta_raw(id, meta);
+    }
+    graph.restore_dirty_flags(pre_dirty);
+    graph.set_shared_coords_raw(old_shared_coords);
+}
+
+fn execute_one_in_place(
+    graph: &mut PigGraph,
+    undo_stack: &[UndoDeltaFrame],
+    pre_nodes: &BTreeMap<NodeId, Option<PigNode>>,
+    pre_dirty: &mut BTreeMap<NodeId, bool>,
+    command: &Command,
+) -> Result<(), PigError> {
+    match command {
+        Command::UpsertNode { node } => {
+            graph.upsert_node_deferred_tracked(node.clone(), Some(pre_dirty))
+        }
+        Command::RemoveNode { id } => {
+            let _ = graph.remove_node_deferred_tracked(*id, Some(pre_dirty))?;
+            Ok(())
+        }
+        Command::SetPayload { id, payload } => graph.set_payload_deferred(*id, payload.clone()),
+        Command::AttachAnchor { id, anchor } => graph.attach_anchor_deferred(*id, anchor.clone()),
+        Command::RehostOrphan {
+            id,
+            anchor_index,
+            new_anchor,
+        } => graph.rehost_anchor_deferred(*id, *anchor_index, new_anchor.clone()),
+        Command::ResolveConstraintConflict { id, resolution } => {
+            let Some(existing) = graph.get_mut_internal(*id) else {
+                return Err(PigError::NodeNotFound(*id));
+            };
+            match resolution {
+                ConflictResolution::RelaxConstraint => {
+                    if let NodePayload::CustomJson(serde_json::Value::Object(map)) =
+                        &mut existing.payload
+                    {
+                        map.insert("relaxed".to_owned(), serde_json::Value::Bool(true));
+                    }
+                    Ok(())
+                }
+                ConflictResolution::BreakAssociativity => {
+                    existing.anchors.clear();
+                    Ok(())
+                }
+                ConflictResolution::Revert => {
+                    if let Some(prev_frame) = undo_stack.last() {
+                        if let Some((_, before, _)) = prev_frame
+                            .node_deltas
+                            .iter()
+                            .find(|(node_id, _, _)| node_id == id)
                         {
-                            map.insert("relaxed".to_owned(), serde_json::Value::Bool(true));
-                        }
-                        Ok(())
-                    }
-                    ConflictResolution::BreakAssociativity => {
-                        existing.anchors.clear();
-                        Ok(())
-                    }
-                    ConflictResolution::Revert => {
-                        if let Some(prev_frame) = self.undo_stack.last() {
-                            if let Some(prev_node) = prev_frame.pre_snapshot.nodes.get(id) {
-                                working.upsert_node_deferred(prev_node.clone())
+                            if let Some(prev_node) = before {
+                                graph.upsert_node_deferred_tracked(
+                                    prev_node.clone(),
+                                    Some(pre_dirty),
+                                )
                             } else {
-                                let _ = working.remove_node_deferred(*id)?;
+                                let _ = graph.remove_node_deferred_tracked(*id, Some(pre_dirty))?;
                                 Ok(())
                             }
-                        } else if let Some(prev_node) = batch_pre_snapshot.nodes.get(id) {
-                            working.upsert_node_deferred(prev_node.clone())
+                        } else {
+                            let pre_batch = pre_nodes
+                                .get(id)
+                                .map_or_else(|| graph.get(*id), Option::as_ref);
+                            if let Some(prev_node) = pre_batch {
+                                graph.upsert_node_deferred_tracked(
+                                    prev_node.clone(),
+                                    Some(pre_dirty),
+                                )
+                            } else {
+                                let _ = graph.remove_node_deferred_tracked(*id, Some(pre_dirty))?;
+                                Ok(())
+                            }
+                        }
+                    } else {
+                        let pre_batch = pre_nodes
+                            .get(id)
+                            .map_or_else(|| graph.get(*id), Option::as_ref);
+                        if let Some(prev_node) = pre_batch {
+                            graph.upsert_node_deferred_tracked(prev_node.clone(), Some(pre_dirty))
                         } else {
                             Err(PigError::NothingToUndo)
                         }
                     }
                 }
             }
-            Command::SetSharedCoordinates { coords } => working.set_shared_coords_deferred(*coords),
         }
+        Command::SetSharedCoordinates { coords } => graph.set_shared_coords_deferred(*coords),
     }
 }
 
@@ -594,6 +719,179 @@ mod tests {
             node_after_redo.payload,
             NodePayload::CustomMsgPack(updated_bytes)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn delta_undo_and_dirty_merkle_parity_across_100_multi_node_edits() -> Result<(), PigError> {
+        use crate::bim_context::SharedCoordinates;
+
+        let mut bus = CommandBus::new();
+        let actor = ActorId::new("scale-tester");
+
+        // Build a 120-node graph: 10 root datums (1..=10), 40 intermediate nodes (11..=50),
+        // 40 leaf nodes (51..=90), and 30 independent nodes (91..=120).
+        let mut seed_cmds = Vec::with_capacity(120);
+        for id in 1..=10_u64 {
+            seed_cmds.push(Command::UpsertNode {
+                node: sample_box_node(id, vec![], id as f64),
+            });
+        }
+        for id in 11..=50_u64 {
+            let parent = ((id - 11) % 10) + 1;
+            seed_cmds.push(Command::UpsertNode {
+                node: sample_box_node(id, vec![NodeId(parent)], id as f64),
+            });
+        }
+        for id in 51..=90_u64 {
+            let parent = ((id - 51) % 40) + 11;
+            seed_cmds.push(Command::UpsertNode {
+                node: sample_box_node(id, vec![NodeId(parent)], id as f64),
+            });
+        }
+        for id in 91..=120_u64 {
+            seed_cmds.push(Command::UpsertNode {
+                node: sample_box_node(id, vec![], id as f64),
+            });
+        }
+        let seed_rec = bus.apply_batch(actor.clone(), 1_000, seed_cmds)?;
+        assert_eq!(bus.graph().nodes().len(), 120);
+
+        let assert_full_merkle_parity = |g: &crate::graph::PigGraph| -> Result<(), PigError> {
+            let mut full = g.clone();
+            full.recompute_hashes();
+            assert_eq!(g.root_hash(), full.root_hash());
+            for (&id, node) in g.nodes() {
+                let full_node = full.get(id).ok_or(PigError::NodeNotFound(id))?;
+                assert_eq!(node.content_hash, full_node.content_hash);
+            }
+            Ok(())
+        };
+        assert_full_merkle_parity(bus.graph())?;
+
+        // Track expected root hashes after seed + 100 multi-node edits.
+        let mut expected_roots = vec![seed_rec.post_root_hash];
+
+        for step in 0..100_u64 {
+            let ts = 2_000 + step * 10;
+            let a = NodeId((step % 10) + 1);
+            let b = NodeId(91 + (step % 25));
+
+            let mut cmds = vec![
+                Command::SetPayload {
+                    id: a,
+                    payload: NodePayload::BoxSolid {
+                        origin: [step as f64 * 0.1, 0.0, 0.0],
+                        size: [3.0 + (step % 7) as f64, 0.25, 3.0],
+                    },
+                },
+                Command::SetPayload {
+                    id: b,
+                    payload: NodePayload::BoxSolid {
+                        origin: [0.0, step as f64 * 0.05, 0.0],
+                        size: [2.0 + (step % 5) as f64, 0.2, 2.8],
+                    },
+                },
+            ];
+
+            if step % 10 == 0 {
+                cmds.push(Command::AttachAnchor {
+                    id: b,
+                    anchor: DatumAnchor::LevelDatum {
+                        level_id: NodeId(1),
+                        elevation_offset_m: step as f64 * 0.01,
+                    },
+                });
+            }
+            if step % 20 == 5 {
+                let temp_id = NodeId(1_000 + step);
+                cmds.push(Command::UpsertNode {
+                    node: sample_box_node(temp_id.0, vec![a], 1.5),
+                });
+            }
+            if step % 20 == 15 {
+                let prev_temp = NodeId(1_000 + step - 10);
+                cmds.push(Command::RemoveNode { id: prev_temp });
+            }
+            if step % 25 == 0 {
+                cmds.push(Command::SetSharedCoordinates {
+                    coords: SharedCoordinates {
+                        crs_epsg: Some(32632),
+                        project_base_point_m: [step as f64, 0.0, 0.0],
+                        survey_point_m: [500_000.0, 4_500_000.0, 10.0],
+                        true_north_rad: 0.01 * (step as f64),
+                    },
+                });
+            }
+
+            // Periodically inject a failing batch between valid commits to confirm delta rollback
+            // leaves the graph and dirty set 100% untouched.
+            if step % 30 == 7 {
+                let graph_before_fail = bus.graph().clone();
+                let fail_batch = vec![
+                    Command::SetPayload {
+                        id: b,
+                        payload: NodePayload::BoxSolid {
+                            origin: [99.0, 99.0, 99.0],
+                            size: [1.0, 1.0, 1.0],
+                        },
+                    },
+                    Command::UpsertNode {
+                        node: sample_box_node(1, vec![NodeId(51)], 1.0),
+                    },
+                ];
+                let res = bus.apply_batch(actor.clone(), ts, fail_batch);
+                assert!(matches!(res, Err(PigError::CycleDetected { .. })));
+                assert_eq!(bus.graph(), &graph_before_fail);
+            }
+
+            let rec = bus.apply_batch(actor.clone(), ts, cmds)?;
+            expected_roots.push(rec.post_root_hash);
+
+            // Verify UndoDeltaFrame stores ONLY touched nodes (<= 3), never the full 120+ graph.
+            let frame = bus.undo_stack.last().ok_or(PigError::NothingToUndo)?;
+            assert!(
+                frame.node_deltas.len() <= 3,
+                "expected compact delta (<= 3 touched nodes), got {}",
+                frame.node_deltas.len()
+            );
+            assert_eq!(frame.seq, rec.seq);
+            assert_eq!(frame.pre_revision.next(), frame.post_revision);
+            assert_eq!(frame.post_root_hash, bus.graph().root_hash());
+
+            assert_full_merkle_parity(bus.graph())?;
+        }
+
+        assert_eq!(expected_roots.len(), 101);
+
+        // Undo 50 steps -> verify exact bit-for-bit root_hash and node hash parity at every step.
+        for idx in (51..=100).rev() {
+            let _ = bus.undo()?;
+            assert_eq!(bus.graph().root_hash(), expected_roots[idx - 1]);
+            assert_full_merkle_parity(bus.graph())?;
+        }
+
+        // Redo 25 steps -> verify exact parity.
+        for &expected_root in &expected_roots[51..=75] {
+            let _ = bus.redo()?;
+            assert_eq!(bus.graph().root_hash(), expected_root);
+            assert_full_merkle_parity(bus.graph())?;
+        }
+
+        // Undo all the way back to seed (index 0).
+        for &expected_root in expected_roots[..75].iter().rev() {
+            let _ = bus.undo()?;
+            assert_eq!(bus.graph().root_hash(), expected_root);
+            assert_full_merkle_parity(bus.graph())?;
+        }
+
+        // Redo all 100 steps back to tip.
+        for &expected_root in &expected_roots[1..=100] {
+            let _ = bus.redo()?;
+            assert_eq!(bus.graph().root_hash(), expected_root);
+            assert_full_merkle_parity(bus.graph())?;
+        }
+
         Ok(())
     }
 }

@@ -3,7 +3,9 @@
 #![cfg(feature = "server")]
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use aecr_pig::{
@@ -11,10 +13,13 @@ use aecr_pig::{
     NodePayload, PigNode, RevisionId, Sha256Hasher, VerificationPipeline, VerificationTier,
 };
 use aecr_sync::{
-    AcquireWorksetRequest, CdeState, ContainerId, ContainerMetadata, DeltaEnvelope, HealthResponse,
-    PushDeltaRequest, PushDeltaResponse, ReleaseWorksetRequest, RoomStateResponse, SuitabilityCode,
-    SyncApplyOutcome, SyncEvent, SyncServerState, apply_delta, export_delta, promote_to_published,
-    promote_to_shared, serve_bound,
+    AcquireWorksetRequest, BorrowRequest, CdeState, ContainerId, ContainerMetadata,
+    CreateProjectRequest, DeltaEnvelope, ForceRelinquishRequest, ForceRelinquishResponse,
+    GrantBorrowRequest, GrantBorrowResponse, HealthResponse, ListProjectsResponse, ProjectSummary,
+    PromoteContainerRequest, PromoteContainerResponse, PushDeltaRequest, PushDeltaResponse,
+    ReleaseWorksetRequest, RequestBorrowResponse, RoomStateResponse, SuitabilityCode,
+    SyncApplyOutcome, SyncEvent, SyncServer, SyncServerState, apply_delta, export_delta,
+    promote_to_published, promote_to_shared, serve_bound,
 };
 use axum::body::Bytes;
 use axum::http::{Method, Request, StatusCode, header};
@@ -108,6 +113,61 @@ impl TestServer {
         }
         self.handle.await??;
         Ok(())
+    }
+}
+
+struct TestMultiServer {
+    addr: SocketAddr,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    handle: JoinHandle<Result<(), std::io::Error>>,
+}
+
+impl TestMultiServer {
+    async fn start(server: SyncServer) -> TestResult<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            server
+                .serve_bound(listener, async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+        });
+        Ok(Self {
+            addr,
+            shutdown_tx: Some(shutdown_tx),
+            handle,
+        })
+    }
+
+    async fn shutdown(mut self) -> TestResult {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        self.handle.await??;
+        Ok(())
+    }
+}
+
+static TEMP_DB_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDbGuard(PathBuf);
+
+impl TempDbGuard {
+    fn new(label: &str) -> Self {
+        let seq = TEMP_DB_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "aecr_sync_integ_{label}_{}_{seq}.redb",
+            std::process::id()
+        ));
+        Self(path)
+    }
+}
+
+impl Drop for TempDbGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -719,4 +779,418 @@ async fn immutable_published_container_rejects_acquire_and_push_with_409_conflic
     assert_eq!(push_status, StatusCode::CONFLICT);
 
     server.shutdown().await
+}
+
+#[tokio::test]
+async fn redb_server_persists_commits_root_hash_and_borrow_leases_across_restart() -> TestResult {
+    let db_guard = TempDbGuard::new("restart_roundtrip");
+    let container_id = ContainerId::parse("PRJ1-ARC-ZZ-01-M3-A-0001")?;
+    let project_id = "tower-a";
+
+    let expected_root;
+    let commit1_root;
+
+    {
+        let server1 = SyncServer::open(&db_guard.0)?;
+        let http1 = TestMultiServer::start(server1.clone()).await?;
+
+        // 1. Create room via POST /v1/projects
+        let (create_status, create_bytes) = post_json(
+            http1.addr,
+            "/v1/projects",
+            &CreateProjectRequest {
+                project_id: Some(project_id.to_owned()),
+                container_id: container_id.clone(),
+                revision: Some("P01.01".to_owned()),
+                snapshot: None,
+            },
+        )
+        .await?;
+        assert_eq!(create_status, StatusCode::CREATED);
+        let created: ProjectSummary = serde_json::from_slice(&create_bytes)?;
+        assert_eq!(created.project_id, project_id);
+
+        // 2. Push 3 commits sequentially from client bus
+        let mut client_bus = CommandBus::new();
+        let alice = ActorId::new("alice");
+        let _ = client_bus.apply_batch(
+            alice.clone(),
+            100,
+            vec![
+                Command::UpsertNode {
+                    node: sample_box(1, 3.0),
+                },
+                Command::UpsertNode {
+                    node: sample_box(2, 4.0),
+                },
+            ],
+        )?;
+        commit1_root = client_bus.graph().root_hash();
+        let (p1_status, _) = post_json(
+            http1.addr,
+            &format!("/v1/projects/{project_id}/delta/push"),
+            &PushDeltaRequest {
+                actor: alice.clone(),
+                envelope: export_delta(&client_bus, ContentHash::ZERO)?,
+            },
+        )
+        .await?;
+        assert_eq!(p1_status, StatusCode::OK);
+
+        let _ = client_bus.apply(
+            alice.clone(),
+            200,
+            Command::SetPayload {
+                id: NodeId(1),
+                payload: NodePayload::BoxSolid {
+                    origin: [0.0, 0.0, 0.0],
+                    size: [5.5, 0.25, 3.0],
+                },
+            },
+        )?;
+        let _ = client_bus.apply(
+            alice.clone(),
+            300,
+            Command::UpsertNode {
+                node: sample_box(3, 2.25),
+            },
+        )?;
+        expected_root = client_bus.graph().root_hash();
+        let (p2_status, p2_bytes) = post_json(
+            http1.addr,
+            &format!("/v1/projects/{project_id}/delta/push"),
+            &PushDeltaRequest {
+                actor: alice.clone(),
+                envelope: export_delta(&client_bus, commit1_root)?,
+            },
+        )
+        .await?;
+        assert_eq!(p2_status, StatusCode::OK);
+        let p2_resp: PushDeltaResponse = serde_json::from_slice(&p2_bytes)?;
+        assert_eq!(p2_resp.revision, RevisionId(3));
+        assert_eq!(p2_resp.root_hash, expected_root.to_hex());
+
+        // 3. Acquire exclusive borrow lease and queue a borrow request
+        let (acq_status, _) = post_json(
+            http1.addr,
+            &format!("/v1/projects/{project_id}/worksets/acquire"),
+            &AcquireWorksetRequest {
+                actor: alice,
+                nodes: vec![1, 2],
+                timestamp_utc_ns: 400,
+            },
+        )
+        .await?;
+        assert_eq!(acq_status, StatusCode::OK);
+
+        let (req_status, _) = post_json(
+            http1.addr,
+            &format!("/v1/projects/{project_id}/worksets/request-borrow"),
+            &BorrowRequest {
+                requester: ActorId::new("bob"),
+                node_id: NodeId(1),
+                requested_at_ms: 500,
+                reason: "adjust partition width".to_owned(),
+            },
+        )
+        .await?;
+        assert_eq!(req_status, StatusCode::OK);
+
+        // Drop HTTP server and SyncServer completely before reopening from disk
+        http1.shutdown().await?;
+        drop(server1);
+    }
+
+    // 4. Reopen SyncServer::open(path) and verify commits, root_hash, and borrow leases survive
+    let server2 = SyncServer::open(&db_guard.0)?;
+    let http2 = TestMultiServer::start(server2).await?;
+
+    let (list_status, list_resp): (StatusCode, ListProjectsResponse) =
+        get_json(http2.addr, "/v1/projects").await?;
+    assert_eq!(list_status, StatusCode::OK);
+    assert_eq!(list_resp.projects.len(), 1);
+    assert_eq!(
+        list_resp.projects.first().map(|p| p.project_id.as_str()),
+        Some(project_id)
+    );
+
+    let (health_status, health): (StatusCode, HealthResponse) =
+        get_json(http2.addr, &format!("/v1/projects/{project_id}/health")).await?;
+    assert_eq!(health_status, StatusCode::OK);
+    assert_eq!(health.revision, RevisionId(3));
+    assert_eq!(health.root_hash, expected_root.to_hex());
+
+    let (state_status, room_state): (StatusCode, RoomStateResponse) =
+        get_json(http2.addr, &format!("/v1/projects/{project_id}/state")).await?;
+    assert_eq!(state_status, StatusCode::OK);
+    assert_eq!(room_state.snapshot.root_hash, expected_root);
+    assert_eq!(room_state.snapshot.nodes.len(), 3);
+    assert_eq!(
+        room_state.leases.get(&NodeId(1)).map(|l| l.owner.as_str()),
+        Some("alice")
+    );
+    assert_eq!(
+        room_state.leases.get(&NodeId(2)).map(|l| l.owner.as_str()),
+        Some("alice")
+    );
+    assert_eq!(room_state.pending_requests.len(), 1);
+    assert_eq!(
+        room_state
+            .pending_requests
+            .first()
+            .map(|r| r.requester.as_str()),
+        Some("bob")
+    );
+
+    // Full delta history survives restart (pull from ZERO and from commit1_root).
+    let (delta_status, full_delta): (StatusCode, DeltaEnvelope) = get_json(
+        http2.addr,
+        &format!(
+            "/v1/projects/{project_id}/delta?since={}",
+            ContentHash::ZERO.to_hex()
+        ),
+    )
+    .await?;
+    assert_eq!(delta_status, StatusCode::OK);
+    assert_eq!(full_delta.records.len(), 3);
+    assert_eq!(full_delta.target_root_hash, expected_root);
+
+    let mut fresh_client = CommandBus::new();
+    let outcome = apply_delta(&mut fresh_client, &full_delta)?;
+    assert_eq!(
+        outcome,
+        SyncApplyOutcome::FastForwarded {
+            applied_records: 3,
+            new_root_hash: expected_root,
+        }
+    );
+
+    // Surviving lease blocks Bob from acquiring NodeId(1) after restart -> 423 Locked.
+    let (bob_acq_status, _) = post_json(
+        http2.addr,
+        &format!("/v1/projects/{project_id}/worksets/acquire"),
+        &AcquireWorksetRequest {
+            actor: ActorId::new("bob"),
+            nodes: vec![1],
+            timestamp_utc_ns: 600,
+        },
+    )
+    .await?;
+    assert_eq!(bob_acq_status, StatusCode::LOCKED);
+
+    // Ephemeral SyncServer::new() remains isolated in memory.
+    let ephemeral = SyncServer::new();
+    assert!(ephemeral.list_rooms()?.is_empty());
+
+    http2.shutdown().await
+}
+
+#[tokio::test]
+async fn project_workset_queue_force_relinquish_and_remote_cde_promotion_persist() -> TestResult {
+    let db_guard = TempDbGuard::new("workset_and_promote");
+    let project_id = "bridge-west";
+    let container_id = ContainerId::parse("BRG1-STR-ZZ-01-M3-S-0001")?;
+    let alice = ActorId::new("alice");
+    let bob = ActorId::new("bob");
+    let carol = ActorId::new("carol");
+    let admin = ActorId::new("bim-admin");
+
+    {
+        let server = SyncServer::open(&db_guard.0)?;
+        let mut bus = CommandBus::new();
+        let _ = bus.apply(
+            alice.clone(),
+            100,
+            Command::UpsertNode {
+                node: sample_box(10, 4.0),
+            },
+        )?;
+        let meta = ContainerMetadata::new_wip(
+            container_id,
+            "P01.01",
+            bus.graph().revision(),
+            bus.graph().root_hash(),
+        );
+        let _ = server.create_room(project_id, bus, meta)?;
+        let http = TestMultiServer::start(server.clone()).await?;
+
+        // Alice acquires NodeId(10); Bob requests borrow; Carol cannot grant; Alice grants to Bob.
+        let (acq_status, _) = post_json(
+            http.addr,
+            &format!("/v1/projects/{project_id}/worksets/acquire"),
+            &AcquireWorksetRequest {
+                actor: alice.clone(),
+                nodes: vec![10],
+                timestamp_utc_ns: 200,
+            },
+        )
+        .await?;
+        assert_eq!(acq_status, StatusCode::OK);
+
+        let (req_status, req_bytes) = post_json(
+            http.addr,
+            &format!("/v1/projects/{project_id}/worksets/request-borrow"),
+            &BorrowRequest {
+                requester: bob.clone(),
+                node_id: NodeId(10),
+                requested_at_ms: 300,
+                reason: "update girder depth".to_owned(),
+            },
+        )
+        .await?;
+        assert_eq!(req_status, StatusCode::OK);
+        let req_resp: RequestBorrowResponse = serde_json::from_slice(&req_bytes)?;
+        assert_eq!(req_resp.pending_requests.len(), 1);
+
+        let (bad_grant_status, _) = post_json(
+            http.addr,
+            &format!("/v1/projects/{project_id}/worksets/grant-borrow"),
+            &GrantBorrowRequest {
+                granter: carol,
+                requester: bob.clone(),
+                node_id: NodeId(10),
+                timestamp_utc_ns: 400,
+            },
+        )
+        .await?;
+        assert_eq!(bad_grant_status, StatusCode::LOCKED);
+
+        let (grant_status, grant_bytes) = post_json(
+            http.addr,
+            &format!("/v1/projects/{project_id}/worksets/grant-borrow"),
+            &GrantBorrowRequest {
+                granter: alice.clone(),
+                requester: bob.clone(),
+                node_id: NodeId(10),
+                timestamp_utc_ns: 450,
+            },
+        )
+        .await?;
+        assert_eq!(grant_status, StatusCode::OK);
+        let grant_resp: GrantBorrowResponse = serde_json::from_slice(&grant_bytes)?;
+        assert_eq!(grant_resp.lease.owner, bob);
+
+        // Admin force-relinquish rejects empty reason, succeeds with valid reason.
+        let (bad_force_status, _) = post_json(
+            http.addr,
+            &format!("/v1/projects/{project_id}/worksets/force-relinquish"),
+            &ForceRelinquishRequest {
+                admin: admin.clone(),
+                node_id: NodeId(10),
+                reason: "   ".to_owned(),
+            },
+        )
+        .await?;
+        assert_eq!(bad_force_status, StatusCode::BAD_REQUEST);
+
+        let (force_status, force_bytes) = post_json(
+            http.addr,
+            &format!("/v1/projects/{project_id}/worksets/force-relinquish"),
+            &ForceRelinquishRequest {
+                admin,
+                node_id: NodeId(10),
+                reason: "shift handover".to_owned(),
+            },
+        )
+        .await?;
+        assert_eq!(force_status, StatusCode::OK);
+        let force_resp: ForceRelinquishResponse = serde_json::from_slice(&force_bytes)?;
+        assert_eq!(force_resp.evicted.map(|l| l.owner), Some(bob));
+
+        // Remote CDE promotion: unchecked pipeline blocks Shared -> passing pipeline promotes to
+        // Shared -> Published locks container.
+        let mut failing_pipeline = VerificationPipeline::new();
+        failing_pipeline.register_check(CheckKind::BrepRebuild, VerificationTier::Tier1Commit);
+        let (blocked_status, _) = post_json(
+            http.addr,
+            &format!("/v1/projects/{project_id}/containers/promote"),
+            &PromoteContainerRequest {
+                target_state: CdeState::Shared,
+                actor: alice.clone(),
+                suitability: SuitabilityCode::S1,
+                timestamp_utc_ns: 500,
+                note: "unchecked".to_owned(),
+                pipeline: Some(failing_pipeline.clone()),
+                orphaned_anchors: 0,
+                published_revision: None,
+            },
+        )
+        .await?;
+        assert_eq!(blocked_status, StatusCode::BAD_REQUEST);
+
+        assert!(failing_pipeline.record_result(
+            CheckKind::BrepRebuild,
+            RevisionId(1),
+            RevisionId(1),
+            Vec::new(),
+        ));
+        let (shared_status, shared_bytes) = post_json(
+            http.addr,
+            &format!("/v1/projects/{project_id}/containers/promote"),
+            &PromoteContainerRequest {
+                target_state: CdeState::Shared,
+                actor: alice.clone(),
+                suitability: SuitabilityCode::S1,
+                timestamp_utc_ns: 600,
+                note: "coordination ready".to_owned(),
+                pipeline: Some(failing_pipeline),
+                orphaned_anchors: 0,
+                published_revision: None,
+            },
+        )
+        .await?;
+        assert_eq!(shared_status, StatusCode::OK);
+        let shared_resp: PromoteContainerResponse = serde_json::from_slice(&shared_bytes)?;
+        assert_eq!(shared_resp.metadata.state, CdeState::Shared);
+
+        let (pub_status, pub_bytes) = post_json(
+            http.addr,
+            &format!("/v1/projects/{project_id}/containers/promote"),
+            &PromoteContainerRequest {
+                target_state: CdeState::Published,
+                actor: alice.clone(),
+                suitability: SuitabilityCode::A1,
+                timestamp_utc_ns: 700,
+                note: "approved for construction".to_owned(),
+                pipeline: None,
+                orphaned_anchors: 0,
+                published_revision: Some("C01".to_owned()),
+            },
+        )
+        .await?;
+        assert_eq!(pub_status, StatusCode::OK);
+        let pub_resp: PromoteContainerResponse = serde_json::from_slice(&pub_bytes)?;
+        assert_eq!(pub_resp.metadata.state, CdeState::Published);
+        assert_eq!(pub_resp.metadata.revision, "C01");
+
+        http.shutdown().await?;
+        drop(server);
+    }
+
+    // Reopen and verify CDE metadata, audit trail, empty leases, and immutability survive.
+    let reopened = SyncServer::open(&db_guard.0)?;
+    let http2 = TestMultiServer::start(reopened).await?;
+
+    let (state_status, room_state): (StatusCode, RoomStateResponse) =
+        get_json(http2.addr, &format!("/v1/projects/{project_id}/state")).await?;
+    assert_eq!(state_status, StatusCode::OK);
+    assert_eq!(room_state.metadata.state, CdeState::Published);
+    assert_eq!(room_state.metadata.revision, "C01");
+    assert_eq!(room_state.metadata.audit_trail.len(), 2);
+    assert!(room_state.leases.is_empty());
+    assert!(room_state.pending_requests.is_empty());
+
+    let (locked_acq, _) = post_json(
+        http2.addr,
+        &format!("/v1/projects/{project_id}/worksets/acquire"),
+        &AcquireWorksetRequest {
+            actor: alice,
+            nodes: vec![10],
+            timestamp_utc_ns: 800,
+        },
+    )
+    .await?;
+    assert_eq!(locked_acq, StatusCode::CONFLICT);
+
+    http2.shutdown().await
 }

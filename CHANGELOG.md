@@ -7,6 +7,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `aecr-sync`: add durable `redb`-backed `SyncServer::open(path)` persisting rooms, `CommandBus` history, `WorksetRegistry` borrow leases/requests, and `ContainerMetadata` across restarts, plus HTTP routes for borrow request/grant, admin force-relinquish, and remote CDE container promotion.
+- `aecr::coordination`: add pure-Rust `flate2` Deflate (`method 8`) `.bcfzip` export and streaming `Stored (0)` / `Deflate (8)` import with CRC-32 verification.
+
+### Changed
+
+- `aecr-pig`: replace full-graph undo cloning with `UndoDeltaFrame` per-node diffs and incremental `PigGraph::recompute_dirty_hashes` maintaining bit-exact Merkle `root_hash` parity.
+
 ## [0.10.0] - 2026-12-06
 
 ### Added

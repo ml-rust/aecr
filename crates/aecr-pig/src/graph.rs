@@ -158,13 +158,53 @@ pub struct PigSnapshot {
 }
 
 /// Directed acyclic Parametric Intent Graph with deterministic Merkle content addressing.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct PigGraph {
     revision: RevisionId,
     root_hash: ContentHash,
     nodes: BTreeMap<NodeId, PigNode>,
     dirty_set: BTreeSet<NodeId>,
     bim_context: ProjectBimContext,
+    dependents: BTreeMap<NodeId, BTreeSet<NodeId>>,
+}
+
+impl PartialEq for PigGraph {
+    fn eq(&self, other: &Self) -> bool {
+        self.revision == other.revision
+            && self.root_hash == other.root_hash
+            && self.nodes == other.nodes
+            && self.dirty_set == other.dirty_set
+            && self.bim_context == other.bim_context
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedPigGraph {
+    snapshot: PigSnapshot,
+    dirty_set: BTreeSet<NodeId>,
+}
+
+impl Serialize for PigGraph {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let persisted = PersistedPigGraph {
+            snapshot: self.snapshot(),
+            dirty_set: self.dirty_set.clone(),
+        };
+        persisted.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PigGraph {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let persisted = PersistedPigGraph::deserialize(deserializer)?;
+        Ok(Self::from_persisted_parts_inner(
+            persisted.snapshot.revision,
+            persisted.snapshot.root_hash,
+            persisted.snapshot.nodes,
+            persisted.dirty_set,
+            persisted.snapshot.bim_context,
+        ))
+    }
 }
 
 impl PigGraph {
@@ -189,12 +229,20 @@ impl PigGraph {
         let id = node.id;
         self.upsert_node_deferred(node)?;
         self.mark_dirty_closure(&[id], &[]);
-        self.recompute_hashes();
+        self.recompute_dirty_hashes(&[id]);
         self.revision = self.revision.next();
         Ok(())
     }
 
     pub(crate) fn upsert_node_deferred(&mut self, node: PigNode) -> Result<(), PigError> {
+        self.upsert_node_deferred_tracked(node, None)
+    }
+
+    pub(crate) fn upsert_node_deferred_tracked(
+        &mut self,
+        node: PigNode,
+        mut pre_dirty: Option<&mut BTreeMap<NodeId, bool>>,
+    ) -> Result<(), PigError> {
         let _ = node.guid.to_ifc_guid()?;
         validate_payload(&node.payload)?;
         for anchor in &node.anchors {
@@ -203,16 +251,25 @@ impl PigGraph {
         self.check_no_cycle(node.id, &node.inputs)?;
 
         let id = node.id;
+        let new_inputs = node.inputs.clone();
         if self.nodes.contains_key(&id) {
             let old_dependents = self.transitive_downstream_from(&[id]);
-            self.nodes.insert(id, node);
+            if let Some(old_node) = self.nodes.insert(id, node) {
+                self.remove_reverse_edges(id, &old_node.inputs);
+            }
+            self.add_reverse_edges(id, &new_inputs);
             for dep_id in old_dependents {
                 if self.nodes.contains_key(&dep_id) {
+                    if let Some(pd) = pre_dirty.as_deref_mut() {
+                        pd.entry(dep_id)
+                            .or_insert_with(|| self.dirty_set.contains(&dep_id));
+                    }
                     self.dirty_set.insert(dep_id);
                 }
             }
         } else {
             self.nodes.insert(id, node);
+            self.add_reverse_edges(id, &new_inputs);
         }
         Ok(())
     }
@@ -222,12 +279,20 @@ impl PigGraph {
     /// Marks remaining transitive downstream dependents dirty and recomputes hashes.
     pub fn remove_node(&mut self, id: NodeId) -> Result<PigNode, PigError> {
         let removed = self.remove_node_deferred(id)?;
-        self.recompute_hashes();
+        self.recompute_dirty_hashes(&[id]);
         self.revision = self.revision.next();
         Ok(removed)
     }
 
     pub(crate) fn remove_node_deferred(&mut self, id: NodeId) -> Result<PigNode, PigError> {
+        self.remove_node_deferred_tracked(id, None)
+    }
+
+    pub(crate) fn remove_node_deferred_tracked(
+        &mut self,
+        id: NodeId,
+        mut pre_dirty: Option<&mut BTreeMap<NodeId, bool>>,
+    ) -> Result<PigNode, PigError> {
         if !self.nodes.contains_key(&id) {
             return Err(PigError::NodeNotFound(id));
         }
@@ -235,10 +300,18 @@ impl PigGraph {
         let Some(removed) = self.nodes.remove(&id) else {
             return Err(PigError::NodeNotFound(id));
         };
+        self.remove_reverse_edges(id, &removed.inputs);
+        if let Some(pd) = pre_dirty.as_deref_mut() {
+            pd.entry(id).or_insert_with(|| self.dirty_set.contains(&id));
+        }
         self.dirty_set.remove(&id);
         self.bim_context.node_meta.remove(&id);
         for dep_id in downstream {
             if dep_id != id && self.nodes.contains_key(&dep_id) {
+                if let Some(pd) = pre_dirty.as_deref_mut() {
+                    pd.entry(dep_id)
+                        .or_insert_with(|| self.dirty_set.contains(&dep_id));
+                }
                 self.dirty_set.insert(dep_id);
             }
         }
@@ -249,7 +322,7 @@ impl PigGraph {
     pub fn set_payload(&mut self, id: NodeId, payload: NodePayload) -> Result<(), PigError> {
         self.set_payload_deferred(id, payload)?;
         self.mark_dirty_closure(&[id], &[]);
-        self.recompute_hashes();
+        self.recompute_dirty_hashes(&[id]);
         self.revision = self.revision.next();
         Ok(())
     }
@@ -271,7 +344,7 @@ impl PigGraph {
     pub fn attach_anchor(&mut self, id: NodeId, anchor: DatumAnchor) -> Result<(), PigError> {
         self.attach_anchor_deferred(id, anchor)?;
         self.mark_dirty_closure(&[id], &[]);
-        self.recompute_hashes();
+        self.recompute_dirty_hashes(&[id]);
         self.revision = self.revision.next();
         Ok(())
     }
@@ -298,7 +371,7 @@ impl PigGraph {
     ) -> Result<(), PigError> {
         self.rehost_anchor_deferred(id, anchor_index, new_anchor)?;
         self.mark_dirty_closure(&[id], &[]);
-        self.recompute_hashes();
+        self.recompute_dirty_hashes(&[id]);
         self.revision = self.revision.next();
         Ok(())
     }
@@ -369,6 +442,42 @@ impl PigGraph {
         }
     }
 
+    /// Reconstructs a [`PigGraph`] from a [`PigSnapshot`] after validating acyclicity and root hash.
+    pub fn from_snapshot(snapshot: PigSnapshot) -> Result<Self, PigError> {
+        if !snapshot.nodes.is_empty() {
+            let topo = kahn_topo_sort(&snapshot.nodes, None)?;
+            for id in topo {
+                if let Some(node) = snapshot.nodes.get(&id) {
+                    let _ = node.guid.to_ifc_guid()?;
+                    validate_payload(&node.payload)?;
+                    for anchor in &node.anchors {
+                        validate_anchor(anchor)?;
+                    }
+                    let expected = compute_node_hash(node, &snapshot.nodes);
+                    if expected != node.content_hash {
+                        return Err(PigError::InvalidParameter(format!(
+                            "snapshot node {id} content_hash mismatch"
+                        )));
+                    }
+                }
+            }
+        }
+        let expected_root = compute_root_hash_with_bim(&snapshot.nodes, &snapshot.bim_context);
+        if expected_root != snapshot.root_hash {
+            return Err(PigError::InvalidParameter(format!(
+                "snapshot root_hash mismatch: expected {expected_root}, got {}",
+                snapshot.root_hash
+            )));
+        }
+        Ok(Self::from_persisted_parts_inner(
+            snapshot.revision,
+            snapshot.root_hash,
+            snapshot.nodes,
+            BTreeSet::new(),
+            snapshot.bim_context,
+        ))
+    }
+
     /// Returns the project-wide [`ProjectBimContext`] for this graph.
     #[inline]
     pub fn bim_context(&self) -> &ProjectBimContext {
@@ -396,7 +505,7 @@ impl PigGraph {
             self.bim_context.node_meta.insert(id, meta);
         }
         self.mark_dirty_closure(&[id], &[]);
-        self.recompute_hashes();
+        self.recompute_dirty_hashes(&[]);
         self.revision = self.revision.next();
         Ok(())
     }
@@ -410,7 +519,7 @@ impl PigGraph {
     /// Replaces the project construction [`PhaseDefinition`] list and updates hashes and revision.
     pub fn set_phases(&mut self, phases: Vec<PhaseDefinition>) {
         self.bim_context.phases = phases;
-        self.recompute_hashes();
+        self.recompute_dirty_hashes(&[]);
         self.revision = self.revision.next();
     }
 
@@ -423,7 +532,7 @@ impl PigGraph {
     /// Replaces the project [`DesignOption`] definitions and updates hashes and revision.
     pub fn set_design_options(&mut self, options: Vec<DesignOption>) {
         self.bim_context.design_options = options;
-        self.recompute_hashes();
+        self.recompute_dirty_hashes(&[]);
         self.revision = self.revision.next();
     }
 
@@ -436,7 +545,7 @@ impl PigGraph {
     /// Replaces the project named [`WorksetDefinition`] list and updates hashes and revision.
     pub fn set_worksets(&mut self, worksets: Vec<WorksetDefinition>) {
         self.bim_context.worksets = worksets;
-        self.recompute_hashes();
+        self.recompute_dirty_hashes(&[]);
         self.revision = self.revision.next();
     }
 
@@ -449,7 +558,7 @@ impl PigGraph {
     /// Validates and updates the project [`SharedCoordinates`], updating hashes and revision.
     pub fn set_shared_coords(&mut self, coords: SharedCoordinates) -> Result<(), PigError> {
         self.set_shared_coords_deferred(coords)?;
-        self.recompute_hashes();
+        self.recompute_dirty_hashes(&[]);
         self.revision = self.revision.next();
         Ok(())
     }
@@ -509,17 +618,72 @@ impl PigGraph {
 
     pub(crate) fn finalize_mutation(&mut self, seeds: &[NodeId], new_revision: RevisionId) {
         self.mark_dirty_closure(seeds, &[]);
-        self.recompute_hashes();
+        self.recompute_dirty_hashes(seeds);
         self.revision = new_revision;
     }
 
-    pub(crate) fn restore_snapshot(&mut self, snapshot: PigSnapshot, dirty_seeds: &[NodeId]) {
-        self.revision = snapshot.revision;
-        self.root_hash = snapshot.root_hash;
-        self.nodes = snapshot.nodes;
-        self.bim_context = snapshot.bim_context;
+    pub(crate) fn apply_node_delta_raw(&mut self, id: NodeId, target: Option<PigNode>) {
+        if let Some(prev) = self.nodes.remove(&id) {
+            self.remove_reverse_edges(id, &prev.inputs);
+        }
+        if let Some(node) = target {
+            let inputs = node.inputs.clone();
+            self.nodes.insert(id, node);
+            self.add_reverse_edges(id, &inputs);
+        }
+    }
+
+    pub(crate) fn apply_node_meta_raw(&mut self, id: NodeId, meta: Option<NodeBimMeta>) {
+        match meta {
+            Some(m) if m != NodeBimMeta::default() => {
+                self.bim_context.node_meta.insert(id, m);
+            }
+            _ => {
+                self.bim_context.node_meta.remove(&id);
+            }
+        }
+    }
+
+    pub(crate) fn set_shared_coords_raw(&mut self, coords: SharedCoordinates) {
+        self.bim_context.shared_coords = coords;
+    }
+
+    pub(crate) fn set_revision_raw(&mut self, revision: RevisionId) {
+        self.revision = revision;
+    }
+
+    pub(crate) fn restore_dirty_flags(&mut self, pre_dirty: BTreeMap<NodeId, bool>) {
+        for (id, was_dirty) in pre_dirty {
+            if was_dirty {
+                self.dirty_set.insert(id);
+            } else {
+                self.dirty_set.remove(&id);
+            }
+        }
+    }
+
+    pub(crate) fn reset_dirty_set(&mut self, dirty_seeds: &[NodeId]) {
         self.dirty_set.clear();
         self.mark_dirty_closure(dirty_seeds, &[]);
+    }
+
+    fn from_persisted_parts_inner(
+        revision: RevisionId,
+        root_hash: ContentHash,
+        nodes: BTreeMap<NodeId, PigNode>,
+        dirty_set: BTreeSet<NodeId>,
+        bim_context: ProjectBimContext,
+    ) -> Self {
+        let mut graph = Self {
+            revision,
+            root_hash,
+            nodes,
+            dirty_set,
+            bim_context,
+            dependents: BTreeMap::new(),
+        };
+        graph.rebuild_dependents();
+        graph
     }
 
     #[cfg(feature = "store")]
@@ -530,20 +694,13 @@ impl PigGraph {
         dirty_set: BTreeSet<NodeId>,
         bim_context: ProjectBimContext,
     ) -> Self {
-        Self {
-            revision,
-            root_hash,
-            nodes,
-            dirty_set,
-            bim_context,
-        }
+        Self::from_persisted_parts_inner(revision, root_hash, nodes, dirty_set, bim_context)
     }
 
     pub(crate) fn transitive_downstream_from(&self, seeds: &[NodeId]) -> Vec<NodeId> {
         if seeds.is_empty() {
             return Vec::new();
         }
-        let dependents = self.build_dependents_map(None);
 
         let mut visited: BTreeSet<NodeId> = BTreeSet::new();
         let mut stack: Vec<NodeId> = Vec::new();
@@ -553,7 +710,7 @@ impl PigGraph {
             }
         }
         while let Some(cur) = stack.pop() {
-            if let Some(children) = dependents.get(&cur) {
+            if let Some(children) = self.dependents.get(&cur) {
                 for &child in children {
                     if visited.insert(child) {
                         stack.push(child);
@@ -564,17 +721,30 @@ impl PigGraph {
         visited.into_iter().collect()
     }
 
-    fn build_dependents_map(&self, skip_id: Option<NodeId>) -> BTreeMap<NodeId, Vec<NodeId>> {
-        let mut dependents: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
-        for (&uid, node) in &self.nodes {
-            if skip_id == Some(uid) {
-                continue;
-            }
-            for &dep in &node.inputs {
-                dependents.entry(dep).or_default().push(uid);
+    fn remove_reverse_edges(&mut self, child_id: NodeId, inputs: &[NodeId]) {
+        for &dep in inputs {
+            if let Some(children) = self.dependents.get_mut(&dep) {
+                children.remove(&child_id);
+                if children.is_empty() {
+                    self.dependents.remove(&dep);
+                }
             }
         }
-        dependents
+    }
+
+    fn add_reverse_edges(&mut self, child_id: NodeId, inputs: &[NodeId]) {
+        for &dep in inputs {
+            self.dependents.entry(dep).or_default().insert(child_id);
+        }
+    }
+
+    fn rebuild_dependents(&mut self) {
+        self.dependents.clear();
+        for (&uid, node) in &self.nodes {
+            for &dep in &node.inputs {
+                self.dependents.entry(dep).or_default().insert(uid);
+            }
+        }
     }
 
     fn check_no_cycle(&self, target_id: NodeId, new_inputs: &[NodeId]) -> Result<(), PigError> {
@@ -589,14 +759,12 @@ impl PigGraph {
         }
 
         let input_set: HashSet<NodeId> = new_inputs.iter().copied().collect();
-        let dependents = self.build_dependents_map(Some(target_id));
-
         let mut visited: HashSet<NodeId> = HashSet::new();
         let mut stack: Vec<NodeId> = vec![target_id];
         visited.insert(target_id);
 
         while let Some(cur) = stack.pop() {
-            if let Some(children) = dependents.get(&cur) {
+            if let Some(children) = self.dependents.get(&cur) {
                 for &child in children {
                     if input_set.contains(&child) {
                         return Err(PigError::CycleDetected {
@@ -626,7 +794,53 @@ impl PigGraph {
         }
     }
 
-    fn recompute_hashes(&mut self) {
+    /// Incrementally updates `content_hash` only for `dirty_roots` and their topological
+    /// descendants, then recomputes `root_hash` to match full graph hashing bit-for-bit.
+    pub fn recompute_dirty_hashes(&mut self, dirty_roots: &[NodeId]) {
+        if !dirty_roots.is_empty() && !self.nodes.is_empty() {
+            let mut visited: BTreeSet<NodeId> = BTreeSet::new();
+            let mut stack: Vec<NodeId> = Vec::with_capacity(dirty_roots.len());
+            let mut closure: BTreeSet<NodeId> = BTreeSet::new();
+
+            for &root in dirty_roots {
+                if visited.insert(root) {
+                    stack.push(root);
+                }
+            }
+
+            while let Some(cur) = stack.pop() {
+                if self.nodes.contains_key(&cur) {
+                    closure.insert(cur);
+                }
+                if let Some(children) = self.dependents.get(&cur) {
+                    for &child in children {
+                        if visited.insert(child) {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+
+            if !closure.is_empty() {
+                let topo_order = kahn_topo_sort(&self.nodes, Some(&closure))
+                    .unwrap_or_else(|_| closure.iter().copied().collect());
+
+                for id in topo_order {
+                    if let Some(node) = self.nodes.get(&id) {
+                        let hash = compute_node_hash(node, &self.nodes);
+                        if let Some(mut_node) = self.nodes.get_mut(&id) {
+                            mut_node.content_hash = hash;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.root_hash = compute_root_hash_with_bim(&self.nodes, &self.bim_context);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recompute_hashes(&mut self) {
         if !self.nodes.is_empty() {
             let topo_order = kahn_topo_sort(&self.nodes, None)
                 .unwrap_or_else(|_| self.nodes.keys().copied().collect());
@@ -1538,6 +1752,58 @@ mod tests {
                 .is_err()
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_dirty_hashes_match_full_recompute_on_diamond_and_removals()
+    -> Result<(), PigError> {
+        let mut graph = PigGraph::new();
+        // Diamond DAG: 1 -> {2, 3} -> 4 -> 5, plus dangling input 99 on 6, plus unrelated 7..=20.
+        graph.upsert_node(make_param_node(1, 1.0, vec![]))?;
+        graph.upsert_node(make_param_node(2, 2.0, vec![NodeId(1)]))?;
+        graph.upsert_node(make_param_node(3, 3.0, vec![NodeId(1)]))?;
+        graph.upsert_node(make_param_node(4, 4.0, vec![NodeId(2), NodeId(3)]))?;
+        graph.upsert_node(make_param_node(5, 5.0, vec![NodeId(4)]))?;
+        graph.upsert_node(make_param_node(6, 6.0, vec![NodeId(99)]))?;
+        for id in 7..=20 {
+            graph.upsert_node(make_param_node(id, id as f64, vec![]))?;
+        }
+
+        let assert_parity = |g: &PigGraph| -> Result<(), PigError> {
+            let mut full = g.clone();
+            full.recompute_hashes();
+            assert_eq!(g.root_hash(), full.root_hash());
+            for (&id, node) in g.nodes() {
+                let full_node = full.get(id).ok_or(PigError::NodeNotFound(id))?;
+                assert_eq!(node.content_hash, full_node.content_hash);
+            }
+            Ok(())
+        };
+
+        assert_parity(&graph)?;
+
+        // Mutate root 1 -> updates 1, 2, 3, 4, 5 via dirty closure.
+        graph.set_payload(
+            NodeId(1),
+            NodePayload::ScalarParam {
+                value: 11.5,
+                unit: "m".to_owned(),
+            },
+        )?;
+        assert_parity(&graph)?;
+
+        // Materialize previously dangling input 99 -> updates 99 and descendant 6.
+        graph.upsert_node(make_param_node(99, 99.0, vec![]))?;
+        assert_parity(&graph)?;
+
+        // Remove 99 -> updates descendant 6 back to zero input hash.
+        let _ = graph.remove_node(NodeId(99))?;
+        assert_parity(&graph)?;
+
+        // Remove branch 3 in diamond -> 4 and 5 recompute cleanly.
+        let _ = graph.remove_node(NodeId(3))?;
+        assert_parity(&graph)?;
         Ok(())
     }
 }

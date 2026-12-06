@@ -1,21 +1,34 @@
 //! ISO 19650 Common Data Environment, promotion gates, workset borrow leases, and Merkle delta sync.
 
+#![forbid(unsafe_code)]
+
 pub mod delta;
 pub mod error;
 pub mod gate;
 pub mod iso19650;
 #[cfg(feature = "server")]
+pub mod protocol;
+pub mod room;
+#[cfg(feature = "server")]
 pub mod server;
+#[cfg(feature = "store")]
+pub mod store;
 pub mod workset;
 
 pub use delta::{ConflictEntry, DeltaEnvelope, SyncApplyOutcome, apply_delta, export_delta};
 pub use error::SyncError;
 pub use gate::{archive_container, promote_to_published, promote_to_shared};
 pub use iso19650::{CdeState, ContainerId, ContainerMetadata, SuitabilityCode, TransitionRecord};
+pub use room::SyncRoomState;
 #[cfg(feature = "server")]
 pub use server::{
-    AcquireWorksetRequest, AcquireWorksetResponse, HealthResponse, PushDeltaRequest,
-    PushDeltaResponse, ReleaseWorksetRequest, ReleaseWorksetResponse, RoomStateResponse, SyncEvent,
-    SyncRoomState, SyncServerState, router, serve_bound,
+    AcquireWorksetRequest, AcquireWorksetResponse, CreateProjectRequest, CreateRoomRequest,
+    ForceRelinquishRequest, ForceRelinquishResponse, GrantBorrowRequest, GrantBorrowResponse,
+    HealthResponse, ListProjectsResponse, ProjectSummary, PromoteContainerRequest,
+    PromoteContainerResponse, PushDeltaRequest, PushDeltaResponse, ReleaseWorksetRequest,
+    ReleaseWorksetResponse, RequestBorrowResponse, RoomStateResponse, ServerHealthResponse,
+    SyncEvent, SyncServer, SyncServerState, router, serve_bound, server_router,
 };
+#[cfg(feature = "store")]
+pub use store::SyncServerStore;
 pub use workset::{BorrowLease, BorrowRequest, WorksetRegistry};
