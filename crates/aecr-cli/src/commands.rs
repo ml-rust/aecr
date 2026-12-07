@@ -1408,6 +1408,7 @@ pub fn cmd_clash(
         discipline_b: DisciplineTag::Structure,
         clearance_m,
         tolerance_m: 0.005,
+        ..ClashRule::default()
     }];
 
     if let Some(mep_file) = mep_path {
@@ -1426,6 +1427,7 @@ pub fn cmd_clash(
             discipline_b: DisciplineTag::Mechanical,
             clearance_m,
             tolerance_m: 0.005,
+            ..ClashRule::default()
         });
         rules.push(ClashRule {
             name: "Arch vs MEP".to_owned(),
@@ -1433,6 +1435,7 @@ pub fn cmd_clash(
             discipline_b: DisciplineTag::Mechanical,
             clearance_m,
             tolerance_m: 0.005,
+            ..ClashRule::default()
         });
     }
 

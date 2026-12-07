@@ -8,8 +8,8 @@ use aecr_arch::{RoofProfile, RoofSpec, SlabSpec, StairSpec, WallSpec};
 use aecr_pig::physics::resolve_node_position;
 use aecr_pig::physics::schema::{PigPhysicsSpec, StructuralSectionSpec};
 use aecr_pig::{
-    ElementGuid, NodeId, NodeKind, NodePayload, PigNode, PigSnapshot, SharedCoordinates,
-    parse_physics_spec,
+    DatumAnchor, ElementGuid, NodeId, NodeKind, NodePayload, PigNode, PigSnapshot,
+    SharedCoordinates, parse_physics_spec,
 };
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +63,273 @@ impl fmt::Display for DisciplineTag {
     }
 }
 
+/// Oriented 3D bounding box (OBB) in host-world meters.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OrientedBox {
+    /// Box center `[x, y, z]` in host-world meters.
+    pub center: [f64; 3],
+    /// Orthonormal right-handed local axes `[ux, uy, uz]` in host-world coordinates.
+    pub axes: [[f64; 3]; 3],
+    /// Half-extents `[hx, hy, hz]` along each local axis in meters (`>= 0.0`).
+    pub half_extents: [f64; 3],
+}
+
+impl OrientedBox {
+    /// Constructs an axis-aligned [`OrientedBox`] from `[min, max]` bounds.
+    #[must_use]
+    pub fn from_aabb(min: [f64; 3], max: [f64; 3]) -> Self {
+        Self {
+            center: [
+                0.5 * (min[0] + max[0]),
+                0.5 * (min[1] + max[1]),
+                0.5 * (min[2] + max[2]),
+            ],
+            axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            half_extents: [
+                (0.5 * (max[0] - min[0])).max(0.0),
+                (0.5 * (max[1] - min[1])).max(0.0),
+                (0.5 * (max[2] - min[2])).max(0.0),
+            ],
+        }
+    }
+
+    /// Constructs and validates an [`OrientedBox`], orthonormalizing the local frame.
+    pub fn new(
+        center: [f64; 3],
+        axes: [[f64; 3]; 3],
+        half_extents: [f64; 3],
+    ) -> Result<Self, CoordinationError> {
+        if !center.iter().all(|v| v.is_finite())
+            || !half_extents.iter().all(|v| v.is_finite() && *v >= 0.0)
+        {
+            return Err(CoordinationError::InvalidModel(
+                "OrientedBox center and half_extents must be finite and non-negative".to_owned(),
+            ));
+        }
+        let u0 = normalize3(axes[0]).ok_or_else(|| {
+            CoordinationError::InvalidModel("OrientedBox axis 0 is degenerate".to_owned())
+        })?;
+        let raw_1 = [
+            axes[1][0] - dot3(axes[1], u0) * u0[0],
+            axes[1][1] - dot3(axes[1], u0) * u0[1],
+            axes[1][2] - dot3(axes[1], u0) * u0[2],
+        ];
+        let u1 = normalize3(raw_1).ok_or_else(|| {
+            CoordinationError::InvalidModel("OrientedBox axis 1 is degenerate".to_owned())
+        })?;
+        let u2_cand = cross3(u0, u1);
+        let u2 = if dot3(u2_cand, axes[2]) < 0.0 {
+            [-u2_cand[0], -u2_cand[1], -u2_cand[2]]
+        } else {
+            u2_cand
+        };
+        Ok(Self {
+            center,
+            axes: [u0, u1, u2],
+            half_extents,
+        })
+    }
+
+    /// Computes the tight host-world axis-aligned bounding box enclosing this OBB.
+    #[must_use]
+    pub fn world_aabb(&self) -> ([f64; 3], [f64; 3]) {
+        let mut min = [0.0; 3];
+        let mut max = [0.0; 3];
+        for k in 0..3 {
+            let ext = self.half_extents[0] * self.axes[0][k].abs()
+                + self.half_extents[1] * self.axes[1][k].abs()
+                + self.half_extents[2] * self.axes[2][k].abs();
+            min[k] = self.center[k] - ext;
+            max[k] = self.center[k] + ext;
+        }
+        (min, max)
+    }
+
+    /// Returns the 8 corner vertices of this OBB in host-world meters.
+    #[must_use]
+    pub fn corners(&self) -> [[f64; 3]; 8] {
+        let mut out = [[0.0; 3]; 8];
+        let mut idx = 0_usize;
+        for sx in [-self.half_extents[0], self.half_extents[0]] {
+            for sy in [-self.half_extents[1], self.half_extents[1]] {
+                for sz in [-self.half_extents[2], self.half_extents[2]] {
+                    out[idx] = [
+                        self.center[0]
+                            + self.axes[0][0] * sx
+                            + self.axes[1][0] * sy
+                            + self.axes[2][0] * sz,
+                        self.center[1]
+                            + self.axes[0][1] * sx
+                            + self.axes[1][1] * sy
+                            + self.axes[2][1] * sz,
+                        self.center[2]
+                            + self.axes[0][2] * sx
+                            + self.axes[1][2] * sy
+                            + self.axes[2][2] * sz,
+                    ];
+                    idx += 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns the closest point on or inside this OBB to world point `p`.
+    #[must_use]
+    pub fn closest_point(&self, p: [f64; 3]) -> [f64; 3] {
+        let d = [
+            p[0] - self.center[0],
+            p[1] - self.center[1],
+            p[2] - self.center[2],
+        ];
+        let mut q = self.center;
+        for k in 0..3 {
+            let dist = dot3(d, self.axes[k]).clamp(-self.half_extents[k], self.half_extents[k]);
+            q[0] += dist * self.axes[k][0];
+            q[1] += dist * self.axes[k][1];
+            q[2] += dist * self.axes[k][2];
+        }
+        q
+    }
+}
+
+/// Finite right circular cylinder in host-world meters (pipes, conduits, round columns).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Cylinder {
+    /// Base center `[x, y, z]` in host-world meters.
+    pub p0: [f64; 3],
+    /// Top center `[x, y, z]` in host-world meters.
+    pub p1: [f64; 3],
+    /// Outer cylinder radius in meters (`>= 0.0`).
+    pub radius: f64,
+}
+
+impl Cylinder {
+    /// Constructs and validates a finite circular cylinder between `p0` and `p1`.
+    pub fn new(p0: [f64; 3], p1: [f64; 3], radius: f64) -> Result<Self, CoordinationError> {
+        if !p0.iter().all(|v| v.is_finite())
+            || !p1.iter().all(|v| v.is_finite())
+            || !radius.is_finite()
+            || radius < 0.0
+        {
+            return Err(CoordinationError::InvalidModel(
+                "Cylinder endpoints and radius must be finite and non-negative".to_owned(),
+            ));
+        }
+        Ok(Self { p0, p1, radius })
+    }
+
+    /// Returns `(unit_axis, length_m)` along `p0 -> p1` (falling back to `+Z` for zero length).
+    #[must_use]
+    pub fn axis_and_length(&self) -> ([f64; 3], f64) {
+        let d = [
+            self.p1[0] - self.p0[0],
+            self.p1[1] - self.p0[1],
+            self.p1[2] - self.p0[2],
+        ];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if !len.is_finite() || len <= 1e-12 {
+            ([0.0, 0.0, 1.0], 0.0)
+        } else {
+            ([d[0] / len, d[1] / len, d[2] / len], len)
+        }
+    }
+
+    /// Returns the geometric midpoint between `p0` and `p1`.
+    #[must_use]
+    pub fn centroid(&self) -> [f64; 3] {
+        [
+            0.5 * (self.p0[0] + self.p1[0]),
+            0.5 * (self.p0[1] + self.p1[1]),
+            0.5 * (self.p0[2] + self.p1[2]),
+        ]
+    }
+
+    /// Returns the tight host-world axis-aligned bounding box enclosing this cylinder.
+    #[must_use]
+    pub fn world_aabb(&self) -> ([f64; 3], [f64; 3]) {
+        let (u, _) = self.axis_and_length();
+        let mut min = [0.0; 3];
+        let mut max = [0.0; 3];
+        for k in 0..3 {
+            let radial = self.radius * (1.0 - u[k] * u[k]).max(0.0).sqrt();
+            min[k] = self.p0[k].min(self.p1[k]) - radial;
+            max[k] = self.p0[k].max(self.p1[k]) + radial;
+        }
+        (min, max)
+    }
+
+    /// Returns the enclosed cylinder volume in cubic meters (`m^3`).
+    #[must_use]
+    pub fn volume_m3(&self) -> f64 {
+        let (_, len) = self.axis_and_length();
+        (PI * self.radius * self.radius * len).max(0.0)
+    }
+}
+
+/// Optional exact 3D narrow-phase geometry stored alongside the coarse `world_aabb`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum NarrowGeometry {
+    /// Oriented bounding box (rotated structural beams, walls, boxes).
+    OrientedBox(OrientedBox),
+    /// Finite right circular cylinder (MEP pipes, conduits, round columns).
+    Cylinder(Cylinder),
+    /// Triangle mesh soup in host-world meters (roofs, stairs, faceted solids).
+    Triangles(Vec<[[f64; 3]; 3]>),
+}
+
+impl NarrowGeometry {
+    /// Computes the tight host-world axis-aligned bounding box enclosing this geometry.
+    #[must_use]
+    pub fn world_aabb(&self) -> ([f64; 3], [f64; 3]) {
+        match self {
+            Self::OrientedBox(obb) => obb.world_aabb(),
+            Self::Cylinder(cyl) => cyl.world_aabb(),
+            Self::Triangles(tris) => {
+                if tris.is_empty() {
+                    return ([0.0; 3], [0.0; 3]);
+                }
+                let mut min = [f64::INFINITY; 3];
+                let mut max = [f64::NEG_INFINITY; 3];
+                for tri in tris {
+                    for p in tri {
+                        for k in 0..3 {
+                            min[k] = min[k].min(p[k]);
+                            max[k] = max[k].max(p[k]);
+                        }
+                    }
+                }
+                (min, max)
+            }
+        }
+    }
+
+    /// Computes a representative host-world centroid in meters.
+    #[must_use]
+    pub fn centroid(&self) -> [f64; 3] {
+        match self {
+            Self::OrientedBox(obb) => obb.center,
+            Self::Cylinder(cyl) => cyl.centroid(),
+            Self::Triangles(tris) => {
+                if tris.is_empty() {
+                    return [0.0; 3];
+                }
+                let mut sum = [0.0; 3];
+                let mut count = 0.0_f64;
+                for tri in tris {
+                    for p in tri {
+                        sum[0] += p[0];
+                        sum[1] += p[1];
+                        sum[2] += p[2];
+                        count += 1.0;
+                    }
+                }
+                [sum[0] / count, sum[1] / count, sum[2] / count]
+            }
+        }
+    }
+}
+
 /// Host-coordinate geometric proxy for a single element in a [`LinkedModel`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LinkedElement {
@@ -72,6 +339,12 @@ pub struct LinkedElement {
     pub name: String,
     /// Semantic PIG node category.
     pub kind: NodeKind,
+    /// Optional domain category label (for example, `"Wall"`, `"Beam"`, `"Pipe"`, `"Duct"`).
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Optional storey or datum level label (for example, `"Level 01"`).
+    #[serde(default)]
+    pub level: Option<String>,
     /// Minimum corner `[x, y, z]` of the host-world axis-aligned bounding box in meters.
     pub aabb_min: [f64; 3],
     /// Maximum corner `[x, y, z]` of the host-world axis-aligned bounding box in meters.
@@ -80,6 +353,39 @@ pub struct LinkedElement {
     pub volume_m3: f64,
     /// Host-world geometric centroid `[x, y, z]` in meters.
     pub centroid: [f64; 3],
+    /// Optional exact 3D narrow-phase geometry used to prevent false-positive AABB clashes.
+    #[serde(default)]
+    pub narrow_geometry: Option<NarrowGeometry>,
+}
+
+impl LinkedElement {
+    /// Builds a [`LinkedElement`] whose `aabb_min`, `aabb_max`, and `centroid` are derived
+    /// directly from `narrow`.
+    #[must_use]
+    pub fn from_narrow_geometry(
+        guid: ElementGuid,
+        name: impl Into<String>,
+        kind: NodeKind,
+        category: Option<String>,
+        level: Option<String>,
+        volume_m3: f64,
+        narrow: NarrowGeometry,
+    ) -> Self {
+        let (aabb_min, aabb_max) = narrow.world_aabb();
+        let centroid = narrow.centroid();
+        Self {
+            guid,
+            name: name.into(),
+            kind,
+            category,
+            level,
+            aabb_min,
+            aabb_max,
+            volume_m3,
+            centroid,
+            narrow_geometry: Some(narrow),
+        }
+    }
 }
 
 /// Federated discipline model snapshot transformed into host project coordinates.
@@ -458,6 +764,87 @@ fn link_to_host_dir(
     [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]]
 }
 
+fn extract_node_level(snapshot: &PigSnapshot, node: &PigNode) -> Option<String> {
+    for anchor in &node.anchors {
+        if let DatumAnchor::LevelDatum { level_id, .. } = anchor
+            && let Some(lvl) = snapshot.nodes.get(level_id)
+        {
+            if let NodePayload::Level { name, .. } = &lvl.payload {
+                return Some(name.clone());
+            }
+            return Some(lvl.name.clone());
+        }
+    }
+    for input_id in &node.inputs {
+        if let Some(lvl) = snapshot.nodes.get(input_id)
+            && let NodePayload::Level { name, .. } = &lvl.payload
+        {
+            return Some(name.clone());
+        }
+    }
+    if let NodePayload::CustomJson(val) = &node.payload
+        && let Some(lvl) = val.get("level").and_then(|v| v.as_str())
+        && !lvl.trim().is_empty()
+    {
+        return Some(lvl.to_owned());
+    }
+    None
+}
+
+fn extract_box_obb(
+    mat: [f64; 16],
+    size: [f64; 3],
+    centroid: [f64; 3],
+    link_coords: &SharedCoordinates,
+    host_coords: &SharedCoordinates,
+) -> Option<NarrowGeometry> {
+    let raw_axes = [
+        link_to_host_dir(
+            transform_vec3(mat, [1.0, 0.0, 0.0]),
+            link_coords,
+            host_coords,
+        ),
+        link_to_host_dir(
+            transform_vec3(mat, [0.0, 1.0, 0.0]),
+            link_coords,
+            host_coords,
+        ),
+        link_to_host_dir(
+            transform_vec3(mat, [0.0, 0.0, 1.0]),
+            link_coords,
+            host_coords,
+        ),
+    ];
+    let mut unit_axes = [[0.0; 3]; 3];
+    let mut scales = [0.0; 3];
+    for k in 0..3 {
+        let len = dot3(raw_axes[k], raw_axes[k]).sqrt();
+        if !len.is_finite() || len <= 1e-12 {
+            return None;
+        }
+        scales[k] = len;
+        unit_axes[k] = [
+            raw_axes[k][0] / len,
+            raw_axes[k][1] / len,
+            raw_axes[k][2] / len,
+        ];
+    }
+    if dot3(unit_axes[0], unit_axes[1]).abs() > 1e-6
+        || dot3(unit_axes[1], unit_axes[2]).abs() > 1e-6
+        || dot3(unit_axes[2], unit_axes[0]).abs() > 1e-6
+    {
+        return None;
+    }
+    let half_extents = [
+        0.5 * size[0].abs() * scales[0],
+        0.5 * size[1].abs() * scales[1],
+        0.5 * size[2].abs() * scales[2],
+    ];
+    OrientedBox::new(centroid, unit_axes, half_extents)
+        .ok()
+        .map(NarrowGeometry::OrientedBox)
+}
+
 fn extract_linked_element(
     snapshot: &PigSnapshot,
     node: &PigNode,
@@ -465,6 +852,7 @@ fn extract_linked_element(
     link_coords: &SharedCoordinates,
     host_coords: &SharedCoordinates,
 ) -> Result<Option<LinkedElement>, CoordinationError> {
+    let level = extract_node_level(snapshot, node);
     match &node.payload {
         NodePayload::BoxSolid { origin, size } => {
             let mat = node_world_mat(node, placements);
@@ -487,14 +875,18 @@ fn extract_linked_element(
             let centroid =
                 link_to_host_point(transform_point3(mat, local_mid), link_coords, host_coords);
             let volume_m3 = (size[0] * size[1] * size[2]).max(0.0);
+            let narrow_geometry = extract_box_obb(mat, *size, centroid, link_coords, host_coords);
             Ok(Some(LinkedElement {
                 guid: node.guid.clone(),
                 name: node.name.clone(),
                 kind: node.kind,
+                category: None,
+                level,
                 aabb_min,
                 aabb_max,
                 volume_m3,
                 centroid,
+                narrow_geometry,
             }))
         }
         NodePayload::CylinderSolid {
@@ -542,18 +934,26 @@ fn extract_linked_element(
                 0.5 * (p0_host[2] + p1_host[2]),
             ];
             let volume_m3 = (PI * r * r * height.abs()).max(0.0);
+            let narrow_geometry = Some(NarrowGeometry::Cylinder(Cylinder {
+                p0: p0_host,
+                p1: p1_host,
+                radius: r,
+            }));
             Ok(Some(LinkedElement {
                 guid: node.guid.clone(),
                 name: node.name.clone(),
                 kind: node.kind,
+                category: None,
+                level,
                 aabb_min,
                 aabb_max,
                 volume_m3,
                 centroid,
+                narrow_geometry,
             }))
         }
         NodePayload::CustomJson(val) => {
-            extract_custom_json_element(snapshot, node, val, link_coords, host_coords)
+            extract_custom_json_element(snapshot, node, val, level, link_coords, host_coords)
         }
         NodePayload::DatumPlane { .. }
         | NodePayload::GridAxis { .. }
@@ -568,11 +968,12 @@ fn extract_custom_json_element(
     snapshot: &PigSnapshot,
     node: &PigNode,
     val: &serde_json::Value,
+    level: Option<String>,
     link_coords: &SharedCoordinates,
     host_coords: &SharedCoordinates,
 ) -> Result<Option<LinkedElement>, CoordinationError> {
     if let Some(physics) = parse_physics_spec(node)? {
-        return extract_physics_member(snapshot, node, &physics, link_coords, host_coords);
+        return extract_physics_member(snapshot, node, &physics, level, link_coords, host_coords);
     }
 
     let Some(obj) = val.as_object() else {
@@ -586,6 +987,7 @@ fn extract_custom_json_element(
         return Ok(Some(wall_to_linked_element(
             node,
             &wall,
+            level,
             link_coords,
             host_coords,
         )?));
@@ -598,6 +1000,7 @@ fn extract_custom_json_element(
         return Ok(Some(slab_to_linked_element(
             node,
             &slab,
+            level,
             link_coords,
             host_coords,
         )?));
@@ -610,6 +1013,7 @@ fn extract_custom_json_element(
         return Ok(Some(roof_to_linked_element(
             node,
             &roof,
+            level,
             link_coords,
             host_coords,
         )?));
@@ -622,6 +1026,7 @@ fn extract_custom_json_element(
         return Ok(Some(stair_to_linked_element(
             node,
             &stair,
+            level,
             link_coords,
             host_coords,
         )?));
@@ -633,6 +1038,7 @@ fn extract_custom_json_element(
 fn wall_to_linked_element(
     node: &PigNode,
     wall: &WallSpec,
+    level: Option<String>,
     link_coords: &SharedCoordinates,
     host_coords: &SharedCoordinates,
 ) -> Result<LinkedElement, CoordinationError> {
@@ -681,21 +1087,41 @@ fn wall_to_linked_element(
         link_coords,
         host_coords,
     );
+    let ux_host = normalize3(link_to_host_dir(
+        [dx / len, dy / len, 0.0],
+        link_coords,
+        host_coords,
+    ));
+    let uy_host = normalize3(link_to_host_dir([nx, ny, 0.0], link_coords, host_coords));
+    let narrow_geometry = match (ux_host, uy_host) {
+        (Some(ux), Some(uy)) => OrientedBox::new(
+            centroid,
+            [ux, uy, [0.0, 0.0, 1.0]],
+            [0.5 * len, half_t.abs(), 0.5 * wall.height_m.abs()],
+        )
+        .ok()
+        .map(NarrowGeometry::OrientedBox),
+        _ => None,
+    };
 
     Ok(LinkedElement {
         guid: node.guid.clone(),
         name: node.name.clone(),
         kind: node.kind,
+        category: Some("Wall".to_owned()),
+        level,
         aabb_min,
         aabb_max,
         volume_m3,
         centroid,
+        narrow_geometry,
     })
 }
 
 fn slab_to_linked_element(
     node: &PigNode,
     slab: &SlabSpec,
+    level: Option<String>,
     link_coords: &SharedCoordinates,
     host_coords: &SharedCoordinates,
 ) -> Result<LinkedElement, CoordinationError> {
@@ -736,16 +1162,20 @@ fn slab_to_linked_element(
         guid: node.guid.clone(),
         name: node.name.clone(),
         kind: node.kind,
+        category: Some("Slab".to_owned()),
+        level,
         aabb_min,
         aabb_max,
         volume_m3,
         centroid,
+        narrow_geometry: None,
     })
 }
 
 fn roof_to_linked_element(
     node: &PigNode,
     roof: &RoofSpec,
+    level: Option<String>,
     link_coords: &SharedCoordinates,
     host_coords: &SharedCoordinates,
 ) -> Result<LinkedElement, CoordinationError> {
@@ -810,16 +1240,20 @@ fn roof_to_linked_element(
         guid: node.guid.clone(),
         name: node.name.clone(),
         kind: node.kind,
+        category: Some("Roof".to_owned()),
+        level,
         aabb_min,
         aabb_max,
         volume_m3,
         centroid,
+        narrow_geometry: None,
     })
 }
 
 fn stair_to_linked_element(
     node: &PigNode,
     stair: &StairSpec,
+    level: Option<String>,
     link_coords: &SharedCoordinates,
     host_coords: &SharedCoordinates,
 ) -> Result<LinkedElement, CoordinationError> {
@@ -897,10 +1331,13 @@ fn stair_to_linked_element(
         guid: node.guid.clone(),
         name: node.name.clone(),
         kind: node.kind,
+        category: Some("Stair".to_owned()),
+        level,
         aabb_min,
         aabb_max,
         volume_m3,
         centroid,
+        narrow_geometry: None,
     })
 }
 
@@ -908,24 +1345,25 @@ fn extract_physics_member(
     snapshot: &PigSnapshot,
     node: &PigNode,
     physics: &PigPhysicsSpec,
+    level: Option<String>,
     link_coords: &SharedCoordinates,
     host_coords: &SharedCoordinates,
 ) -> Result<Option<LinkedElement>, CoordinationError> {
-    let (start_node, end_node, section, ref_vector) = match physics {
+    let (start_node, end_node, section, ref_vector, category) = match physics {
         PigPhysicsSpec::StructuralColumn {
             start_node,
             end_node,
             section,
             ref_vector,
             ..
-        }
-        | PigPhysicsSpec::StructuralBeam {
+        } => (*start_node, *end_node, section, *ref_vector, "Column"),
+        PigPhysicsSpec::StructuralBeam {
             start_node,
             end_node,
             section,
             ref_vector,
             ..
-        } => (*start_node, *end_node, section, *ref_vector),
+        } => (*start_node, *end_node, section, *ref_vector, "Beam"),
         _ => return Ok(None),
     };
 
@@ -977,15 +1415,42 @@ fn extract_physics_member(
         0.5 * (p0[2] + p1[2]),
     ];
     let centroid = link_to_host_point(mid, link_coords, host_coords);
+    let narrow_geometry = match section {
+        StructuralSectionSpec::Circular { diameter_m } => {
+            let p0_host = link_to_host_point(p0, link_coords, host_coords);
+            let p1_host = link_to_host_point(p1, link_coords, host_coords);
+            Some(NarrowGeometry::Cylinder(Cylinder {
+                p0: p0_host,
+                p1: p1_host,
+                radius: 0.5 * diameter_m.abs(),
+            }))
+        }
+        _ => {
+            let xh = normalize3(link_to_host_dir(x_dir, link_coords, host_coords));
+            let yh = normalize3(link_to_host_dir(y_dir, link_coords, host_coords));
+            let zh = normalize3(link_to_host_dir(z_dir, link_coords, host_coords));
+            match (xh, yh, zh) {
+                (Some(ax0), Some(ax1), Some(ax2)) => {
+                    OrientedBox::new(centroid, [ax0, ax1, ax2], [hx.abs(), hy.abs(), 0.5 * len_m])
+                        .ok()
+                        .map(NarrowGeometry::OrientedBox)
+                }
+                _ => None,
+            }
+        }
+    };
 
     Ok(Some(LinkedElement {
         guid: node.guid.clone(),
         name: node.name.clone(),
         kind: node.kind,
+        category: Some(category.to_owned()),
+        level,
         aabb_min,
         aabb_max,
         volume_m3: (area_m2 * len_m).max(0.0),
         centroid,
+        narrow_geometry,
     }))
 }
 

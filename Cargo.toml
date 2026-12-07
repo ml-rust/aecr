@@ -83,6 +83,7 @@ femr = { workspace = true, default-features = false }
 flate2 = "1"
 ifcr = { workspace = true, default-features = false }
 mepr = { workspace = true, default-features = false }
+rayon = { version = "1.12", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sonic-rs = { workspace = true }
@@ -103,7 +104,7 @@ test = false
 
 [features]
 default = ["rayon"]
-rayon = ["aecr-pig/rayon", "cadr/rayon", "ifcr/rayon"]
+rayon = ["dep:rayon", "aecr-pig/rayon", "cadr/rayon", "ifcr/rayon"]
 cuda = ["aecr-pig/cuda", "cadr/cuda", "ifcr/cuda"]
 wgpu = ["aecr-pig/wgpu", "cadr/wgpu", "ifcr/wgpu", "aecr-view/wgpu"]
 store = ["aecr-pig/store"]

@@ -275,6 +275,7 @@ fn multi_discipline_clash_bcf3_roundtrip_and_rev2_reconciliation() -> Result<(),
             discipline_b: DisciplineTag::Mechanical,
             clearance_m: 0.0,
             tolerance_m: 0.005,
+            ..ClashRule::default()
         },
         ClashRule {
             name: "Arch vs MEP Clearance".to_owned(),
@@ -282,6 +283,7 @@ fn multi_discipline_clash_bcf3_roundtrip_and_rev2_reconciliation() -> Result<(),
             discipline_b: DisciplineTag::Mechanical,
             clearance_m: 0.15,
             tolerance_m: 0.005,
+            ..ClashRule::default()
         },
     ];
 

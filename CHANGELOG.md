@@ -7,6 +7,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `aecr::coordination`: add exact narrow-phase OBB-OBB SAT, GJK/EPA cylinder-OBB/cylinder-cylinder, triangle-OBB SAT, and triangle-triangle clash tests (`narrow_phase`), `rayon` parallel clash execution, category include/exclude/self-clash rules, and proximity clash clustering (`ClashCluster`, `cluster_clashes_by_proximity`).
+- `aecr::timeliner`: add 4D/5D TimeLiner schedule engine (`TimeLinerSchedule`, Kahn CPM solver with FS/SS/FF/SF links, CSV / MS Project XML / Primavera P6 XER importers, rule-based BIM auto-attach, day-slice element status evaluator, and reconciled 5D S-curve cost series).
+
+### Changed
+
+- `aecr::xml`: extract shared pure-Rust XML parser reused by `coordination::bcf` and `timeliner`.
+
 ## [0.11.0] - 2026-12-06
 
 ### Added

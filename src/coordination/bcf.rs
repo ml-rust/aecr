@@ -10,6 +10,8 @@ use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use serde::{Deserialize, Serialize};
 
+use crate::xml::{XmlElem, parse_xml_document, xml_escape};
+
 use super::clash::{ClashKind, ClashRecord};
 use super::error::CoordinationError;
 
@@ -216,7 +218,7 @@ pub fn import_bcf3_zip(bytes: &[u8]) -> Result<Vec<BcfTopic>, CoordinationError>
     })?;
     let version_str = std::str::from_utf8(version_bytes)
         .map_err(|err| CoordinationError::InvalidXml(format!("bcf.version UTF-8 error: {err}")))?;
-    let version_doc = parse_xml_document(version_str)?;
+    let version_doc = parse_xml_document(version_str).map_err(CoordinationError::InvalidXml)?;
     if version_doc.name != "Version" {
         return Err(CoordinationError::InvalidXml(format!(
             "expected <Version> root in bcf.version, got <{}>",
@@ -239,7 +241,7 @@ pub fn import_bcf3_zip(bytes: &[u8]) -> Result<Vec<BcfTopic>, CoordinationError>
         };
         let markup_str = std::str::from_utf8(data)
             .map_err(|err| CoordinationError::InvalidXml(format!("{path} UTF-8 error: {err}")))?;
-        let markup_doc = parse_xml_document(markup_str)?;
+        let markup_doc = parse_xml_document(markup_str).map_err(CoordinationError::InvalidXml)?;
         let topic = parse_markup_topic(&markup_doc, topic_dir, &files)?;
         topics.push(topic);
     }
@@ -327,7 +329,7 @@ fn parse_markup_topic(
         let vp_str = std::str::from_utf8(vp_bytes).map_err(|err| {
             CoordinationError::InvalidXml(format!("{vp_path} UTF-8 error: {err}"))
         })?;
-        let vp_doc = parse_xml_document(vp_str)?;
+        let vp_doc = parse_xml_document(vp_str).map_err(CoordinationError::InvalidXml)?;
         parse_viewpoint(&vp_doc, &mut clash_point, &mut component_guids)?;
     }
 
@@ -760,283 +762,8 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, CoordinationError> {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal Pure-Rust XML Escaper & Tree Parser for BCF 3.0
+// Test Helpers & Regression Suite
 // ---------------------------------------------------------------------------
-
-fn xml_escape(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-fn xml_unescape(raw: &str) -> Result<String, CoordinationError> {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(amp_idx) = rest.find('&') {
-        out.push_str(&rest[..amp_idx]);
-        let after = &rest[amp_idx + 1..];
-        let Some(semi_idx) = after.find(';') else {
-            return Err(CoordinationError::InvalidXml(format!(
-                "unterminated XML entity in '{raw}'"
-            )));
-        };
-        let entity = &after[..semi_idx];
-        match entity {
-            "amp" => out.push('&'),
-            "lt" => out.push('<'),
-            "gt" => out.push('>'),
-            "quot" => out.push('"'),
-            "apos" => out.push('\''),
-            num if num.starts_with('#') => {
-                let code =
-                    if let Some(hex) = num.strip_prefix("#x").or_else(|| num.strip_prefix("#X")) {
-                        u32::from_str_radix(hex, 16)
-                    } else {
-                        num[1..].parse::<u32>()
-                    }
-                    .map_err(|_| {
-                        CoordinationError::InvalidXml(format!(
-                            "invalid numeric XML entity '&{entity};'"
-                        ))
-                    })?;
-                let ch = char::from_u32(code).ok_or_else(|| {
-                    CoordinationError::InvalidXml(format!(
-                        "invalid Unicode scalar in XML entity '&{entity};'"
-                    ))
-                })?;
-                out.push(ch);
-            }
-            other => {
-                return Err(CoordinationError::InvalidXml(format!(
-                    "unknown XML entity '&{other};'"
-                )));
-            }
-        }
-        rest = &after[semi_idx + 1..];
-    }
-    out.push_str(rest);
-    Ok(out)
-}
-
-#[derive(Debug, Clone)]
-struct XmlElem {
-    name: String,
-    attrs: Vec<(String, String)>,
-    text: String,
-    children: Vec<XmlElem>,
-}
-
-impl XmlElem {
-    fn attr(&self, key: &str) -> Option<&str> {
-        self.attrs
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.as_str())
-    }
-
-    fn child(&self, name: &str) -> Option<&XmlElem> {
-        self.children.iter().find(|c| c.name == name)
-    }
-
-    fn children_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a XmlElem> {
-        self.children.iter().filter(move |c| c.name == name)
-    }
-
-    fn child_text(&self, name: &str) -> Option<String> {
-        self.child(name).map(|c| c.text.clone())
-    }
-}
-
-struct XmlParser<'a> {
-    src: &'a str,
-    pos: usize,
-}
-
-impl<'a> XmlParser<'a> {
-    fn new(src: &'a str) -> Self {
-        Self { src, pos: 0 }
-    }
-
-    fn rest(&self) -> &'a str {
-        &self.src[self.pos..]
-    }
-
-    fn skip_ws(&mut self) {
-        while let Some(ch) = self.rest().chars().next() {
-            if ch.is_whitespace() {
-                self.pos += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn skip_misc(&mut self) -> Result<(), CoordinationError> {
-        loop {
-            self.skip_ws();
-            if self.rest().starts_with("<?") {
-                let end = self.rest().find("?>").ok_or_else(|| {
-                    CoordinationError::InvalidXml("unterminated XML processing instruction".into())
-                })?;
-                self.pos += end + 2;
-            } else if self.rest().starts_with("<!--") {
-                let end = self.rest().find("-->").ok_or_else(|| {
-                    CoordinationError::InvalidXml("unterminated XML comment".into())
-                })?;
-                self.pos += end + 3;
-            } else {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    fn parse_name(&mut self) -> Result<String, CoordinationError> {
-        let start = self.pos;
-        for ch in self.rest().chars() {
-            if ch.is_alphanumeric() || matches!(ch, '_' | '-' | ':' | '.') {
-                self.pos += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-        if self.pos == start {
-            return Err(CoordinationError::InvalidXml(format!(
-                "expected XML identifier at byte {}",
-                self.pos
-            )));
-        }
-        Ok(self.src[start..self.pos].to_owned())
-    }
-
-    fn parse_element(&mut self) -> Result<XmlElem, CoordinationError> {
-        self.skip_misc()?;
-        if !self.rest().starts_with('<') {
-            return Err(CoordinationError::InvalidXml(format!(
-                "expected '<' at byte {}",
-                self.pos
-            )));
-        }
-        self.pos += 1;
-        let name = self.parse_name()?;
-        let mut attrs = Vec::new();
-
-        loop {
-            self.skip_ws();
-            if self.rest().starts_with("/>") {
-                self.pos += 2;
-                return Ok(XmlElem {
-                    name,
-                    attrs,
-                    text: String::new(),
-                    children: Vec::new(),
-                });
-            }
-            if self.rest().starts_with('>') {
-                self.pos += 1;
-                break;
-            }
-            let attr_name = self.parse_name()?;
-            self.skip_ws();
-            if !self.rest().starts_with('=') {
-                return Err(CoordinationError::InvalidXml(format!(
-                    "expected '=' after attribute '{attr_name}'"
-                )));
-            }
-            self.pos += 1;
-            self.skip_ws();
-            let quote = self.rest().chars().next().ok_or_else(|| {
-                CoordinationError::InvalidXml(format!("missing quote for attribute '{attr_name}'"))
-            })?;
-            if quote != '"' && quote != '\'' {
-                return Err(CoordinationError::InvalidXml(format!(
-                    "expected quote for attribute '{attr_name}'"
-                )));
-            }
-            self.pos += 1;
-            let val_end = self.rest().find(quote).ok_or_else(|| {
-                CoordinationError::InvalidXml(format!(
-                    "unterminated attribute value for '{attr_name}'"
-                ))
-            })?;
-            let raw_val = &self.rest()[..val_end];
-            self.pos += val_end + 1;
-            attrs.push((attr_name, xml_unescape(raw_val)?));
-        }
-
-        let mut text = String::new();
-        let mut children = Vec::new();
-
-        loop {
-            if self.rest().is_empty() {
-                return Err(CoordinationError::InvalidXml(format!(
-                    "unclosed XML element <{name}>"
-                )));
-            }
-            if self.rest().starts_with("</") {
-                self.pos += 2;
-                let close_name = self.parse_name()?;
-                self.skip_ws();
-                if !self.rest().starts_with('>') {
-                    return Err(CoordinationError::InvalidXml(format!(
-                        "expected '>' in closing tag </{close_name}>"
-                    )));
-                }
-                self.pos += 1;
-                if close_name != name {
-                    return Err(CoordinationError::InvalidXml(format!(
-                        "mismatched closing tag: expected </{name}>, got </{close_name}>"
-                    )));
-                }
-                break;
-            }
-            if self.rest().starts_with("<!--") {
-                let end = self.rest().find("-->").ok_or_else(|| {
-                    CoordinationError::InvalidXml("unterminated XML comment".into())
-                })?;
-                self.pos += end + 3;
-                continue;
-            }
-            if self.rest().starts_with('<') {
-                children.push(self.parse_element()?);
-            } else {
-                let next_lt = self.rest().find('<').unwrap_or(self.rest().len());
-                let raw_chunk = &self.rest()[..next_lt];
-                self.pos += next_lt;
-                text.push_str(&xml_unescape(raw_chunk)?);
-            }
-        }
-
-        Ok(XmlElem {
-            name,
-            attrs,
-            text,
-            children,
-        })
-    }
-}
-
-fn parse_xml_document(src: &str) -> Result<XmlElem, CoordinationError> {
-    let trimmed = src.strip_prefix('\u{feff}').unwrap_or(src);
-    let mut parser = XmlParser::new(trimmed);
-    let root = parser.parse_element()?;
-    parser.skip_misc()?;
-    if !parser.rest().is_empty() {
-        return Err(CoordinationError::InvalidXml(
-            "unexpected trailing content after XML root element".to_owned(),
-        ));
-    }
-    Ok(root)
-}
 
 #[cfg(test)]
 mod tests {
