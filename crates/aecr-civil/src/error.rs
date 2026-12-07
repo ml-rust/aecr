@@ -33,6 +33,14 @@ pub enum CivilError {
     #[error("invalid data shortcut: {0}")]
     InvalidShortcut(String),
 
+    /// LandXML 1.2 document syntax, surface topology, or alignment geometry is invalid.
+    #[error("invalid LandXML: {0}")]
+    InvalidLandXml(String),
+
+    /// LAS 1.2/1.4 binary header, point record, or filter specification is invalid.
+    #[error("invalid LAS point cloud: {0}")]
+    InvalidLas(String),
+
     /// Underlying `hydr` hydrology or hydraulic routing error.
     #[error("hydraulics engine error: {0}")]
     Hydr(String),

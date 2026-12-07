@@ -819,7 +819,7 @@ pub(crate) fn barycentric_2d(
     }
 }
 
-fn polygon_signed_area2(poly: &[[f64; 2]]) -> f64 {
+pub(crate) fn polygon_signed_area2(poly: &[[f64; 2]]) -> f64 {
     let m = poly.len();
     let mut sum = 0.0;
     for i in 0..m {
@@ -830,7 +830,7 @@ fn polygon_signed_area2(poly: &[[f64; 2]]) -> f64 {
     sum
 }
 
-fn validate_simple_polygon(poly: &[[f64; 2]], label: &str) -> Result<(), CivilError> {
+pub(crate) fn validate_simple_polygon(poly: &[[f64; 2]], label: &str) -> Result<(), CivilError> {
     let m = poly.len();
     for i in 0..m {
         let a0 = poly[i];
@@ -1073,7 +1073,7 @@ where
     0.5 * (lo + hi)
 }
 
-fn point_in_or_on_polygon(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
+pub(crate) fn point_in_or_on_polygon(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
     let m = poly.len();
     let mut inside = false;
     for i in 0..m {
@@ -1138,7 +1138,7 @@ fn triangle_crosses_open_segment(verts: &[[f64; 3]], tri: [usize; 3], u: usize, 
     false
 }
 
-fn recover_constraint_edge(
+pub(crate) fn recover_constraint_edge(
     verts: &[[f64; 3]],
     triangles: &mut Vec<[usize; 3]>,
     u: usize,

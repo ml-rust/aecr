@@ -6,9 +6,12 @@ pub mod corridor;
 pub mod earthworks;
 pub mod error;
 pub mod grading;
+pub mod landxml;
+pub mod las;
 pub mod pipe_network;
 pub mod shortcut;
 pub mod stormwater;
+pub mod surface_dag;
 pub mod tin;
 
 pub use alignment::{
@@ -24,6 +27,10 @@ pub use error::CivilError;
 pub use grading::{
     FeatureLine3D, GradingEngine, GradingResult, GradingSide, GradingSpec, GradingTarget,
 };
+pub use landxml::{LandXmlAlignment, LandXmlDocument, LandXmlSurface, parse_landxml};
+pub use las::{
+    LAS_GROUND_CLASS, LasFilter, LasHeader, LasPointCloud, parse_las_header, parse_las_points,
+};
 pub use pipe_network::{
     GravityPipe, Manhole, PipeCheckRule, PipeHydraulicResult, PipeNetwork, PipeNetworkReport,
     PipeViolation, PipeViolationKind,
@@ -36,4 +43,5 @@ pub use stormwater::{
     CatchmentSpec, GreenAmptSoilSpec, IdfCurve, OsdEvaluationResult, OsdPondSpec,
     evaluate_detention_pond,
 };
+pub use surface_dag::{SurfaceDefinition, SurfaceEditOp};
 pub use tin::{CivilDomain, DemGrid, GradingPad, TinSpatialIndex, TinSurface};
