@@ -7,6 +7,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-07
+
 ### Added
 
 - `aecr-view`: add architectural lighting pipeline (`LightingConfig` presets `daylight_architectural`/`overcast_studio`/`golden_hour`, Z-up hemisphere IBL, directional sun + GGX-lite specular, analytic contact AO, and ACES filmic tone mapping) shared between `aecr.wgsl` and CPU `evaluate_architectural_shading`.
@@ -148,7 +150,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `workspace`: initial pure-Rust `aecr` workspace (`aecr-pig`, `aecr-cost`, `aecr-codes`, `aecr-draw`, `aecr-arch`, `aecr-civil`, `aecr-sync`, `aecr-ai`, `aecr-cli`, `aecr`).
 
-[Unreleased]: https://github.com/ml-rust/aecr/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/ml-rust/aecr/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/ml-rust/aecr/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/ml-rust/aecr/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/ml-rust/aecr/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/ml-rust/aecr/compare/v0.9.0...v0.10.0
