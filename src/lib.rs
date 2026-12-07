@@ -29,6 +29,7 @@ pub use ifc::{
     export_pig_to_ifc, export_rebar_cage_ifc43, export_rebar_cage_ifc43_with_config,
     import_ifc_bytes, import_ifc_into_bus, write_pig_to_ifc,
 };
+pub use matlr;
 pub use revit_bridge::{
     AecrError, ElementDto, GridDto, LevelDto, ProjectInfo, REVIT_BRIDGE_SCHEMA_VERSION,
     RevitExchangePacket, RevitImportReport, SharedCoordinatesDto, UnmappedIntentWarning,

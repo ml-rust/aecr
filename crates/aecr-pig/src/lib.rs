@@ -12,6 +12,7 @@ pub mod family;
 pub mod formula;
 pub mod graph;
 pub mod ids;
+pub mod material;
 pub mod migration;
 pub mod modify;
 pub mod physics;
@@ -50,6 +51,10 @@ pub use graph::{
     NodeKind, NodePayload, PigGraph, PigNode, PigSnapshot, decode_msgpack, encode_msgpack,
 };
 pub use ids::{ActorId, ContentHash, ElementGuid, NodeId, RevisionId, Sha256Hasher};
+pub use material::{
+    aec_material_registry, material_pbr_rgba, material_thermal_conductivity_w_mk,
+    resolve_aec_material, to_femr_material_kind,
+};
 pub use migration::{
     CURRENT_ELEMENT_SCHEMA_VERSION, SchemaAuditEntry, SchemaMigrationReport, migrate_graph_schema,
 };

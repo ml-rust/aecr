@@ -26,6 +26,7 @@ dependencies = [
  "flate2",
  "fluxbench",
  "ifcr",
+ "matlr",
  "mepr",
  "rayon",
  "serde",
@@ -110,6 +111,7 @@ name = "aecr-cost"
 version = "0.15.0"
 dependencies = [
  "aecr-pig",
+ "matlr",
  "serde",
  "serde_json",
  "thiserror",
@@ -136,6 +138,7 @@ dependencies = [
  "electr",
  "femr",
  "ifcr",
+ "matlr",
  "mepr",
  "numr",
  "redb",
@@ -1724,6 +1727,16 @@ name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
+
+[[package]]
+name = "matlr"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "535c54e9400cf69281fb2b72b70a203b668c00b817c4b0a9c7c740963b9891b3"
+dependencies = [
+ "serde",
+ "thiserror",
+]
 
 [[package]]
 name = "memchr"

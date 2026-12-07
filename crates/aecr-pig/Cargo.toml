@@ -13,6 +13,7 @@ cadr = { workspace = true, default-features = false }
 electr = { workspace = true, default-features = false }
 femr = { workspace = true, default-features = false }
 ifcr = { workspace = true, default-features = false }
+matlr = { workspace = true }
 mepr = { workspace = true, default-features = false }
 numr = { workspace = true }
 redb = { workspace = true, optional = true }

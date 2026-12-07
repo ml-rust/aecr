@@ -7,6 +7,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `aecr`, `aecr-pig`, `aecr-cost`: wire standalone leaf `matlr 0.2.0` material library (`aecr::matlr` re-export, `aecr-pig::material` registry/EC2-EC3 grade resolver/`to_femr_material_kind`/`material_pbr_rgba`/`material_thermal_conductivity_w_mk`, and `aecr-cost::material_carbon::compute_material_takeoff` mass + `kgCO2e` embodied carbon).
+
 ## [0.15.0] - 2026-12-07
 
 ### Added

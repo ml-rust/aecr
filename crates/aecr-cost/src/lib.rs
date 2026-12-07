@@ -7,6 +7,7 @@ pub mod element;
 pub mod error;
 pub mod export;
 pub mod export_xlsx;
+pub mod material_carbon;
 pub mod pdf_qto;
 pub mod rates;
 pub mod rebar;
@@ -27,6 +28,7 @@ pub use element::{
 pub use error::CostError;
 pub use export::{to_csv, to_json};
 pub use export_xlsx::to_xlsx_bytes;
+pub use material_carbon::{MaterialTakeoffSummary, compute_material_takeoff};
 pub use pdf_qto::{
     PdfScaleCalibration, PdfTakeoffSheet, TakeoffItemKind, TakeoffMeasurement,
     TakeoffReconciliationRow, TakeoffReconciliationStatus, polyline_length_mm, shoelace_area_mm2,
