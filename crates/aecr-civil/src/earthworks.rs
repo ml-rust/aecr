@@ -2,6 +2,7 @@
 
 use aecr_cost::{EarthworkTakeoff, ElementInput, ElementKind};
 use aecr_pig::{ElementGuid, NodeId};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CivilError;
@@ -49,47 +50,69 @@ pub fn compute_cut_fill_tin(
 
     let ext_cache: Vec<TriCache> = existing
         .triangles
-        .iter()
+        .par_iter()
         .map(|&tri| build_tri_cache(&existing.vertices, tri))
         .collect::<Result<Vec<_>, _>>()?;
     let prop_cache: Vec<TriCache> = proposed
         .triangles
-        .iter()
+        .par_iter()
         .map(|&tri| build_tri_cache(&proposed.vertices, tri))
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut cut_m3 = 0.0;
-    let mut fill_m3 = 0.0;
-    let mut overlap_area_m2 = 0.0;
-    let mut poly = Vec::with_capacity(8);
-    let mut scratch = Vec::with_capacity(8);
+    // Use the spatial index on `proposed` so each existing triangle only tests overlapping
+    // candidate triangles instead of scanning all proposed triangles in O(T_ext * T_prop).
+    let prop_index = proposed.spatial_index();
 
-    for te in &ext_cache {
-        for tp in &prop_cache {
-            if !aabbs_overlap(te.bounds, tp.bounds) {
-                continue;
-            }
-            clip_triangle_against_triangle(&tp.xy, &te.xy, &mut poly, &mut scratch);
-            if poly.len() < 3 {
-                continue;
-            }
-            for i in 1..(poly.len() - 1) {
-                let p0 = poly[0];
-                let p1 = poly[i];
-                let p2 = poly[i + 1];
-                let area = 0.5 * orient2d(p0, p1, p2).abs();
-                if area <= MIN_AREA_M2 {
-                    continue;
+    let (cut_m3, fill_m3, overlap_area_m2) = ext_cache
+        .par_iter()
+        .fold(
+            || {
+                (
+                    0.0_f64,
+                    0.0_f64,
+                    0.0_f64,
+                    Vec::<[f64; 2]>::with_capacity(8),
+                    Vec::<[f64; 2]>::with_capacity(8),
+                    Vec::<usize>::with_capacity(16),
+                )
+            },
+            |(mut cut, mut fill, mut area_sum, mut poly, mut scratch, mut candidates), te| {
+                prop_index.query_aabb(te.bounds, &mut candidates);
+                for &tp_idx in &candidates {
+                    let Some(tp) = prop_cache.get(tp_idx) else {
+                        continue;
+                    };
+                    if !aabbs_overlap(te.bounds, tp.bounds) {
+                        continue;
+                    }
+                    clip_triangle_against_triangle(&tp.xy, &te.xy, &mut poly, &mut scratch);
+                    if poly.len() < 3 {
+                        continue;
+                    }
+                    for i in 1..(poly.len() - 1) {
+                        let p0 = poly[0];
+                        let p1 = poly[i];
+                        let p2 = poly[i + 1];
+                        let area = 0.5 * orient2d(p0, p1, p2).abs();
+                        if area <= MIN_AREA_M2 {
+                            continue;
+                        }
+                        area_sum += area;
+
+                        let dz0 = snap_zero(eval_tri_z(tp, p0) - eval_tri_z(te, p0));
+                        let dz1 = snap_zero(eval_tri_z(tp, p1) - eval_tri_z(te, p1));
+                        let dz2 = snap_zero(eval_tri_z(tp, p2) - eval_tri_z(te, p2));
+                        integrate_subtriangle([p0, p1, p2], [dz0, dz1, dz2], &mut cut, &mut fill);
+                    }
                 }
-                overlap_area_m2 += area;
-
-                let dz0 = snap_zero(eval_tri_z(tp, p0) - eval_tri_z(te, p0));
-                let dz1 = snap_zero(eval_tri_z(tp, p1) - eval_tri_z(te, p1));
-                let dz2 = snap_zero(eval_tri_z(tp, p2) - eval_tri_z(te, p2));
-                integrate_subtriangle([p0, p1, p2], [dz0, dz1, dz2], &mut cut_m3, &mut fill_m3);
-            }
-        }
-    }
+                (cut, fill, area_sum, poly, scratch, candidates)
+            },
+        )
+        .map(|(cut, fill, area, _, _, _)| (cut, fill, area))
+        .reduce(
+            || (0.0, 0.0, 0.0),
+            |(c0, f0, a0), (c1, f1, a1)| (c0 + c1, f0 + f1, a0 + a1),
+        );
 
     Ok(EarthworkSummary {
         cut_m3,
@@ -457,6 +480,49 @@ mod tests {
         assert_eq!(boq.lines[0].amount_minor, 43_200);
         assert_eq!(boq.lines[1].amount_minor, 31_200);
         assert_eq!(boq.total_minor, 74_400);
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_spatial_cut_fill_matches_analytical_volume_on_dense_tins() -> Result<(), CivilError>
+    {
+        // Domain [0, 100] x [0, 100], 50x50 = 2,500 vertices (~4,802 triangles) per TIN.
+        // Existing: z = 10.0 + 0.02 * x (range 10..12)
+        // Proposed: z = 11.0 (constant) -> dz = 1.0 - 0.02 * x, zero at x = 50.
+        // Fill on [0, 50]: 0.5 * 50 * 1.0 * 100 = 2500 m3.
+        // Cut on [50, 100]: 0.5 * 50 * 1.0 * 100 = 2500 m3.
+        let build_grid = |n: usize, z_fn: fn(f64, f64) -> f64| -> Result<TinSurface, CivilError> {
+            let mut verts = Vec::with_capacity(n * n);
+            let step = 100.0 / (n - 1) as f64;
+            for iy in 0..n {
+                for ix in 0..n {
+                    let x = ix as f64 * step;
+                    let y = iy as f64 * step;
+                    verts.push([x, y, z_fn(x, y)]);
+                }
+            }
+            let mut tris = Vec::with_capacity(2 * (n - 1) * (n - 1));
+            for iy in 0..(n - 1) {
+                for ix in 0..(n - 1) {
+                    let a = iy * n + ix;
+                    let b = a + 1;
+                    let c = a + n;
+                    let d = c + 1;
+                    tris.push([a, b, d]);
+                    tris.push([a, d, c]);
+                }
+            }
+            TinSurface::from_mesh(verts, tris)
+        };
+
+        let existing = build_grid(50, |x, _y| 10.0 + 0.02 * x)?;
+        let proposed = build_grid(45, |_x, _y| 11.0)?;
+
+        let summary = compute_cut_fill_tin(&existing, &proposed)?;
+        assert!((summary.overlap_area_m2 - 10_000.0).abs() < 1e-6);
+        assert!((summary.cut_m3 - 2_500.0).abs() < 1e-6);
+        assert!((summary.fill_m3 - 2_500.0).abs() < 1e-6);
+        assert!(summary.net_m3.abs() < 1e-6);
         Ok(())
     }
 }

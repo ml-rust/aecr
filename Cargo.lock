@@ -68,6 +68,7 @@ dependencies = [
  "aecr-pig",
  "hydr",
  "numr",
+ "rayon",
  "serde",
  "solvr",
  "thiserror",

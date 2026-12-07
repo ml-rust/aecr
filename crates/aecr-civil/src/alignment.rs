@@ -127,6 +127,20 @@ pub struct AlignmentSample {
     pub grade: f64,
 }
 
+/// Validated `C1`-continuous 2D horizontal alignment composed of tangents, arcs, and clothoids.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HorizontalAlignment {
+    elements: Vec<HorizontalElement>,
+    cumulative_lengths_m: Vec<f64>,
+    total_length_m: f64,
+}
+
+/// Validated `C1`-continuous vertical profile composed of constant grades and vertical parabolas.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VerticalProfile {
+    elements: Vec<VerticalElement>,
+}
+
 /// Continuous 3D civil corridor alignment pairing horizontal geometry and vertical profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Alignment3D {
@@ -458,6 +472,93 @@ impl VerticalElement {
     }
 }
 
+impl HorizontalAlignment {
+    /// Builds and validates a `C1`-continuous [`HorizontalAlignment`] from ordered elements.
+    pub fn new(elements: Vec<HorizontalElement>) -> Result<Self, CivilError> {
+        let (cumulative_lengths_m, total_length_m) = validate_horizontal_chain(&elements)?;
+        Ok(Self {
+            elements,
+            cumulative_lengths_m,
+            total_length_m,
+        })
+    }
+
+    /// Returns the total horizontal centerline length in meters (`m`).
+    #[inline]
+    pub fn total_length_m(&self) -> f64 {
+        self.total_length_m
+    }
+
+    /// Returns the ordered horizontal alignment elements.
+    #[inline]
+    pub fn elements(&self) -> &[HorizontalElement] {
+        &self.elements
+    }
+
+    /// Evaluates `([east_m, north_m], azimuth_rad)` at `chainage_m` in `[0, total_length_m]`.
+    pub fn sample_at(&self, chainage_m: f64) -> Result<([f64; 2], f64), CivilError> {
+        if self.elements.is_empty() {
+            return Err(CivilError::InvalidAlignment(
+                "horizontal alignment requires at least one element".to_owned(),
+            ));
+        }
+        if !chainage_m.is_finite()
+            || chainage_m < -RANGE_EPS
+            || chainage_m > self.total_length_m + RANGE_EPS
+        {
+            return Err(CivilError::InvalidAlignment(format!(
+                "chainage {chainage_m} m is outside [0, {}]",
+                self.total_length_m
+            )));
+        }
+        let ch = chainage_m.clamp(0.0, self.total_length_m);
+        let idx = self
+            .cumulative_lengths_m
+            .partition_point(|&cum| cum + RANGE_EPS < ch)
+            .min(self.elements.len() - 1);
+        let prev_cum = if idx == 0 {
+            0.0
+        } else {
+            self.cumulative_lengths_m[idx - 1]
+        };
+        let local_s = (ch - prev_cum).clamp(0.0, self.elements[idx].length_m());
+        self.elements[idx].sample_local(local_s)
+    }
+}
+
+impl VerticalProfile {
+    /// Builds and validates a `C1`-continuous [`VerticalProfile`] from ordered vertical elements.
+    pub fn new(elements: Vec<VerticalElement>) -> Result<Self, CivilError> {
+        validate_vertical_profile(&elements, 0.0)?;
+        Ok(Self { elements })
+    }
+
+    /// Returns the ordered vertical profile elements.
+    #[inline]
+    pub fn elements(&self) -> &[VerticalElement] {
+        &self.elements
+    }
+
+    /// Evaluates `(elev_m, grade)` at `chainage_m`.
+    pub fn sample_at(&self, chainage_m: f64) -> Result<(f64, f64), CivilError> {
+        if self.elements.is_empty() {
+            return Err(CivilError::InvalidAlignment(
+                "vertical profile requires at least one element".to_owned(),
+            ));
+        }
+        if !chainage_m.is_finite() {
+            return Err(CivilError::InvalidAlignment(
+                "vertical sample chainage must be finite".to_owned(),
+            ));
+        }
+        let next_idx = self
+            .elements
+            .partition_point(|elem| elem.start_ch_m() <= chainage_m + RANGE_EPS);
+        let v_idx = next_idx.saturating_sub(1);
+        self.elements[v_idx].sample_at(chainage_m)
+    }
+}
+
 impl Alignment3D {
     /// Builds and validates a `C1`-continuous [`Alignment3D`] from horizontal and vertical segments.
     pub fn new(
@@ -473,6 +574,36 @@ impl Alignment3D {
             cumulative_lengths_m,
             total_length_m,
         })
+    }
+
+    /// Combines a validated [`HorizontalAlignment`] and [`VerticalProfile`] into an [`Alignment3D`].
+    pub fn from_components(
+        horizontal: HorizontalAlignment,
+        vertical: VerticalProfile,
+    ) -> Result<Self, CivilError> {
+        validate_vertical_profile(&vertical.elements, horizontal.total_length_m)?;
+        Ok(Self {
+            horizontal: horizontal.elements,
+            vertical: vertical.elements,
+            cumulative_lengths_m: horizontal.cumulative_lengths_m,
+            total_length_m: horizontal.total_length_m,
+        })
+    }
+
+    /// Clones the horizontal component of this alignment as a [`HorizontalAlignment`].
+    pub fn to_horizontal_alignment(&self) -> HorizontalAlignment {
+        HorizontalAlignment {
+            elements: self.horizontal.clone(),
+            cumulative_lengths_m: self.cumulative_lengths_m.clone(),
+            total_length_m: self.total_length_m,
+        }
+    }
+
+    /// Clones the vertical component of this alignment as a [`VerticalProfile`].
+    pub fn to_vertical_profile(&self) -> VerticalProfile {
+        VerticalProfile {
+            elements: self.vertical.clone(),
+        }
     }
 
     /// Returns the total horizontal centerline length in meters (`m`).

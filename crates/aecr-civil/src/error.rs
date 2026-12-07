@@ -17,6 +17,18 @@ pub enum CivilError {
     #[error("invalid stormwater specification: {0}")]
     InvalidStormwater(String),
 
+    /// Corridor assembly, superelevation schedule, or stationing specification is invalid.
+    #[error("invalid corridor specification: {0}")]
+    InvalidCorridor(String),
+
+    /// Feature line geometry, grading target, or cut-fill balance specification is invalid.
+    #[error("invalid grading specification: {0}")]
+    InvalidGrading(String),
+
+    /// Gravity pipe network topology, pipe parameters, or hydraulic check rules are invalid.
+    #[error("invalid pipe network: {0}")]
+    InvalidPipeNetwork(String),
+
     /// Underlying `hydr` hydrology or hydraulic routing error.
     #[error("hydraulics engine error: {0}")]
     Hydr(String),

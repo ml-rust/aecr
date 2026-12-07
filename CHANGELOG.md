@@ -9,6 +9,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `aecr-civil`: add CSR-backed `TinSpatialIndex` with `O(1)` average elevation queries and `rayon` parallel `to_dem_grid` / `compute_cut_fill_tin`, parametric `Corridor`/`Assembly` sweep with superelevation and daylighting (`corridor`), 3D `FeatureLine3D` site grading and cut/fill balance solver (`grading`), and gravity `PipeNetwork` Manning/HGL/EGL hydraulic solver (`pipe_network`).
 - `aecr::coordination`: add exact narrow-phase OBB-OBB SAT, GJK/EPA cylinder-OBB/cylinder-cylinder, triangle-OBB SAT, and triangle-triangle clash tests (`narrow_phase`), `rayon` parallel clash execution, category include/exclude/self-clash rules, and proximity clash clustering (`ClashCluster`, `cluster_clashes_by_proximity`).
 - `aecr::timeliner`: add 4D/5D TimeLiner schedule engine (`TimeLinerSchedule`, Kahn CPM solver with FS/SS/FF/SF links, CSV / MS Project XML / Primavera P6 XER importers, rule-based BIM auto-attach, day-slice element status evaluator, and reconciled 5D S-curve cost series).
 

@@ -13,6 +13,7 @@ aecr-cost = { workspace = true }
 aecr-pig = { workspace = true }
 hydr = { workspace = true }
 numr = { workspace = true }
+rayon = "1.12"
 serde = { workspace = true }
 solvr = { workspace = true }
 thiserror = { workspace = true }
