@@ -7,6 +7,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-07
+
 ### Added
 
 - `aecr-civil`: add generic, code-parameterized sanitary sewerage design engine (`sewerage`: `PeakFlowFormula` (`Harmon`, `Babbitt`, `PowerLaw`, `FixedFactor`), `SewerDesignCode` presets (`en_752`, `ten_states_us`, `msig_vol3`, `custom`), `SewerPipeMaterial`, `SewerNetwork` DAG PE routing / tractive shear `tau = rho*g*R*S` / `d/D` / backdrop / spacing checks / manhole & pipe schedules, and `analyze_pumping_station` wet-well & Hazen-Williams rising-main solver).
@@ -186,7 +188,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `workspace`: initial pure-Rust `aecr` workspace (`aecr-pig`, `aecr-cost`, `aecr-codes`, `aecr-draw`, `aecr-arch`, `aecr-civil`, `aecr-sync`, `aecr-ai`, `aecr-cli`, `aecr`).
 
-[Unreleased]: https://github.com/ml-rust/aecr/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/ml-rust/aecr/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/ml-rust/aecr/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/ml-rust/aecr/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/ml-rust/aecr/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/ml-rust/aecr/compare/v0.13.0...v0.14.0
