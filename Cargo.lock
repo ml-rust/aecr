@@ -1323,9 +1323,9 @@ dependencies = [
 
 [[package]]
 name = "hydr"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bcf489526a54fe2a5668c7b32a9b031555662aa329a16e9771f0a51ebe7b757"
+checksum = "d6baba7da24fcefa7f03f99f410b49ac6b4792ba8793cd93936037ba2443b1e4"
 dependencies = [
  "hydr-channel",
  "hydr-core",
@@ -1342,9 +1342,9 @@ dependencies = [
 
 [[package]]
 name = "hydr-channel"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41528759790d20b2e13cc7aac401bc95fd833b97a473fa613ff793059b502866"
+checksum = "5efe8440b2c74309c298a316b70143335e5a54526ae837cb2662f96ac66bb83a"
 dependencies = [
  "hydr-core",
  "numr",
@@ -1353,9 +1353,9 @@ dependencies = [
 
 [[package]]
 name = "hydr-core"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64d8f04ef4bf1462ea49e60dc3ce442cc9641dee91ab18d9666e48865a01c742"
+checksum = "a69f37e85f880a86bf78aeb42f06d3ad328f4fa9c437372fe1a07f558784be93"
 dependencies = [
  "numr",
  "solvr",
@@ -1363,9 +1363,9 @@ dependencies = [
 
 [[package]]
 name = "hydr-coupling"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92861a4b4d6d0d6e61bd9b9743cd62fecee2868f284b78707303fcb2a7717547"
+checksum = "f4f273dcfb09e9553e566e1cad649fa77b1248449dda07eaec7ab286cf0921ac"
 dependencies = [
  "hydr-channel",
  "hydr-core",
@@ -1381,9 +1381,9 @@ dependencies = [
 
 [[package]]
 name = "hydr-drainage"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37ef7721ed2483120425d8c8d8f07f457aafa2ddf6233e45fdd4c188f2a64590"
+checksum = "98d2ee6073bcd99367bbe0fec0b9a9f913b64270fdfc1fd95a997a07be6c9351"
 dependencies = [
  "hydr-core",
  "sha2",
@@ -1391,9 +1391,9 @@ dependencies = [
 
 [[package]]
 name = "hydr-runoff"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a12bc868cf1c21a828ef3cece3a546c9655ebb73b6684b74c14537896ea83bd"
+checksum = "714b23df408319874b6ae1e0cad711fc9283eeceb65c884aa103655067999a5c"
 dependencies = [
  "hydr-core",
  "hydr-soil",
@@ -1403,9 +1403,9 @@ dependencies = [
 
 [[package]]
 name = "hydr-soil"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "325833c418a3bffc3bd5c950804ceb3c548665eb71ddc75606cc67ac110bbcbd"
+checksum = "59842f35e614010640562ffa88b296800c8fcc2b3cdf57a9f7afa91a0ea32c8b"
 dependencies = [
  "hydr-core",
  "numr",
@@ -1414,9 +1414,9 @@ dependencies = [
 
 [[package]]
 name = "hydr-solver"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c31de70bed8bf122d4e878ca6e93f66df2267e229009e4f678a18f5b86bcdd8f"
+checksum = "cb17115f90c38f1ec8c205d918246bc1e9e7ae3c29691b2ae40446aca80a64c1"
 dependencies = [
  "hydr-core",
  "hydr-soil",
@@ -1427,9 +1427,9 @@ dependencies = [
 
 [[package]]
 name = "hydr-storage"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6840ac64a6802e61a438968268562216d1a97b9a13664986ee2ac6e2c701075a"
+checksum = "bd538f01a6189b85ab2e49ae81f985b2ba8064e34f56b81f4fd70dba4f4a7553"
 dependencies = [
  "hydr-core",
  "numr",
@@ -1438,9 +1438,9 @@ dependencies = [
 
 [[package]]
 name = "hydr-structures"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a92260ed0fa4ba53df74db41d27007cca6a5e1cf691d0d1aba5baf5bb96c01d7"
+checksum = "9c78c644cc3da2509978d51b8b7975f3d5713c5cac287792158f1303c5211471"
 dependencies = [
  "hydr-core",
  "numr",

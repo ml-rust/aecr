@@ -591,7 +591,7 @@ fn emit_profile_view_and_band(
 
     let band_row_h = 5.5;
     let band_h = band_row_h * 4.0; // Station, EG, PG, Cut/Fill
-    let label_col_w = 28.0;
+    let label_col_w = 34.0;
     let right_pad = 8.0;
     let header_h = 9.0;
 
@@ -695,6 +695,7 @@ fn emit_profile_view_and_band(
     // Horizontal elevation gridlines and labels.
     let n_z_lines = ((z_hi - z_lo) / step_z).round().max(1.0) as usize;
     let z_stride = (n_z_lines / 12).max(1);
+    let needs_two_decimals = (step_z * 10.0 - (step_z * 10.0).round()).abs() > 1e-6;
     for k in (0..=n_z_lines).step_by(z_stride) {
         let z = z_lo + (k as f64) * step_z;
         let y = z_origin_y + (z - z_lo) * mm_per_m_y;
@@ -704,10 +705,15 @@ fn emit_profile_view_and_band(
                 b: [plot_x1, y],
                 layer: DrawingLayer::Hatch,
             });
+            let z_label = if needs_two_decimals {
+                format!("{z:.2} m")
+            } else {
+                format!("{z:.1} m")
+            };
             out.push(SheetPrimitive::Text {
                 pos: [plot_x0 - 2.0, y - 0.8],
                 height_mm: 2.0,
-                content: format!("{z:.1} m"),
+                content: z_label,
                 layer: DrawingLayer::AnnoText,
                 align: TextAlign::Right,
             });
@@ -791,14 +797,21 @@ fn emit_profile_view_and_band(
                 format!("{eg:.2}"),
                 format_station(ch),
             ];
+            let (text_x, align) = if (ch - ch_start).abs() <= 1e-6 {
+                (x + 1.5, TextAlign::Left)
+            } else if (ch - ch_end).abs() <= 1e-6 {
+                (x - 1.5, TextAlign::Right)
+            } else {
+                (x, TextAlign::Center)
+            };
             for (row_idx, val) in values.into_iter().enumerate() {
                 let ry = fy0 + (row_idx as f64) * band_row_h + 1.8;
                 out.push(SheetPrimitive::Text {
-                    pos: [x, ry],
+                    pos: [text_x, ry],
                     height_mm: 1.8,
                     content: val,
                     layer: DrawingLayer::AnnoText,
-                    align: TextAlign::Center,
+                    align,
                 });
             }
         }

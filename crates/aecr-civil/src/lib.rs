@@ -40,8 +40,8 @@ pub use shortcut::{
     compute_payload_hash_hex,
 };
 pub use stormwater::{
-    CatchmentSpec, GreenAmptSoilSpec, IdfCurve, OsdEvaluationResult, OsdPondSpec,
-    evaluate_detention_pond,
+    CatchmentSpec, GreenAmptSoilSpec, HydraulicsCheckReport, IdfCurve, OsdEvaluationResult,
+    OsdPondSpec, evaluate_detention_pond, run_hydraulics_drainage_check,
 };
 pub use surface_dag::{SurfaceDefinition, SurfaceEditOp};
 pub use tin::{CivilDomain, DemGrid, GradingPad, TinSpatialIndex, TinSurface};

@@ -1,14 +1,19 @@
 //! Regional polynomial IDF storm curves, alternating-block hyetographs, and `hydr` detention routing.
 
+use std::collections::BTreeSet;
 use std::f64::consts::PI;
 
-use aecr_pig::{Diagnostic, DiagnosticSeverity, NodeId};
+use aecr_pig::{
+    CheckKind, Diagnostic, DiagnosticSeverity, NodeId, RevisionId, VerificationPipeline,
+    VerificationResult, VerificationTier,
+};
 use hydr::coupling::{
     CoupledLevelPoolConfig, CoupledLevelPoolSetup, CoupledPoolAttachment, CoupledPoolConnection,
     CoupledPoolInflowBinding, CoupledPoolSupport, RunoffPoolBatch, RunoffPoolConfig,
     RunoffPoolForcingInterval, RunoffPoolInitialState, RunoffPoolMeteorology,
     RunoffPoolOutletBinding, RunoffPoolSetup,
 };
+use hydr::drainage::NativePipeNetwork;
 use hydr::runoff::{
     ReservoirConfig, Subarea, SubcatchmentBatch, SubcatchmentConfig, SubcatchmentDefinition,
     SubcatchmentGeometry, SubcatchmentInput, SubcatchmentParameters, SubcatchmentRouting,
@@ -35,6 +40,7 @@ const COMMON_DATUM_LABEL: &str = "Detention pond local invert datum";
 const MAX_HYDR_STEP_S: f64 = 15.0;
 const MIN_HYDR_STEP_S: f64 = 1e-4;
 const MAX_SUBSTEPS_PER_BLOCK: usize = 50_000;
+const MAX_CONTINUITY_ERROR_PCT: f64 = 1.0;
 
 /// Regional polynomial Intensity-Duration-Frequency (IDF) storm curve.
 ///
@@ -110,6 +116,86 @@ pub struct OsdEvaluationResult {
     pub peak_storage_m3: f64,
     /// `true` when `q_post_detained_peak_m3s <= q_pre_peak_m3s` under pre-development peak attenuation criteria.
     pub compliant: bool,
+}
+
+/// Pure-Rust stormwater drainage hydraulic check report for [`CheckKind::Hydraulics2d`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HydraulicsCheckReport {
+    /// Verification check kind (`CheckKind::Hydraulics2d`).
+    pub check: CheckKind,
+    /// Total simulated duration in seconds (`s`).
+    pub duration_s: f64,
+    /// Number of reporting steps executed across the simulation horizon.
+    pub steps: usize,
+    /// Water-balance continuity error percentage (`100 * |residual| / (inflow + initial_storage)`).
+    pub continuity_error_pct: f64,
+    /// `true` when `continuity_error_pct < 1.0`.
+    pub continuity_ok: bool,
+    /// Peak surcharge depth above the highest connected closed-conduit crown (`m`).
+    pub peak_surcharge_depth_m: f64,
+    /// Sorted identifiers of nodes that entered pressurized surcharge during the run.
+    pub surcharged_nodes: Vec<String>,
+    /// Peak instantaneous surface flooding rate across all nodes (`m3/s`).
+    pub peak_flooding_m3_per_s: f64,
+    /// Peak step-averaged outfall discharge (`m3/s`).
+    pub peak_outflow_m3_per_s: f64,
+    /// Cumulative external lateral inflow volume (`m3`).
+    pub total_inflow_m3: f64,
+    /// Cumulative outfall outflow volume (`m3`).
+    pub total_outflow_m3: f64,
+    /// Cumulative unponded surface flooding volume (`m3`).
+    pub total_flooding_m3: f64,
+    /// Final water-balance mass residual (`m3`).
+    pub residual_m3: f64,
+    /// `true` when no [`DiagnosticSeverity::Error`] diagnostics were emitted.
+    pub passed: bool,
+    /// Structured verification diagnostics produced by this check run.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl HydraulicsCheckReport {
+    /// Returns verification diagnostics optionally bound to a specific PIG `node_id`.
+    #[must_use]
+    pub fn to_verification_diagnostics(&self, node_id: Option<NodeId>) -> Vec<Diagnostic> {
+        self.diagnostics
+            .iter()
+            .cloned()
+            .map(|mut diag| {
+                if node_id.is_some() {
+                    diag.node = node_id;
+                }
+                diag
+            })
+            .collect()
+    }
+
+    /// Converts this report into a [`VerificationResult`] compatible with [`CheckKind::Hydraulics2d`].
+    #[must_use]
+    pub fn to_verification_result(&self, revision: RevisionId) -> VerificationResult {
+        VerificationResult::new(self.check, revision, self.diagnostics.clone())
+    }
+
+    /// Registers [`CheckKind::Hydraulics2d`] on `pipeline` and records this result at `result_revision`.
+    ///
+    /// Stale background results (`result_revision != current_revision`) are rejected cleanly without
+    /// overwriting newer revisions or watched node sets.
+    pub fn record_into_pipeline(
+        &self,
+        pipeline: &mut VerificationPipeline,
+        result_revision: RevisionId,
+        current_revision: RevisionId,
+        watched_nodes: &[NodeId],
+    ) -> bool {
+        if result_revision == current_revision {
+            pipeline.register_check_for_nodes(
+                CheckKind::Hydraulics2d,
+                VerificationTier::Tier2Background,
+                watched_nodes,
+            );
+        }
+        let result = self.to_verification_result(result_revision);
+        pipeline.record_verification_result(&result, current_revision)
+    }
 }
 
 impl IdfCurve {
@@ -910,11 +996,196 @@ fn run_coupled_osd_loop(
     Ok((q_peak, max_depth_m, peak_storage_m3))
 }
 
+/// Runs a pure-Rust stormwater drainage hydraulic check over an SI-unit `.inp` network string.
+///
+/// Parses and advances [`hydr::drainage::NativePipeNetwork`] from `0.0` to `duration_s` in
+/// reporting increments of `dt_s`, checking mass-balance continuity (`< 1%`), peak pressurized
+/// surcharge depth above closed-conduit crowns, and peak outfall discharge.
+pub fn run_hydraulics_drainage_check(
+    inp_str: &str,
+    duration_s: f64,
+    dt_s: f64,
+) -> Result<HydraulicsCheckReport, CivilError> {
+    if inp_str.trim().is_empty() {
+        return Err(CivilError::InvalidStormwater(
+            "drainage .inp input must not be empty".to_owned(),
+        ));
+    }
+    if !duration_s.is_finite() || duration_s <= 0.0 {
+        return Err(CivilError::InvalidStormwater(format!(
+            "drainage simulation duration_s must be finite and > 0 (got {duration_s})"
+        )));
+    }
+    if !dt_s.is_finite() || dt_s <= 0.0 {
+        return Err(CivilError::InvalidStormwater(format!(
+            "drainage reporting dt_s must be finite and > 0 (got {dt_s})"
+        )));
+    }
+
+    let mut network = NativePipeNetwork::from_inp_str(inp_str)
+        .map_err(|err| CivilError::Hydr(err.to_string()))?;
+
+    // Compute per-node closed-conduit crown elevation matching `NativePipeNetwork` surcharge logic.
+    let spec = network.spec();
+    let mut node_crown_m: Vec<f64> = spec.nodes.iter().map(|n| n.invert_m).collect();
+    for conduit in &spec.conduits {
+        if conduit.section.is_closed() {
+            let d_full = conduit.section.full_depth_m();
+            if let Some(from_idx) = network.node_index(&conduit.from_node) {
+                let crown = spec.nodes[from_idx].invert_m + conduit.in_offset_m + d_full;
+                node_crown_m[from_idx] = node_crown_m[from_idx].max(crown);
+            }
+            if let Some(to_idx) = network.node_index(&conduit.to_node) {
+                let crown = spec.nodes[to_idx].invert_m + conduit.out_offset_m + d_full;
+                node_crown_m[to_idx] = node_crown_m[to_idx].max(crown);
+            }
+        }
+    }
+
+    let mut prev_t = network.time_s();
+    let mut prev_outflow_m3 = network.state().ledger.outfall_outflow_m3;
+    let mut steps = 0usize;
+    let mut peak_surcharge_depth_m = 0.0_f64;
+    let mut peak_flooding_m3_per_s = 0.0_f64;
+    let mut peak_outflow_m3_per_s = 0.0_f64;
+    let mut surcharged_nodes = BTreeSet::new();
+
+    while prev_t + 1e-9 < duration_s {
+        let mut target_t = (prev_t + dt_s).min(duration_s);
+        if duration_s - target_t < 1e-9 * dt_s {
+            target_t = duration_s;
+        }
+        let state = network
+            .run_to(target_t)
+            .map_err(|err| CivilError::Hydr(err.to_string()))?;
+        steps += 1;
+
+        let step_dt = state.time_s - prev_t;
+        if step_dt > 0.0 {
+            let step_outflow_m3 = (state.ledger.outfall_outflow_m3 - prev_outflow_m3).max(0.0);
+            peak_outflow_m3_per_s = peak_outflow_m3_per_s.max(step_outflow_m3 / step_dt);
+        }
+
+        for (idx, node) in state.nodes.iter().enumerate() {
+            if node.surcharged {
+                let crown = node_crown_m.get(idx).copied().unwrap_or(node.invert_m);
+                let surcharge_depth = (node.head_m - crown).max(0.0);
+                peak_surcharge_depth_m = peak_surcharge_depth_m.max(surcharge_depth);
+                surcharged_nodes.insert(node.id.clone());
+            }
+            peak_flooding_m3_per_s = peak_flooding_m3_per_s.max(node.flooding_m3_per_s.max(0.0));
+        }
+
+        prev_t = state.time_s;
+        prev_outflow_m3 = state.ledger.outfall_outflow_m3;
+    }
+
+    let final_state = network.state();
+    let ledger = final_state.ledger;
+    let mass_scale_m3 = ledger.lateral_inflow_m3.abs() + ledger.initial_storage_m3.abs();
+    let continuity_error_pct = if mass_scale_m3 > 1e-12 {
+        (ledger.residual_m3.abs() / mass_scale_m3) * 100.0
+    } else {
+        0.0
+    };
+    let continuity_ok =
+        continuity_error_pct.is_finite() && continuity_error_pct < MAX_CONTINUITY_ERROR_PCT;
+
+    let surcharged_list: Vec<String> = surcharged_nodes.into_iter().collect();
+    let mut diagnostics = Vec::new();
+    if continuity_ok {
+        diagnostics.push(Diagnostic {
+            node: None,
+            code: "HYDRAULICS_CONTINUITY_OK".to_owned(),
+            message: format!(
+                "Drainage continuity error {:.4}% < {:.1}% (inflow {:.2} m3, outflow {:.2} m3, \
+                 peak outflow {:.4} m3/s, peak surcharge {:.3} m)",
+                continuity_error_pct,
+                MAX_CONTINUITY_ERROR_PCT,
+                ledger.lateral_inflow_m3,
+                ledger.outfall_outflow_m3,
+                peak_outflow_m3_per_s,
+                peak_surcharge_depth_m
+            ),
+            severity: DiagnosticSeverity::Info,
+        });
+    } else {
+        diagnostics.push(Diagnostic {
+            node: None,
+            code: "HYDRAULICS_CONTINUITY_EXCEEDED".to_owned(),
+            message: format!(
+                "Drainage continuity error {:.4}% >= {:.1}% (residual {:.6} m3, inflow {:.2} m3)",
+                continuity_error_pct,
+                MAX_CONTINUITY_ERROR_PCT,
+                ledger.residual_m3,
+                ledger.lateral_inflow_m3
+            ),
+            severity: DiagnosticSeverity::Error,
+        });
+    }
+
+    if !surcharged_list.is_empty() {
+        diagnostics.push(Diagnostic {
+            node: None,
+            code: "HYDRAULICS_PIPE_SURCHARGE".to_owned(),
+            message: format!(
+                "Pressurized surcharge detected at {} node(s) ({}): peak surcharge depth {:.3} m, \
+                 peak outflow {:.4} m3/s",
+                surcharged_list.len(),
+                surcharged_list.join(", "),
+                peak_surcharge_depth_m,
+                peak_outflow_m3_per_s
+            ),
+            severity: DiagnosticSeverity::Warning,
+        });
+    }
+
+    if ledger.flooding_loss_m3 > 1e-6 || peak_flooding_m3_per_s > 0.0 {
+        diagnostics.push(Diagnostic {
+            node: None,
+            code: "HYDRAULICS_SURFACE_FLOODING".to_owned(),
+            message: format!(
+                "Unponded surface flooding detected: peak rate {:.4} m3/s, total volume {:.2} m3",
+                peak_flooding_m3_per_s, ledger.flooding_loss_m3
+            ),
+            severity: DiagnosticSeverity::Warning,
+        });
+    }
+
+    let passed = !diagnostics
+        .iter()
+        .any(|diag| diag.severity == DiagnosticSeverity::Error);
+
+    Ok(HydraulicsCheckReport {
+        check: CheckKind::Hydraulics2d,
+        duration_s: final_state.time_s,
+        steps,
+        continuity_error_pct,
+        continuity_ok,
+        peak_surcharge_depth_m,
+        surcharged_nodes: surcharged_list,
+        peak_flooding_m3_per_s,
+        peak_outflow_m3_per_s,
+        total_inflow_m3: ledger.lateral_inflow_m3,
+        total_outflow_m3: ledger.outfall_outflow_m3,
+        total_flooding_m3: ledger.flooding_loss_m3,
+        residual_m3: ledger.residual_m3,
+        passed,
+        diagnostics,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use aecr_pig::{DiagnosticSeverity, NodeId};
+    use aecr_pig::{
+        CheckKind, DiagnosticSeverity, NodeId, RevisionId, VerificationPipeline, VerificationState,
+        VerificationTier,
+    };
 
-    use super::{CatchmentSpec, GreenAmptSoilSpec, IdfCurve, OsdPondSpec, evaluate_detention_pond};
+    use super::{
+        CatchmentSpec, GreenAmptSoilSpec, IdfCurve, OsdPondSpec, evaluate_detention_pond,
+        run_hydraulics_drainage_check,
+    };
     use crate::error::CivilError;
 
     #[test]
@@ -1009,6 +1280,162 @@ mod tests {
         let fail_diags = fail_res.to_verification_diagnostics(Some(NodeId(100)));
         assert_eq!(fail_diags[0].severity, DiagnosticSeverity::Error);
         assert_eq!(fail_diags[0].code, "DETENTION_PEAK_EXCEEDED");
+        Ok(())
+    }
+
+    #[test]
+    fn hydraulics_drainage_check_mixed_network_passes_and_records_in_pipeline()
+    -> Result<(), CivilError> {
+        let inp = r#"
+[OPTIONS]
+FLOW_UNITS           CMS
+ROUTING_STEP         0.25
+MIN_SURFAREA         2.0
+
+[JUNCTIONS]
+;Name  Elev  MaxDepth  InitDepth  SurDepth  Aponded
+J1     12.0  3.0       0.0        0.0       0.0
+J2     11.5  3.0       0.0        0.0       0.0
+J3     11.0  3.0       0.0        0.0       0.0
+J4     10.5  3.0       0.0        0.0       0.0
+
+[OUTFALLS]
+;Name  Elev  Type
+OUT1   10.0  FREE
+OUT2   10.0  FREE
+
+[CONDUITS]
+;Name  From  To    Length  Roughness  InOffset  OutOffset  InitFlow
+CH1    J1    J2    60.0    0.020      0.0       0.0        0.0
+CH2    J2    J3    60.0    0.015      0.0       0.0        0.0
+P1     J3    J4    50.0    0.013      0.0       0.0        0.0
+
+[XSECTIONS]
+;Link  Shape        Geom1  Geom2  Geom3  Geom4
+CH1    TRAPEZOIDAL  2.0    1.5    1.5    1.5
+CH2    RECT_OPEN    2.0    1.5    0      0
+P1     CIRCULAR     0.8    0      0      0
+W1     RECT_OPEN    1.0    1.5    0      0
+O1     CIRCULAR     0.4    0      0      0
+
+[WEIRS]
+;Name  From  To    Type        CrestHt  Qcoeff  Gated  EndCon
+W1     J4    OUT1  TRANSVERSE  0.4      1.70    NO     0
+
+[ORIFICES]
+;Name  From  To    Type    Offset  Qcoeff  Gated
+O1     J4    OUT2  BOTTOM  0.0     0.62    NO
+
+[INFLOWS]
+;Node  Constituent  TimeSeries  Type  Mfactor  Sfactor  Baseline
+J1     FLOW         STORM_TS    FLOW  1.0      1.0      0.05
+
+[TIMESERIES]
+;Name      Time   Value
+STORM_TS   00:00  0.0
+STORM_TS   00:02  0.45
+STORM_TS   00:04  0.10
+STORM_TS   00:06  0.0
+"#;
+
+        let report = run_hydraulics_drainage_check(inp, 360.0, 30.0)?;
+        assert_eq!(report.check, CheckKind::Hydraulics2d);
+        assert_eq!(report.steps, 12);
+        assert!(report.continuity_ok);
+        assert!(
+            report.continuity_error_pct < 1.0,
+            "continuity error {:.4}% >= 1%",
+            report.continuity_error_pct
+        );
+        assert!(report.total_inflow_m3 > 50.0);
+        assert!(report.total_outflow_m3 > 30.0);
+        assert!(report.peak_outflow_m3_per_s > 0.1);
+        assert!(report.passed);
+
+        let rev = RevisionId(7);
+        let vr = report.to_verification_result(rev);
+        assert_eq!(vr.check, CheckKind::Hydraulics2d);
+        assert_eq!(vr.tier, VerificationTier::Tier2Background);
+        assert_eq!(vr.state, VerificationState::FreshPass);
+        assert!(vr.is_passed());
+
+        let mut pipeline = VerificationPipeline::new();
+        assert!(report.record_into_pipeline(&mut pipeline, rev, rev, &[NodeId(10)]));
+        assert!(pipeline.can_promote_to_shared(rev, 0).is_ok());
+
+        let node_diags = report.to_verification_diagnostics(Some(NodeId(10)));
+        assert!(!node_diags.is_empty());
+        assert_eq!(node_diags[0].node, Some(NodeId(10)));
+        assert_eq!(node_diags[0].code, "HYDRAULICS_CONTINUITY_OK");
+        Ok(())
+    }
+
+    #[test]
+    fn hydraulics_drainage_check_detects_pressurized_surcharge_and_rejects_bad_inputs()
+    -> Result<(), CivilError> {
+        let inp = r#"
+[OPTIONS]
+FLOW_UNITS           LPS
+ROUTING_STEP         0.20
+MIN_SURFAREA         2.0
+
+[JUNCTIONS]
+J1     10.0  1.5  0.0  4.0  0.0
+J2     9.5   1.5  0.0  4.0  0.0
+
+[OUTFALLS]
+OUT1   9.0   FIXED  9.8
+
+[CONDUITS]
+C1     J1    J2    40.0  0.013  0.0  0.0  0.0
+C2     J2    OUT1  40.0  0.013  0.0  0.0  0.0
+
+[XSECTIONS]
+C1     CIRCULAR  0.5  0  0  0
+C2     CIRCULAR  0.5  0  0  0
+
+[INFLOWS]
+J1     FLOW  SURGE_TS  FLOW  1.0  1.0  0.0
+
+[TIMESERIES]
+SURGE_TS  0.0     1200.0
+SURGE_TS  0.05    1200.0
+"#;
+
+        let report = run_hydraulics_drainage_check(inp, 120.0, 20.0)?;
+        assert!(report.continuity_ok);
+        assert!(report.continuity_error_pct < 1.0);
+        assert!(report.peak_surcharge_depth_m > 0.0);
+        assert!(report.surcharged_nodes.iter().any(|id| id == "J1"));
+        assert!(report.peak_outflow_m3_per_s > 0.0);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "HYDRAULICS_PIPE_SURCHARGE"
+                    && d.severity == DiagnosticSeverity::Warning)
+        );
+
+        assert!(matches!(
+            run_hydraulics_drainage_check("   ", 60.0, 10.0),
+            Err(CivilError::InvalidStormwater(_))
+        ));
+        assert!(matches!(
+            run_hydraulics_drainage_check(inp, 0.0, 10.0),
+            Err(CivilError::InvalidStormwater(_))
+        ));
+        assert!(matches!(
+            run_hydraulics_drainage_check(inp, 60.0, -1.0),
+            Err(CivilError::InvalidStormwater(_))
+        ));
+        assert!(matches!(
+            run_hydraulics_drainage_check(
+                "[OPTIONS]\nFLOW_UNITS CFS\n[OUTFALLS]\nOUT 0.0 FREE\n",
+                60.0,
+                10.0
+            ),
+            Err(CivilError::Hydr(_))
+        ));
         Ok(())
     }
 }

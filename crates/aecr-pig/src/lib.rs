@@ -74,5 +74,5 @@ pub use store::{
 };
 pub use verify::{
     CheckKind, Diagnostic, DiagnosticSeverity, VerificationPipeline, VerificationRecord,
-    VerificationState, VerificationTier, WaiverRecord,
+    VerificationResult, VerificationState, VerificationTier, WaiverRecord,
 };

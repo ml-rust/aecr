@@ -9,13 +9,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `aecr-civil`, `aecr-pig`: wire pure-Rust `CheckKind::Hydraulics2d` stormwater verification (`run_hydraulics_drainage_check`, `HydraulicsCheckReport`, `VerificationResult`, `VerificationPipeline::record_verification_result`) backed by `hydr::drainage::NativePipeNetwork::from_inp_str`.
 - `aecr-civil`: add pure-Rust LandXML 1.2 surface/alignment importer (`landxml::parse_landxml`), ASPRS LAS 1.2/1.4 binary point-cloud decoder (`las::parse_las_points` with ground-class and stride filters), and SHA-256 cached reactive `SurfaceDefinition` DAG (`surface_dag`).
 - `aecr-pig`: add deterministic `v1/v2 -> v3` `ElementSpec` schema migration with Merkle re-stamp audit (`migration::migrate_graph_schema`) and Tier 1 algebraic code checks (`algebraic::run_tier1_algebraic_code_check` for beam span-to-depth, column slenderness, concrete cover, and wall aspect ratio).
 - `aecr::coordination`: add BCF 3.0 PNG viewpoint snapshot embedding/extraction (`snapshot.png`, Deflate method 8 + CRC-32 + PNG magic check) and pure-Rust multi-format federation loaders (`.obj`, ASCII/binary `.stl`, `.gltf`/`.glb`, `.dxf`) with SHA-256 keyed `zerompk` `.aecr-cache` streaming (`federation`).
 
 ### Changed
 
-- `workspace`: upgrade `cadr` from `0.3` to `0.5.1`.
+- `workspace`: upgrade `cadr` from `0.3` to `0.5.1` and `hydr` from `0.4` to `0.5` (single `numr 1.1` / `solvr 0.6.1` graph).
+
+### Fixed
+
+- `aecr-draw`: widen Civil Plan-and-Profile data-band label column (`34 mm`), align start/end station labels strictly inside the plot bounds, and format sub-`0.1 m` profile elevation grid ticks to 2 decimals.
 
 ## [0.13.0] - 2026-12-07
 

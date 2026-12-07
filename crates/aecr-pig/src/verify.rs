@@ -116,6 +116,50 @@ pub struct WaiverRecord {
     pub revision: RevisionId,
 }
 
+/// Structured result produced by a verification check pass, ready for [`VerificationPipeline`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationResult {
+    /// Verification check identifier.
+    pub check: CheckKind,
+    /// Execution tier associated with this check.
+    pub tier: VerificationTier,
+    /// Snapshot revision evaluated by this check.
+    pub revision: RevisionId,
+    /// Resulting pass/fail freshness state.
+    pub state: VerificationState,
+    /// Diagnostics emitted during the check run.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl VerificationResult {
+    /// Constructs a [`VerificationResult`] for `check` at `revision` from its `diagnostics`.
+    #[must_use]
+    pub fn new(check: CheckKind, revision: RevisionId, diagnostics: Vec<Diagnostic>) -> Self {
+        let has_errors = diagnostics
+            .iter()
+            .any(|diag| diag.severity == DiagnosticSeverity::Error);
+        let state = if has_errors {
+            VerificationState::FreshFail
+        } else {
+            VerificationState::FreshPass
+        };
+        Self {
+            check,
+            tier: check.default_tier(),
+            revision,
+            state,
+            diagnostics,
+        }
+    }
+
+    /// Returns `true` when this result passed without any [`DiagnosticSeverity::Error`].
+    #[inline]
+    #[must_use]
+    pub const fn is_passed(&self) -> bool {
+        matches!(self.state, VerificationState::FreshPass)
+    }
+}
+
 /// Current verification status record tracked per [`CheckKind`] in [`VerificationPipeline`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerificationRecord {
@@ -251,6 +295,20 @@ impl VerificationPipeline {
         true
     }
 
+    /// Records a structured [`VerificationResult`] if its revision matches `current_revision`.
+    pub fn record_verification_result(
+        &mut self,
+        result: &VerificationResult,
+        current_revision: RevisionId,
+    ) -> bool {
+        self.record_result(
+            result.check,
+            result.revision,
+            current_revision,
+            result.diagnostics.clone(),
+        )
+    }
+
     /// Attaches a signed [`WaiverRecord`] to a check for an explicit revision.
     pub fn waive_check(&mut self, waiver: WaiverRecord) -> Result<(), PigError> {
         if waiver.reason.trim().is_empty() {
@@ -384,8 +442,8 @@ fn push_check_blocking_diagnostics(
 #[cfg(test)]
 mod tests {
     use super::{
-        CheckKind, Diagnostic, DiagnosticSeverity, VerificationPipeline, VerificationState,
-        VerificationTier, WaiverRecord,
+        CheckKind, Diagnostic, DiagnosticSeverity, VerificationPipeline, VerificationResult,
+        VerificationState, VerificationTier, WaiverRecord,
     };
     use crate::error::PigError;
     use crate::ids::{ActorId, NodeId, RevisionId};
@@ -483,5 +541,31 @@ mod tests {
         let rev3 = RevisionId(3);
         assert!(pipeline.can_promote_to_shared(rev3, 0).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn hydraulics_2d_verification_result_records_into_pipeline() {
+        let rev = RevisionId(4);
+        let result = VerificationResult::new(
+            CheckKind::Hydraulics2d,
+            rev,
+            vec![Diagnostic {
+                node: None,
+                code: "HYDRAULICS_CONTINUITY_OK".to_owned(),
+                message: "continuity error 0.02% < 1%".to_owned(),
+                severity: DiagnosticSeverity::Info,
+            }],
+        );
+        assert_eq!(result.check, CheckKind::Hydraulics2d);
+        assert_eq!(result.tier, VerificationTier::Tier2Background);
+        assert!(result.is_passed());
+
+        let mut pipeline = VerificationPipeline::new();
+        pipeline.register_check(CheckKind::Hydraulics2d, VerificationTier::Tier2Background);
+        assert!(pipeline.record_verification_result(&result, rev));
+        assert!(pipeline.can_promote_to_shared(rev, 0).is_ok());
+
+        // Stale revision result is rejected cleanly.
+        assert!(!pipeline.record_verification_result(&result, RevisionId(5)));
     }
 }
