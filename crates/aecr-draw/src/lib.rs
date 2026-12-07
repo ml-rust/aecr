@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod annotation;
+pub mod civil_sheets;
 pub mod dimension;
 pub mod dossier;
 pub mod error;
@@ -23,6 +24,11 @@ pub mod view_registry;
 pub use annotation::{
     ArrowheadStyle, SmartTag, TagFrame, emit_smart_tag, emit_smart_tag_from_pig,
     format_smart_tag_label,
+};
+pub use civil_sheets::{
+    CrossSectionInput, CrossSectionSheetSpec, PlanProfileInput, PlanProfileSheetSpec,
+    ProfileSample, SectionStationData, build_cross_section_sheet, build_plan_profile_sheet,
+    format_station,
 };
 pub use dimension::{
     DimensionChain, DimensionTick, GridOptions, auto_dimension_chains, build_auto_dimension_chains,

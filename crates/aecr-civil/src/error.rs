@@ -29,6 +29,10 @@ pub enum CivilError {
     #[error("invalid pipe network: {0}")]
     InvalidPipeNetwork(String),
 
+    /// Civil data shortcut entry, manifest, or JSON serialization is invalid.
+    #[error("invalid data shortcut: {0}")]
+    InvalidShortcut(String),
+
     /// Underlying `hydr` hydrology or hydraulic routing error.
     #[error("hydraulics engine error: {0}")]
     Hydr(String),

@@ -7,6 +7,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `aecr-civil`: add cross-project `DataShortcutManifest` (`DataShortcutKind`, `DataShortcutEntry`, SHA-256 `compute_payload_hash_hex`, stale detection) in `shortcut`.
+- `aecr-draw`: add civil production sheet generators `build_plan_profile_sheet` (upper plan + lower vertically-exaggerated EG/PG profile and 4-row data band) and `build_cross_section_sheet` (multi-station offset/elevation grid with cut/fill area callouts) exporting to SVG, PDF/A-2b, and DXF R2018.
+
 ## [0.12.0] - 2026-12-07
 
 ### Added

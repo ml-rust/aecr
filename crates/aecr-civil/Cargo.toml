@@ -15,6 +15,7 @@ hydr = { workspace = true }
 numr = { workspace = true }
 rayon = "1.12"
 serde = { workspace = true }
+serde_json = { workspace = true }
 solvr = { workspace = true }
 thiserror = { workspace = true }
 
