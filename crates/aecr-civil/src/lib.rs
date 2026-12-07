@@ -9,6 +9,7 @@ pub mod grading;
 pub mod landxml;
 pub mod las;
 pub mod pipe_network;
+pub mod sewerage;
 pub mod shortcut;
 pub mod stormwater;
 pub mod surface_dag;
@@ -34,6 +35,12 @@ pub use las::{
 pub use pipe_network::{
     GravityPipe, Manhole, PipeCheckRule, PipeHydraulicResult, PipeNetwork, PipeNetworkReport,
     PipeViolation, PipeViolationKind,
+};
+pub use sewerage::{
+    ManholeInflow, ManholeScheduleRow, PeakFlowFormula, PumpingStationReport, PumpingStationSpec,
+    PumpingStationViolation, SewerDesignCode, SewerFlowConfig, SewerNetwork, SewerNetworkReport,
+    SewerPipe, SewerPipeMaterial, SewerPipeScheduleRow, SewerViolation, SewerViolationKind,
+    analyze_pumping_station,
 };
 pub use shortcut::{
     DATA_SHORTCUT_SCHEMA_VERSION, DataShortcutEntry, DataShortcutKind, DataShortcutManifest,

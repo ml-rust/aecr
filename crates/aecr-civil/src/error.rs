@@ -29,6 +29,10 @@ pub enum CivilError {
     #[error("invalid pipe network: {0}")]
     InvalidPipeNetwork(String),
 
+    /// Sanitary sewerage design code, network, inflow, or pumping station specification is invalid.
+    #[error("invalid sewerage specification: {0}")]
+    InvalidSewerage(String),
+
     /// Civil data shortcut entry, manifest, or JSON serialization is invalid.
     #[error("invalid data shortcut: {0}")]
     InvalidShortcut(String),

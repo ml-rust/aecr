@@ -567,7 +567,7 @@ fn validate_rules(rules: &PipeCheckRule) -> Result<(), CivilError> {
 }
 
 /// Returns pipe indices in upstream-to-downstream topological order (Kahn's algorithm).
-fn topological_pipe_order(
+pub(crate) fn topological_pipe_order(
     manholes: &[Manhole],
     pipes: &[GravityPipe],
 ) -> Result<Vec<usize>, CivilError> {
@@ -618,15 +618,15 @@ fn topological_pipe_order(
     Ok(ordered_pipes)
 }
 
-fn circular_conveyance(diameter_m: f64, manning_n: f64, depth_m: f64) -> (f64, f64) {
+/// Returns `(flow_area_m2, hydraulic_radius_m)` for a circular pipe of `diameter_m` at `depth_m`.
+pub(crate) fn circular_flow_geometry(diameter_m: f64, depth_m: f64) -> (f64, f64) {
     let r = 0.5 * diameter_m;
-    if depth_m <= 0.0 {
+    if depth_m <= 0.0 || diameter_m <= 0.0 {
         return (0.0, 0.0);
     }
     if depth_m >= diameter_m {
         let a = PI * r * r;
-        let rh = 0.5 * r;
-        return (a, (1.0 / manning_n) * a * rh.powf(2.0 / 3.0));
+        return (a, 0.5 * r);
     }
     let cos_half = ((r - depth_m) / r).clamp(-1.0, 1.0);
     let theta = 2.0 * cos_half.acos();
@@ -635,7 +635,14 @@ fn circular_conveyance(diameter_m: f64, manning_n: f64, depth_m: f64) -> (f64, f
     if wetted_p <= 1e-15 {
         return (0.0, 0.0);
     }
-    let rh = area / wetted_p;
+    (area, area / wetted_p)
+}
+
+fn circular_conveyance(diameter_m: f64, manning_n: f64, depth_m: f64) -> (f64, f64) {
+    let (area, rh) = circular_flow_geometry(diameter_m, depth_m);
+    if area <= 0.0 || rh <= 0.0 {
+        return (0.0, 0.0);
+    }
     let k = (1.0 / manning_n) * area * rh.powf(2.0 / 3.0);
     (area, k)
 }

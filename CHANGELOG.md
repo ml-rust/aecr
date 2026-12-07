@@ -7,6 +7,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `aecr-civil`: add generic, code-parameterized sanitary sewerage design engine (`sewerage`: `PeakFlowFormula` (`Harmon`, `Babbitt`, `PowerLaw`, `FixedFactor`), `SewerDesignCode` presets (`en_752`, `ten_states_us`, `msig_vol3`, `custom`), `SewerPipeMaterial`, `SewerNetwork` DAG PE routing / tractive shear `tau = rho*g*R*S` / `d/D` / backdrop / spacing checks / manhole & pipe schedules, and `analyze_pumping_station` wet-well & Hazen-Williams rising-main solver).
+
 ## [0.16.0] - 2026-12-07
 
 ### Added
