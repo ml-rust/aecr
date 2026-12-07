@@ -335,6 +335,11 @@ impl SewerDesignCode {
 
     /// North American preset aligned with Ten States Standards (GLUMRB) (`100 gpcd = 378.54 L/PE/d`,
     /// Harmon peak factor, `0.60 m/s` min velocity, `1.0 Pa` shear, `200 mm` min diameter, `120 m` max spacing).
+    ///
+    /// Note: Under Ten States Standards, `100 gpcd` (`378.54 L/PE/d`) already includes normal
+    /// infiltration. The preset `infiltration_l_per_s_per_km = 0.20` represents a conservative
+    /// extra I/I allowance; customize or zero it via [`Self::custom`] or direct field override
+    /// when strictly adhering to the baseline `100 gpcd` allowance alone.
     #[must_use]
     pub fn ten_states_us() -> Self {
         Self {
@@ -824,10 +829,22 @@ impl SewerNetwork {
             .map(|(idx, mh)| (mh.id.as_str(), idx))
             .collect();
 
-        // Accumulate local inflows per manhole.
+        // Accumulate local inflows per manhole (validate directly to guard against struct literals).
         let mut local_pe = vec![0.0_f64; self.manholes.len()];
         let mut local_point_l_s = vec![0.0_f64; self.manholes.len()];
         for inflow in &self.inflows {
+            if !inflow.population_equivalent.is_finite() || inflow.population_equivalent < 0.0 {
+                return Err(CivilError::InvalidSewerage(format!(
+                    "inflow at manhole '{}' has invalid population_equivalent",
+                    inflow.manhole_id
+                )));
+            }
+            if !inflow.point_flow_l_s.is_finite() || inflow.point_flow_l_s < 0.0 {
+                return Err(CivilError::InvalidSewerage(format!(
+                    "inflow at manhole '{}' has invalid point_flow_l_s",
+                    inflow.manhole_id
+                )));
+            }
             let idx = *mh_index.get(inflow.manhole_id.as_str()).ok_or_else(|| {
                 CivilError::InvalidSewerage(format!(
                     "inflow references unknown manhole '{}'",
@@ -958,9 +975,8 @@ impl SewerNetwork {
                     pipe.to_manhole
                 ))
             })?;
-            let outlet_invert = mh_min_outgoing_invert[to_idx]
-                .unwrap_or(self.manholes[to_idx].invert_elevation_m)
-                .min(self.manholes[to_idx].invert_elevation_m);
+            let outlet_invert =
+                mh_min_outgoing_invert[to_idx].unwrap_or(self.manholes[to_idx].invert_elevation_m);
             let drop_m = (pipe.downstream_invert_m - outlet_invert).max(0.0);
             if drop_m > mh_max_drop_m[to_idx] {
                 mh_max_drop_m[to_idx] = drop_m;
@@ -1151,6 +1167,16 @@ impl SewerNetwork {
             });
         }
 
+        // Include any direct local inflows assigned to terminal outfall manholes so
+        // `total_pe` and `outfall_pwwf_m3s` reconcile cleanly.
+        for idx in 0..self.manholes.len() {
+            if outgoing_count[idx] == 0 && (local_pe[idx] > 0.0 || local_point_l_s[idx] > 0.0) {
+                let local_adwf_m3s = code.flow_config.adwf_m3s(local_pe[idx]);
+                let local_pff = code.flow_config.peak_formula.peak_factor(mh_cum_pe[idx]);
+                outfall_pwwf_m3s += local_adwf_m3s * local_pff + local_point_l_s[idx] / 1000.0;
+            }
+        }
+
         // Assemble manhole schedule rows and backdrop manhole list.
         let mut manhole_schedule = Vec::with_capacity(self.manholes.len());
         let mut backdrop_manholes = Vec::new();
@@ -1274,7 +1300,8 @@ pub enum PumpingStationViolation {
 pub struct PumpingStationReport {
     /// Minimum pump cycle period `T_cycle_min = 3600 / max_starts_per_hour` (`s`).
     pub min_cycle_time_s: f64,
-    /// Required wet-well active working volume `V = Q_pump * T_cycle_min / 4` (`m3`).
+    /// Required wet-well active working volume per single-pump lead/lag cycle band
+    /// `V = (Q_pump / duty_pumps) * T_cycle_min / 4` (`m3`).
     pub wet_well_working_volume_m3: f64,
     /// Rising main internal cross-sectional area (`m2`).
     pub rising_main_area_m2: f64,
@@ -1292,11 +1319,13 @@ pub struct PumpingStationReport {
     pub hydraulic_power_kw: f64,
     /// Total pump shaft power `hydraulic_power_kw / pump_efficiency` (`kW`).
     pub pump_shaft_power_kw: f64,
-    /// Total duty motor electrical input / brake power `pump_shaft_power_kw / motor_efficiency` (`kW`).
+    /// Total duty motor electrical input (wire-to-water) power `pump_shaft_power_kw / motor_efficiency` (`kW`).
     pub motor_input_power_kw: f64,
-    /// Required motor brake power per individual pump (`kW`).
+    /// Mechanical shaft / brake power per duty pump `pump_shaft_power_kw / duty_pumps` (`kW`).
     pub per_pump_brake_power_kw: f64,
-    /// Total installed motor capacity across `duty_pumps + standby_pumps` (`kW`).
+    /// Electrical wire-to-water input power per duty pump `motor_input_power_kw / duty_pumps` (`kW`).
+    pub per_pump_input_power_kw: f64,
+    /// Total installed electrical motor input power across `duty_pumps + standby_pumps` (`kW`).
     pub total_installed_power_kw: f64,
     /// Velocity and hydraulic violations detected for the rising main.
     pub violations: Vec<PumpingStationViolation>,
@@ -1373,7 +1402,8 @@ pub fn analyze_pumping_station(
     }
 
     let min_cycle_time_s = 3600.0 / spec.max_starts_per_hour;
-    let wet_well_working_volume_m3 = spec.pump_flow_m3s * min_cycle_time_s / 4.0;
+    let single_pump_flow_m3s = spec.pump_flow_m3s / f64::from(spec.duty_pumps);
+    let wet_well_working_volume_m3 = single_pump_flow_m3s * min_cycle_time_s / 4.0;
 
     let rising_main_area_m2 = 0.25 * PI * spec.rising_main_diameter_m * spec.rising_main_diameter_m;
     let rising_main_velocity_ms = spec.pump_flow_m3s / rising_main_area_m2;
@@ -1392,9 +1422,10 @@ pub fn analyze_pumping_station(
         (WATER_DENSITY_KG_M3 * GRAVITY_MS2 * spec.pump_flow_m3s * total_dynamic_head_m) / 1000.0;
     let pump_shaft_power_kw = hydraulic_power_kw / spec.pump_efficiency;
     let motor_input_power_kw = pump_shaft_power_kw / spec.motor_efficiency;
-    let per_pump_brake_power_kw = motor_input_power_kw / f64::from(spec.duty_pumps);
+    let per_pump_brake_power_kw = pump_shaft_power_kw / f64::from(spec.duty_pumps);
+    let per_pump_input_power_kw = motor_input_power_kw / f64::from(spec.duty_pumps);
     let total_installed_power_kw =
-        per_pump_brake_power_kw * f64::from(spec.duty_pumps.saturating_add(spec.standby_pumps));
+        per_pump_input_power_kw * f64::from(spec.duty_pumps.saturating_add(spec.standby_pumps));
 
     let mut violations = Vec::new();
     if rising_main_velocity_ms < spec.min_velocity_ms - 1e-9 {
@@ -1424,6 +1455,7 @@ pub fn analyze_pumping_station(
         pump_shaft_power_kw,
         motor_input_power_kw,
         per_pump_brake_power_kw,
+        per_pump_input_power_kw,
         total_installed_power_kw,
         violations,
         passes_all_checks,
@@ -1767,7 +1799,8 @@ mod tests {
         let expected_hm = 4.5 * expected_v * expected_v / (2.0 * GRAVITY_MS2);
         let expected_tdh = 12.0 + expected_hf + expected_hm;
         let expected_hyd_kw = WATER_DENSITY_KG_M3 * GRAVITY_MS2 * 0.040 * expected_tdh / 1000.0;
-        let expected_motor_kw = expected_hyd_kw / (0.72 * 0.92);
+        let expected_shaft_kw = expected_hyd_kw / 0.72;
+        let expected_motor_kw = expected_shaft_kw / 0.92;
 
         assert!((report.min_cycle_time_s - 600.0).abs() < 1e-12);
         assert!((report.wet_well_working_volume_m3 - 6.0).abs() < 1e-12);
@@ -1776,8 +1809,24 @@ mod tests {
         assert!((report.minor_headloss_m - expected_hm).abs() < 1e-12);
         assert!((report.total_dynamic_head_m - expected_tdh).abs() < 1e-12);
         assert!((report.hydraulic_power_kw - expected_hyd_kw).abs() < 1e-12);
+        assert!((report.pump_shaft_power_kw - expected_shaft_kw).abs() < 1e-12);
         assert!((report.motor_input_power_kw - expected_motor_kw).abs() < 1e-12);
+        assert!((report.per_pump_brake_power_kw - expected_shaft_kw).abs() < 1e-12);
+        assert!((report.per_pump_input_power_kw - expected_motor_kw).abs() < 1e-12);
         assert!((report.total_installed_power_kw - 2.0 * expected_motor_kw).abs() < 1e-12);
+
+        // Multi-duty-pump station (2 duty + 1 standby): working volume uses single-pump flow,
+        // per-pump brake power uses shaft kW / 2, per-pump input power uses motor kW / 2.
+        let multi_spec = PumpingStationSpec {
+            duty_pumps: 2,
+            standby_pumps: 1,
+            ..spec
+        };
+        let multi_report = analyze_pumping_station(&multi_spec)?;
+        assert!((multi_report.wet_well_working_volume_m3 - 3.0).abs() < 1e-12);
+        assert!((multi_report.per_pump_brake_power_kw - expected_shaft_kw / 2.0).abs() < 1e-12);
+        assert!((multi_report.per_pump_input_power_kw - expected_motor_kw / 2.0).abs() < 1e-12);
+        assert!((multi_report.total_installed_power_kw - 1.5 * expected_motor_kw).abs() < 1e-12);
         Ok(())
     }
 
@@ -1821,6 +1870,199 @@ mod tests {
                 .iter()
                 .any(|v| matches!(v, PumpingStationViolation::HighVelocity { .. }))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn sumped_manhole_floor_does_not_falsely_trigger_backdrop() -> Result<(), CivilError> {
+        // MH-2 has a 1.0 m deep sump (floor invert 11.00 m), while its outgoing pipe invert
+        // is 12.00 m and the incoming pipe arrives at 12.10 m (actual drop = 0.10 m < 0.60 m).
+        let manholes = vec![
+            Manhole {
+                id: "MH-1".to_owned(),
+                x: 0.0,
+                y: 0.0,
+                rim_elevation_m: 15.0,
+                invert_elevation_m: 12.60,
+                diameter_m: 1.2,
+            },
+            Manhole {
+                id: "MH-2".to_owned(),
+                x: 50.0,
+                y: 0.0,
+                rim_elevation_m: 14.5,
+                invert_elevation_m: 11.00, // sumped floor 1.0 m below outgoing pipe invert
+                diameter_m: 1.2,
+            },
+            Manhole {
+                id: "OUT".to_owned(),
+                x: 100.0,
+                y: 0.0,
+                rim_elevation_m: 14.0,
+                invert_elevation_m: 11.50,
+                diameter_m: 1.2,
+            },
+        ];
+        let pipes = vec![
+            SewerPipe {
+                id: "S-1".to_owned(),
+                from_manhole: "MH-1".to_owned(),
+                to_manhole: "MH-2".to_owned(),
+                diameter_m: 0.225,
+                material: SewerPipeMaterial::Vcp,
+                upstream_invert_m: 12.60,
+                downstream_invert_m: 12.10, // 0.10 m above outgoing invert 12.00
+            },
+            SewerPipe {
+                id: "S-2".to_owned(),
+                from_manhole: "MH-2".to_owned(),
+                to_manhole: "OUT".to_owned(),
+                diameter_m: 0.225,
+                material: SewerPipeMaterial::Vcp,
+                upstream_invert_m: 12.00,
+                downstream_invert_m: 11.50,
+            },
+        ];
+        let inflows = vec![ManholeInflow {
+            manhole_id: "MH-1".to_owned(),
+            population_equivalent: 500.0,
+            point_flow_l_s: 0.0,
+        }];
+
+        let net = SewerNetwork::new(manholes, pipes, inflows)?;
+        let report = net.analyze(&SewerDesignCode::en_752(), None)?;
+        assert!(report.backdrop_manholes.is_empty());
+        let mh2 = &report.manhole_schedule[1];
+        assert!(!mh2.requires_backdrop);
+        assert!((mh2.max_incoming_drop_m - 0.10).abs() < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn analyze_rejects_invalid_inflows_from_direct_struct_construction() {
+        let base_manholes = vec![
+            Manhole {
+                id: "MH-1".to_owned(),
+                x: 0.0,
+                y: 0.0,
+                rim_elevation_m: 15.0,
+                invert_elevation_m: 12.5,
+                diameter_m: 1.2,
+            },
+            Manhole {
+                id: "OUT".to_owned(),
+                x: 50.0,
+                y: 0.0,
+                rim_elevation_m: 14.5,
+                invert_elevation_m: 12.0,
+                diameter_m: 1.2,
+            },
+        ];
+        let base_pipes = vec![SewerPipe {
+            id: "S-1".to_owned(),
+            from_manhole: "MH-1".to_owned(),
+            to_manhole: "OUT".to_owned(),
+            diameter_m: 0.225,
+            material: SewerPipeMaterial::Vcp,
+            upstream_invert_m: 12.5,
+            downstream_invert_m: 12.0,
+        }];
+
+        let bad_inflows = [
+            ManholeInflow {
+                manhole_id: "MH-1".to_owned(),
+                population_equivalent: -10.0,
+                point_flow_l_s: 0.0,
+            },
+            ManholeInflow {
+                manhole_id: "MH-1".to_owned(),
+                population_equivalent: f64::NAN,
+                point_flow_l_s: 0.0,
+            },
+            ManholeInflow {
+                manhole_id: "MH-1".to_owned(),
+                population_equivalent: f64::INFINITY,
+                point_flow_l_s: 0.0,
+            },
+            ManholeInflow {
+                manhole_id: "MH-1".to_owned(),
+                population_equivalent: 100.0,
+                point_flow_l_s: -1.5,
+            },
+            ManholeInflow {
+                manhole_id: "MH-1".to_owned(),
+                population_equivalent: 100.0,
+                point_flow_l_s: f64::NAN,
+            },
+        ];
+
+        let code = SewerDesignCode::en_752();
+        for bad in bad_inflows {
+            let net = SewerNetwork {
+                manholes: base_manholes.clone(),
+                pipes: base_pipes.clone(),
+                inflows: vec![bad],
+            };
+            let result = net.analyze(&code, None);
+            assert!(
+                matches!(result, Err(CivilError::InvalidSewerage(_))),
+                "expected InvalidSewerage error, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_outfall_local_inflow_is_included_in_outfall_pwwf() -> Result<(), CivilError> {
+        let manholes = vec![
+            Manhole {
+                id: "MH-1".to_owned(),
+                x: 0.0,
+                y: 0.0,
+                rim_elevation_m: 15.0,
+                invert_elevation_m: 12.5,
+                diameter_m: 1.2,
+            },
+            Manhole {
+                id: "OUT".to_owned(),
+                x: 50.0,
+                y: 0.0,
+                rim_elevation_m: 14.5,
+                invert_elevation_m: 12.0,
+                diameter_m: 1.2,
+            },
+        ];
+        let pipes = vec![SewerPipe {
+            id: "S-1".to_owned(),
+            from_manhole: "MH-1".to_owned(),
+            to_manhole: "OUT".to_owned(),
+            diameter_m: 0.225,
+            material: SewerPipeMaterial::Vcp,
+            upstream_invert_m: 12.5,
+            downstream_invert_m: 12.0,
+        }];
+        let inflows = vec![
+            ManholeInflow {
+                manhole_id: "MH-1".to_owned(),
+                population_equivalent: 600.0,
+                point_flow_l_s: 0.0,
+            },
+            ManholeInflow {
+                manhole_id: "OUT".to_owned(),
+                population_equivalent: 400.0,
+                point_flow_l_s: 3.0,
+            },
+        ];
+
+        let net = SewerNetwork::new(manholes, pipes, inflows)?;
+        for code in [SewerDesignCode::en_752(), SewerDesignCode::ten_states_us()] {
+            let report = net.analyze(&code, None)?;
+            assert!((report.total_pe - 1000.0).abs() < 1e-9);
+            let s1_pwwf = report.pipe_schedule[0].pwwf_m3s;
+            let local_adwf = code.flow_config.adwf_m3s(400.0);
+            let local_pff = code.flow_config.peak_formula.peak_factor(1000.0);
+            let expected_outfall_pwwf = s1_pwwf + local_adwf * local_pff + 3.0 / 1000.0;
+            assert!((report.outfall_pwwf_m3s - expected_outfall_pwwf).abs() < 1e-12);
+        }
         Ok(())
     }
 }
