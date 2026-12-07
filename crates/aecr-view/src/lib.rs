@@ -2,6 +2,7 @@
 
 pub mod camera;
 pub mod error;
+pub mod lighting;
 mod math;
 pub mod picking;
 #[cfg(feature = "wgpu")]
@@ -11,6 +12,7 @@ pub mod section;
 
 pub use camera::{OrbitCamera, ProjectionMode, Ray3};
 pub use error::ViewError;
+pub use lighting::{LightingConfig, aces_tonemap, evaluate_architectural_shading};
 pub use picking::{PickHit, SceneBvh, SceneTriangle};
 #[cfg(feature = "wgpu")]
 pub use renderer::{

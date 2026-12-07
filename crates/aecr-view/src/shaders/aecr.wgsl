@@ -1,3 +1,8 @@
+const PI: f32 = 3.14159265359;
+const ARCH_ROUGHNESS: f32 = 0.45;
+const ARCH_F0: f32 = 0.04;
+const GROUND_AO_HEIGHT_M: f32 = 1.5;
+
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
     section_planes: array<vec4<f32>, 6>,
@@ -8,6 +13,10 @@ struct FrameUniforms {
     wire_width_px: f32,
     pad0: u32,
     pad1: u32,
+    sun_dir_intensity: vec4<f32>,
+    sun_color_ao: vec4<f32>,
+    sky_color_exposure: vec4<f32>,
+    ground_color_pad: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
@@ -100,6 +109,67 @@ fn overlay_state_color(state: u32, base_rgb: vec3<f32>) -> vec3<f32> {
     }
 }
 
+fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let len = length(v);
+    return select(fallback, v / len, len > 1e-6);
+}
+
+fn aces_tonemap(hdr_rgb: vec3<f32>) -> vec3<f32> {
+    let v = max(hdr_rgb, vec3<f32>(0.0));
+    let num = v * (2.51 * v + vec3<f32>(0.03));
+    let den = v * (2.43 * v + vec3<f32>(0.59)) + vec3<f32>(0.14);
+    return clamp(num / den, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn analytic_contact_ao(world_z: f32, hemi_t: f32, ao_strength: f32) -> f32 {
+    let strength = clamp(ao_strength, 0.0, 1.0);
+    let ground_contact = smoothstep(0.0, GROUND_AO_HEIGHT_M, max(world_z, 0.0));
+    let sky_openness = clamp(0.35 + 0.65 * hemi_t, 0.0, 1.0);
+    let contact_factor = mix(0.45, 1.0, ground_contact) * mix(0.65, 1.0, sky_openness);
+    return mix(1.0, contact_factor, strength);
+}
+
+fn evaluate_architectural_shading(
+    nrm: vec3<f32>,
+    world_pos: vec3<f32>,
+    base_rgb: vec3<f32>,
+    include_specular: bool,
+) -> vec3<f32> {
+    let up = vec3<f32>(0.0, 0.0, 1.0);
+    let l_dir = safe_normalize(frame.sun_dir_intensity.xyz, vec3<f32>(0.42, 0.56, 0.71));
+    let h_dir = safe_normalize(l_dir + up, up);
+
+    let hemi_t = clamp(0.5 * nrm.z + 0.5, 0.0, 1.0);
+    let hemi_ibl = mix(frame.ground_color_pad.xyz, frame.sky_color_exposure.xyz, hemi_t);
+    let ao = analytic_contact_ao(world_pos.z, hemi_t, frame.sun_color_ao.w);
+
+    let ndotl = max(dot(nrm, l_dir), 0.0);
+    let sun_rad = max(frame.sun_color_ao.xyz, vec3<f32>(0.0)) * max(frame.sun_dir_intensity.w, 0.0);
+
+    var spec = vec3<f32>(0.0);
+    if (include_specular) {
+        let ndoth = max(dot(nrm, h_dir), 0.0);
+        let vdoth = max(dot(up, h_dir), 0.0);
+        let alpha = ARCH_ROUGHNESS * ARCH_ROUGHNESS;
+        let alpha2 = alpha * alpha;
+        let denom = ndoth * ndoth * (alpha2 - 1.0) + 1.0;
+        let d_ggx = alpha2 / max(PI * denom * denom, 1e-6);
+        let one_minus_vdoth = clamp(1.0 - vdoth, 0.0, 1.0);
+        let one_minus_vdoth2 = one_minus_vdoth * one_minus_vdoth;
+        let f_schlick = ARCH_F0
+            + (1.0 - ARCH_F0) * (one_minus_vdoth2 * one_minus_vdoth2 * one_minus_vdoth);
+        let spec_weight = d_ggx * f_schlick * 0.25 * ndotl;
+        spec = sun_rad * spec_weight;
+    }
+
+    let exposure = max(frame.sky_color_exposure.w, 0.0);
+    let hdr = (max(base_rgb, vec3<f32>(0.0))
+        * (max(hemi_ibl, vec3<f32>(0.0)) * ao + sun_rad * ndotl)
+        + spec)
+        * exposure;
+    return aces_tonemap(hdr);
+}
+
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     let bary_fw = fwidth(in.bary);
@@ -111,47 +181,37 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
         }
     }
 
-    let n_len = length(in.world_nrm);
-    var nrm = select(vec3<f32>(0.0, 0.0, 1.0), in.world_nrm / n_len, n_len > 1e-6);
+    var nrm = safe_normalize(in.world_nrm, vec3<f32>(0.0, 0.0, 1.0));
     if (!is_front) {
         nrm = -nrm;
     }
 
-    let l_raw = frame.light_dir_ambient.xyz;
-    let l_len = length(l_raw);
-    let l_dir = select(vec3<f32>(0.35, 0.55, 0.75), l_raw / l_len, l_len > 1e-6);
-    let ambient = clamp(frame.light_dir_ambient.w, 0.0, 1.0);
-
-    let ndotl = max(dot(nrm, l_dir), 0.0);
-    let hemi = 0.5 + 0.5 * nrm.z;
-    let diffuse_term = ambient * (0.6 + 0.4 * hemi) + (1.0 - ambient) * ndotl;
+    let hemi_t = clamp(0.5 * nrm.z + 0.5, 0.0, 1.0);
 
     let edge_width = max(bary_fw * max(frame.wire_width_px, 0.5), vec3<f32>(1e-5));
     let a3 = smoothstep(vec3<f32>(0.0), edge_width, in.bary);
     let edge_factor = 1.0 - min(min(a3.x, a3.y), a3.z);
 
     if (frame.render_mode == 2u) {
-        let surface_tint = vec3<f32>(0.92, 0.93, 0.95) * (0.75 + 0.25 * hemi);
+        let surface_tint = vec3<f32>(0.92, 0.93, 0.95) * (0.75 + 0.25 * hemi_t);
         let wire_rgb = mix(surface_tint, frame.wire_color.rgb, edge_factor);
         return vec4<f32>(wire_rgb, 1.0);
     }
 
     if (frame.render_mode == 3u) {
         let state_rgb = overlay_state_color(in.state, frame.base_color.rgb);
-        let shaded = state_rgb * diffuse_term;
+        let shaded = evaluate_architectural_shading(nrm, in.world_pos, state_rgb, false);
         let outlined = mix(shaded, frame.wire_color.rgb, edge_factor * 0.30);
         return vec4<f32>(outlined, 1.0);
     }
 
     if (frame.render_mode == 1u) {
-        let half_vec = normalize(l_dir + vec3<f32>(0.0, 0.0, 1.0));
-        let spec = pow(max(dot(nrm, half_vec), 0.0), 24.0) * 0.18;
-        let lit = frame.base_color.rgb * diffuse_term + vec3<f32>(spec);
+        let lit = evaluate_architectural_shading(nrm, in.world_pos, frame.base_color.rgb, true);
         let pbr_rgb = mix(lit, frame.wire_color.rgb, edge_factor * 0.15);
         return vec4<f32>(pbr_rgb, frame.base_color.a);
     }
 
     // Clay (0u)
-    let clay_rgb = frame.base_color.rgb * diffuse_term;
+    let clay_rgb = evaluate_architectural_shading(nrm, in.world_pos, frame.base_color.rgb, false);
     return vec4<f32>(clay_rgb, frame.base_color.a);
 }

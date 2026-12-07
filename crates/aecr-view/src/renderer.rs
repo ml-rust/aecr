@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::camera::OrbitCamera;
 use crate::error::ViewError;
+use crate::lighting::LightingConfig;
 use crate::scene::SceneMesh;
 use crate::section::SectionBox;
 
@@ -52,20 +53,24 @@ pub struct RendererConfig {
     pub light_dir: [f32; 3],
     /// Ambient hemisphere lighting contribution in `[0.0, 1.0]`.
     pub ambient: f32,
+    /// Architectural hemisphere IBL, directional sun, contact AO, and exposure configuration.
+    pub lighting: LightingConfig,
     /// Target color attachment format (`Rgba8Unorm`, `Rgba8UnormSrgb`, `Bgra8Unorm`, etc.).
     pub color_format: wgpu::TextureFormat,
 }
 
 impl Default for RendererConfig {
     fn default() -> Self {
+        let lighting = LightingConfig::daylight_architectural();
         Self {
             mode: RenderMode::PbrLite,
             clear_color: DEFAULT_CLEAR_COLOR,
             base_color: DEFAULT_BASE_COLOR,
             wire_color: DEFAULT_WIRE_COLOR,
             wire_width_px: 1.25,
-            light_dir: [0.42, 0.56, 0.71],
+            light_dir: lighting.sun_direction,
             ambient: 0.35,
+            lighting,
             color_format: wgpu::TextureFormat::Rgba8Unorm,
         }
     }
@@ -93,6 +98,14 @@ pub struct FrameUniforms {
     pub pad0: u32,
     /// Reserved alignment field.
     pub pad1: u32,
+    /// Directional sun vector (`xyz`) and scalar intensity (`w`).
+    pub sun_dir_intensity: [f32; 4],
+    /// Linear sun RGB color (`xyz`) and analytic contact AO strength (`w`).
+    pub sun_color_ao: [f32; 4],
+    /// Linear sky hemisphere RGB color (`xyz`) and ACES pre-tonemap exposure (`w`).
+    pub sky_color_exposure: [f32; 4],
+    /// Linear ground-bounce hemisphere RGB color (`xyz`) and alignment padding (`w`).
+    pub ground_color_pad: [f32; 4],
 }
 
 impl FrameUniforms {
@@ -109,6 +122,7 @@ impl FrameUniforms {
             Some(sbox) => sbox.to_gpu_planes(origin_shift_m),
             None => [[0.0, 0.0, 0.0, 1.0]; 6],
         };
+        let lighting = config.lighting;
         Ok(Self {
             view_proj,
             section_planes,
@@ -124,6 +138,30 @@ impl FrameUniforms {
             wire_width_px: config.wire_width_px,
             pad0: 0,
             pad1: 0,
+            sun_dir_intensity: [
+                lighting.sun_direction[0],
+                lighting.sun_direction[1],
+                lighting.sun_direction[2],
+                lighting.sun_intensity,
+            ],
+            sun_color_ao: [
+                lighting.sun_color[0],
+                lighting.sun_color[1],
+                lighting.sun_color[2],
+                lighting.ao_strength,
+            ],
+            sky_color_exposure: [
+                lighting.sky_color[0],
+                lighting.sky_color[1],
+                lighting.sky_color[2],
+                lighting.exposure,
+            ],
+            ground_color_pad: [
+                lighting.ground_color[0],
+                lighting.ground_color[1],
+                lighting.ground_color[2],
+                0.0,
+            ],
         })
     }
 }
@@ -883,7 +921,7 @@ mod tests {
         for binding in 0..=6 {
             assert!(wgsl.contains(&format!("@binding({binding})")));
         }
-        assert_eq!(std::mem::size_of::<FrameUniforms>(), 224);
+        assert_eq!(std::mem::size_of::<FrameUniforms>(), 288);
     }
 
     #[test]
