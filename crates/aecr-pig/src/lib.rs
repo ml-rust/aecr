@@ -15,6 +15,7 @@ pub mod ids;
 pub mod migration;
 pub mod modify;
 pub mod physics;
+pub mod sketch_family;
 pub mod snap;
 #[cfg(feature = "store")]
 pub mod store;
@@ -63,6 +64,7 @@ pub use physics::{
     parse_physics_spec, register_and_run_tier2, register_and_run_tier2_cpu, verify_mep_duct_tree,
     verify_snapshot_tier2, verify_snapshot_tier2_cpu, verify_structural,
 };
+pub use sketch_family::{ConstraintSketch2D, SketchConstraint, SketchPoint2D, SolvedFamilyProfile};
 pub use snap::{
     MeasureResult, SnapCandidate, SnapEngine, SnapKind, SnapMask, SnapQuery, measure_angle_deg,
     measure_between,

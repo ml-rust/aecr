@@ -129,6 +129,36 @@ fn analytic_contact_ao(world_z: f32, hemi_t: f32, ao_strength: f32) -> f32 {
     return mix(1.0, contact_factor, strength);
 }
 
+fn sample_pcf3x3_shadow(
+    receiver_depth: f32,
+    ndotl: f32,
+    bias: f32,
+    depth_samples: array<f32, 9>,
+) -> f32 {
+    let slope_bias = max(bias, 0.0) * max(1.0 - clamp(ndotl, 0.0, 1.0), 0.15);
+    var lit: f32 = 0.0;
+    for (var i: u32 = 0u; i < 9u; i = i + 1u) {
+        if (receiver_depth - slope_bias <= depth_samples[i]) {
+            lit = lit + 1.0;
+        }
+    }
+    return lit / 9.0;
+}
+
+fn evaluate_ssao_cavity(
+    world_pos: vec3<f32>,
+    nrm: vec3<f32>,
+    radius_m: f32,
+    bias: f32,
+    intensity: f32,
+) -> f32 {
+    let radius = max(radius_m, 1e-4);
+    let hemi_t = clamp(0.5 * nrm.z + 0.5, 0.0, 1.0);
+    let ground_contact = smoothstep(0.0, radius, max(world_pos.z - max(bias, 0.0), 0.0));
+    let cavity = (1.0 - ground_contact) * (1.0 - 0.35 * hemi_t);
+    return clamp(1.0 - cavity * clamp(intensity, 0.0, 1.0), 0.0, 1.0);
+}
+
 fn evaluate_architectural_shading(
     nrm: vec3<f32>,
     world_pos: vec3<f32>,

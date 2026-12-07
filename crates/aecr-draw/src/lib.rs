@@ -18,6 +18,7 @@ pub mod paper;
 pub mod publisher;
 pub mod schedule;
 pub mod sheet;
+pub mod signing;
 pub mod symbolic;
 pub mod view_registry;
 
@@ -62,6 +63,10 @@ pub use schedule::{
     apply_schedule_cell_edit, compile_schedule, evaluate_formula,
 };
 pub use sheet::{DrawingSheet, EvaluatedSheet, SheetDimension, SheetFormat, SheetViewport};
+pub use signing::{
+    ExternalSigner, HmacSha256TestSigner, SignatureVerification, sign_pdf_a2b_detached,
+    verify_pdf_a2b_signature,
+};
 pub use symbolic::{emit_symbolic_walls, extract_walls_from_pig};
 pub use view_registry::{
     AreaPlanReport, AreaZone, AreaZoneKind, ElementGraphicsOverride, UnderlaySpec, ViewDiscipline,

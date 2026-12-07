@@ -7,6 +7,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `aecr-cost`: add 2D vector/PDF quantity takeoff engine (`pdf_qto`: scale calibration, Shoelace area, polyline length, counts, cost totals, and 3D BOQ variance reconciliation).
+- `aecr-draw`: add pure-Rust detached CMS/PKCS#7 PDF/A-2b digital signing and verification (`signing`: `ExternalSigner`, RFC 5652 ASN.1 DER `SignedData`, `/ByteRange` SHA-256 verification with 1-byte tamper rejection).
+- `aecr-pig`: add 2D parametric constraint-sketch family modeler (`sketch_family`: `ConstraintSketch2D` solved via `cadr::constraints::ConstraintSystem` -> validated `SolvedFamilyProfile` and `FamilyDefinition`).
+- `aecr-view`: add directional shadow-map (`ShadowMapConfig`, `compute_directional_light_matrix`, 3x3 PCF) and SSAO (`SsaoConfig`, `evaluate_ssao_factor`) shading passes across `aecr.wgsl` and CPU `evaluate_architectural_shading_with_passes`.
+
 ## [0.14.0] - 2026-12-07
 
 ### Added
