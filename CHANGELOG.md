@@ -9,6 +9,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `aecr::script`: add pure-Rust visual programming DAG engine (`ScriptGraph`, `ScriptNode`, `ScriptEngine` with Kahn topological sort, cycle detection, dirty-node incremental evaluation, `Formula` via `evaluate_param_formula`, and atomic undoable `apply_to_command_bus` emission).
 - `aecr-civil`: add cross-project `DataShortcutManifest` (`DataShortcutKind`, `DataShortcutEntry`, SHA-256 `compute_payload_hash_hex`, stale detection) in `shortcut`.
 - `aecr-draw`: add civil production sheet generators `build_plan_profile_sheet` (upper plan + lower vertically-exaggerated EG/PG profile and 4-row data band) and `build_cross_section_sheet` (multi-station offset/elevation grid with cut/fill area callouts) exporting to SVG, PDF/A-2b, and DXF R2018.
 

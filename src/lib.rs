@@ -4,6 +4,7 @@ pub mod analytical;
 pub mod coordination;
 pub mod ifc;
 pub mod revit_bridge;
+pub mod script;
 pub mod timeliner;
 pub(crate) mod xml;
 
@@ -31,6 +32,10 @@ pub use revit_bridge::{
     AecrError, ElementDto, GridDto, LevelDto, ProjectInfo, REVIT_BRIDGE_SCHEMA_VERSION,
     RevitExchangePacket, RevitImportReport, SharedCoordinatesDto, UnmappedIntentWarning,
     export_revit_packet, import_revit_packet, revit_unique_id_to_guid,
+};
+pub use script::{
+    DEFAULT_OUT_PORT, ScriptEdge, ScriptElementSpec, ScriptEngine, ScriptError, ScriptEvalResult,
+    ScriptGraph, ScriptMathOp, ScriptNode, ScriptNodeKind, ScriptValue,
 };
 pub use timeliner::{
     AutoAttachRule, CpmScheduleResult, CpmTaskResult, DependencyKind, ElementTimelineState,
