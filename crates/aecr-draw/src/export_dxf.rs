@@ -1,4 +1,4 @@
-//! Pure-ASCII deterministic DXF R12 (`AC1009`) and R2000 (`AC1015`) CAD exporter.
+//! Pure-ASCII deterministic DXF R12 (`AC1009`), R2000 (`AC1015`), R2010 (`AC1024`), and R2018 (`AC1032`) CAD exporter.
 
 use std::f64::consts::TAU;
 use std::fmt::{self, Write as _};
@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::DrawError;
 use crate::layers::{DrawingLayer, LineType};
-use crate::paper::{SheetPrimitive, TextAlign, ccw_arc_sweep};
+use crate::paper::{SheetPrimitive, TextAlign, ccw_arc_sweep, revision_cloud_scallops};
 use crate::sheet::{EvaluatedSheet, Fmt4, primitives_by_layer, validate_evaluated_sheet};
 
 /// Supported AutoCAD ASCII DXF format versions.
@@ -17,16 +17,32 @@ pub enum DxfVersion {
     R12,
     /// AutoCAD Release 2000 (`AC1015`) using `LWPOLYLINE`, entity handles, and `370` lineweights.
     R2000,
+    /// AutoCAD Release 2010 (`AC1024`) using `LWPOLYLINE` with bulge segments for revision clouds and arcs.
+    R2010,
+    /// AutoCAD Release 2018 (`AC1032`) using `LWPOLYLINE` with bulge segments for revision clouds and arcs.
+    R2018,
 }
 
 impl DxfVersion {
-    /// Returns the `$ACADVER` header version string (`"AC1009"` or `"AC1015"`).
+    /// Returns the `$ACADVER` header version string (`"AC1009"`, `"AC1015"`, `"AC1024"`, or `"AC1032"`).
     #[must_use]
     pub const fn acad_ver(self) -> &'static str {
         match self {
             Self::R12 => "AC1009",
             Self::R2000 => "AC1015",
+            Self::R2010 => "AC1024",
+            Self::R2018 => "AC1032",
         }
+    }
+
+    #[inline]
+    const fn is_modern(self) -> bool {
+        !matches!(self, Self::R12)
+    }
+
+    #[inline]
+    const fn uses_bulge_arcs(self) -> bool {
+        matches!(self, Self::R2010 | Self::R2018)
     }
 }
 
@@ -95,7 +111,7 @@ fn build_header_section(
     dxf_pair(&mut buf, 9, "$MEASUREMENT")?;
     dxf_pair(&mut buf, 70, "1")?;
 
-    if version == DxfVersion::R2000 {
+    if version.is_modern() {
         dxf_pair(&mut buf, 9, "$INSUNITS")?;
         dxf_pair(&mut buf, 70, "4")?;
         dxf_pair(&mut buf, 9, "$HANDSEED")?;
@@ -154,7 +170,7 @@ fn write_ltype_table(
 
     dxf_pair(buf, 0, "TABLE")?;
     dxf_pair(buf, 2, "LTYPE")?;
-    if version == DxfVersion::R2000 {
+    if version.is_modern() {
         dxf_pair(buf, 5, handles.next_hex())?;
         dxf_pair(buf, 100, "AcDbSymbolTable")?;
     }
@@ -162,7 +178,7 @@ fn write_ltype_table(
 
     for &(lt, desc, dashes) in ltypes {
         dxf_pair(buf, 0, "LTYPE")?;
-        if version == DxfVersion::R2000 {
+        if version.is_modern() {
             dxf_pair(buf, 5, handles.next_hex())?;
             dxf_pair(buf, 100, "AcDbSymbolTableRecord")?;
             dxf_pair(buf, 100, "AcDbLinetypeTableRecord")?;
@@ -176,7 +192,7 @@ fn write_ltype_table(
         dxf_pair(buf, 40, Fmt4(total_len))?;
         for &d in dashes {
             dxf_pair(buf, 49, Fmt4(d))?;
-            if version == DxfVersion::R2000 {
+            if version.is_modern() {
                 dxf_pair(buf, 74, "0")?;
             }
         }
@@ -194,7 +210,7 @@ fn write_layer_table(
     let layers = DrawingLayer::all();
     dxf_pair(buf, 0, "TABLE")?;
     dxf_pair(buf, 2, "LAYER")?;
-    if version == DxfVersion::R2000 {
+    if version.is_modern() {
         dxf_pair(buf, 5, handles.next_hex())?;
         dxf_pair(buf, 100, "AcDbSymbolTable")?;
     }
@@ -202,7 +218,7 @@ fn write_layer_table(
 
     // Mandatory DXF layer "0"
     dxf_pair(buf, 0, "LAYER")?;
-    if version == DxfVersion::R2000 {
+    if version.is_modern() {
         dxf_pair(buf, 5, handles.next_hex())?;
         dxf_pair(buf, 100, "AcDbSymbolTableRecord")?;
         dxf_pair(buf, 100, "AcDbLayerTableRecord")?;
@@ -211,14 +227,14 @@ fn write_layer_table(
     dxf_pair(buf, 70, "0")?;
     dxf_pair(buf, 62, "7")?;
     dxf_pair(buf, 6, "CONTINUOUS")?;
-    if version == DxfVersion::R2000 {
+    if version.is_modern() {
         dxf_pair(buf, 370, "25")?;
     }
 
     for &layer in layers {
         let style = layer.style();
         dxf_pair(buf, 0, "LAYER")?;
-        if version == DxfVersion::R2000 {
+        if version.is_modern() {
             dxf_pair(buf, 5, handles.next_hex())?;
             dxf_pair(buf, 100, "AcDbSymbolTableRecord")?;
             dxf_pair(buf, 100, "AcDbLayerTableRecord")?;
@@ -227,7 +243,7 @@ fn write_layer_table(
         dxf_pair(buf, 70, "0")?;
         dxf_pair(buf, 62, style.aci_color)?;
         dxf_pair(buf, 6, style.linetype.dxf_name())?;
-        if version == DxfVersion::R2000 {
+        if version.is_modern() {
             dxf_pair(buf, 370, style.dxf_lineweight_hundredths())?;
         }
     }
@@ -243,14 +259,14 @@ fn write_style_table(
 ) -> Result<(), DrawError> {
     dxf_pair(buf, 0, "TABLE")?;
     dxf_pair(buf, 2, "STYLE")?;
-    if version == DxfVersion::R2000 {
+    if version.is_modern() {
         dxf_pair(buf, 5, handles.next_hex())?;
         dxf_pair(buf, 100, "AcDbSymbolTable")?;
     }
     dxf_pair(buf, 70, "1")?;
 
     dxf_pair(buf, 0, "STYLE")?;
-    if version == DxfVersion::R2000 {
+    if version.is_modern() {
         dxf_pair(buf, 5, handles.next_hex())?;
         dxf_pair(buf, 100, "AcDbSymbolTableRecord")?;
         dxf_pair(buf, 100, "AcDbTextStyleTableRecord")?;
@@ -298,41 +314,38 @@ fn build_entities_section(
                         if ring.len() < 2 {
                             continue;
                         }
-                        match version {
-                            DxfVersion::R2000 => {
-                                write_dxf_entity_header(
-                                    &mut buf,
-                                    version,
-                                    handles,
-                                    "LWPOLYLINE",
-                                    layer_name,
-                                    "AcDbPolyline",
-                                )?;
-                                dxf_pair(&mut buf, 90, ring.len())?;
-                                dxf_pair(&mut buf, 70, "1")?;
-                                for &[x, y] in ring {
-                                    dxf_pair(&mut buf, 10, Fmt4(x))?;
-                                    dxf_pair(&mut buf, 20, Fmt4(y))?;
-                                }
+                        if version.is_modern() {
+                            write_dxf_entity_header(
+                                &mut buf,
+                                version,
+                                handles,
+                                "LWPOLYLINE",
+                                layer_name,
+                                "AcDbPolyline",
+                            )?;
+                            dxf_pair(&mut buf, 90, ring.len())?;
+                            dxf_pair(&mut buf, 70, "1")?;
+                            for &[x, y] in ring {
+                                dxf_pair(&mut buf, 10, Fmt4(x))?;
+                                dxf_pair(&mut buf, 20, Fmt4(y))?;
                             }
-                            DxfVersion::R12 => {
-                                dxf_pair(&mut buf, 0, "POLYLINE")?;
+                        } else {
+                            dxf_pair(&mut buf, 0, "POLYLINE")?;
+                            dxf_pair(&mut buf, 8, layer_name)?;
+                            dxf_pair(&mut buf, 66, "1")?;
+                            dxf_pair(&mut buf, 70, "1")?;
+                            dxf_pair(&mut buf, 10, "0.0000")?;
+                            dxf_pair(&mut buf, 20, "0.0000")?;
+                            dxf_pair(&mut buf, 30, "0.0000")?;
+                            for &[x, y] in ring {
+                                dxf_pair(&mut buf, 0, "VERTEX")?;
                                 dxf_pair(&mut buf, 8, layer_name)?;
-                                dxf_pair(&mut buf, 66, "1")?;
-                                dxf_pair(&mut buf, 70, "1")?;
-                                dxf_pair(&mut buf, 10, "0.0000")?;
-                                dxf_pair(&mut buf, 20, "0.0000")?;
+                                dxf_pair(&mut buf, 10, Fmt4(x))?;
+                                dxf_pair(&mut buf, 20, Fmt4(y))?;
                                 dxf_pair(&mut buf, 30, "0.0000")?;
-                                for &[x, y] in ring {
-                                    dxf_pair(&mut buf, 0, "VERTEX")?;
-                                    dxf_pair(&mut buf, 8, layer_name)?;
-                                    dxf_pair(&mut buf, 10, Fmt4(x))?;
-                                    dxf_pair(&mut buf, 20, Fmt4(y))?;
-                                    dxf_pair(&mut buf, 30, "0.0000")?;
-                                }
-                                dxf_pair(&mut buf, 0, "SEQEND")?;
-                                dxf_pair(&mut buf, 8, layer_name)?;
                             }
+                            dxf_pair(&mut buf, 0, "SEQEND")?;
+                            dxf_pair(&mut buf, 8, layer_name)?;
                         }
                     }
                 }
@@ -352,6 +365,28 @@ fn build_entities_section(
                     }
                     if sweep >= TAU - 1e-6 {
                         write_dxf_circle(&mut buf, version, handles, layer_name, *center, *radius)?;
+                    } else if version.uses_bulge_arcs() {
+                        let (s0, c0) = start_angle_rad.sin_cos();
+                        let end_rad = *start_angle_rad + sweep;
+                        let (s1, c1) = end_rad.sin_cos();
+                        let p0 = [center[0] + radius * c0, center[1] + radius * s0];
+                        let p1 = [center[0] + radius * c1, center[1] + radius * s1];
+                        let bulge = (sweep * 0.25).tan();
+                        write_dxf_entity_header(
+                            &mut buf,
+                            version,
+                            handles,
+                            "LWPOLYLINE",
+                            layer_name,
+                            "AcDbPolyline",
+                        )?;
+                        dxf_pair(&mut buf, 90, "2")?;
+                        dxf_pair(&mut buf, 70, "0")?;
+                        dxf_pair(&mut buf, 10, Fmt4(p0[0]))?;
+                        dxf_pair(&mut buf, 20, Fmt4(p0[1]))?;
+                        dxf_pair(&mut buf, 42, Fmt4(bulge))?;
+                        dxf_pair(&mut buf, 10, Fmt4(p1[0]))?;
+                        dxf_pair(&mut buf, 20, Fmt4(p1[1]))?;
                     } else {
                         let start_deg = start_angle_rad.to_degrees().rem_euclid(360.0);
                         let end_deg = (*start_angle_rad + sweep).to_degrees().rem_euclid(360.0);
@@ -367,7 +402,7 @@ fn build_entities_section(
                         dxf_pair(&mut buf, 20, Fmt4(center[1]))?;
                         dxf_pair(&mut buf, 30, "0.0000")?;
                         dxf_pair(&mut buf, 40, Fmt4(*radius))?;
-                        if version == DxfVersion::R2000 {
+                        if version.is_modern() {
                             dxf_pair(&mut buf, 100, "AcDbArc")?;
                         }
                         dxf_pair(&mut buf, 50, Fmt4(start_deg))?;
@@ -399,9 +434,51 @@ fn build_entities_section(
                     dxf_pair(&mut buf, 11, Fmt4(pos[0]))?;
                     dxf_pair(&mut buf, 21, Fmt4(pos[1]))?;
                     dxf_pair(&mut buf, 31, "0.0000")?;
-                    if version == DxfVersion::R2000 {
+                    if version.is_modern() {
                         dxf_pair(&mut buf, 100, "AcDbText")?;
                         dxf_pair(&mut buf, 73, "0")?;
+                    }
+                }
+                SheetPrimitive::RevisionCloud {
+                    polygon,
+                    arc_radius_mm,
+                    ..
+                } => {
+                    let scallops = revision_cloud_scallops(polygon, *arc_radius_mm)?;
+                    if version.is_modern() {
+                        write_dxf_entity_header(
+                            &mut buf,
+                            version,
+                            handles,
+                            "LWPOLYLINE",
+                            layer_name,
+                            "AcDbPolyline",
+                        )?;
+                        dxf_pair(&mut buf, 90, scallops.len())?;
+                        dxf_pair(&mut buf, 70, "1")?;
+                        for arc in &scallops {
+                            dxf_pair(&mut buf, 10, Fmt4(arc.start[0]))?;
+                            dxf_pair(&mut buf, 20, Fmt4(arc.start[1]))?;
+                            dxf_pair(&mut buf, 42, Fmt4(arc.bulge))?;
+                        }
+                    } else {
+                        dxf_pair(&mut buf, 0, "POLYLINE")?;
+                        dxf_pair(&mut buf, 8, layer_name)?;
+                        dxf_pair(&mut buf, 66, "1")?;
+                        dxf_pair(&mut buf, 70, "1")?;
+                        dxf_pair(&mut buf, 10, "0.0000")?;
+                        dxf_pair(&mut buf, 20, "0.0000")?;
+                        dxf_pair(&mut buf, 30, "0.0000")?;
+                        for arc in &scallops {
+                            dxf_pair(&mut buf, 0, "VERTEX")?;
+                            dxf_pair(&mut buf, 8, layer_name)?;
+                            dxf_pair(&mut buf, 10, Fmt4(arc.start[0]))?;
+                            dxf_pair(&mut buf, 20, Fmt4(arc.start[1]))?;
+                            dxf_pair(&mut buf, 30, "0.0000")?;
+                            dxf_pair(&mut buf, 42, Fmt4(arc.bulge))?;
+                        }
+                        dxf_pair(&mut buf, 0, "SEQEND")?;
+                        dxf_pair(&mut buf, 8, layer_name)?;
                     }
                 }
             }
@@ -421,12 +498,12 @@ fn write_dxf_entity_header(
     subclass: &str,
 ) -> Result<(), DrawError> {
     dxf_pair(buf, 0, entity_type)?;
-    if version == DxfVersion::R2000 {
+    if version.is_modern() {
         dxf_pair(buf, 5, handles.next_hex())?;
         dxf_pair(buf, 100, "AcDbEntity")?;
     }
     dxf_pair(buf, 8, layer_name)?;
-    if version == DxfVersion::R2000 {
+    if version.is_modern() {
         dxf_pair(buf, 100, subclass)?;
     }
     Ok(())
@@ -563,6 +640,58 @@ mod tests {
                 layer.name()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dxf_r2010_and_r2018_emit_acadver_and_lwpolyline_bulges_for_revision_clouds_and_arcs()
+    -> Result<(), DrawError> {
+        use crate::paper::RevisionCloudMetadata;
+
+        let sheet = EvaluatedSheet {
+            paper: PaperSize::IsoA3,
+            orientation: PaperOrientation::Landscape,
+            width_mm: 420.0,
+            height_mm: 297.0,
+            title_block: TitleBlockSpec::default(),
+            primitives: vec![
+                SheetPrimitive::RevisionCloud {
+                    polygon: vec![[40.0, 40.0], [100.0, 40.0], [100.0, 80.0], [40.0, 80.0]],
+                    arc_radius_mm: 8.0,
+                    metadata: RevisionCloudMetadata {
+                        revision_id: "REV-A".to_owned(),
+                        date: "2026-12-07".to_owned(),
+                        description: "Revised core wall opening".to_owned(),
+                    },
+                    layer: DrawingLayer::Grid,
+                },
+                SheetPrimitive::Arc {
+                    center: [160.0, 100.0],
+                    radius: 12.0,
+                    start_angle_rad: 0.0,
+                    end_angle_rad: FRAC_PI_2,
+                    layer: DrawingLayer::DoorWind,
+                },
+            ],
+            revision: RevisionId::new(4),
+        };
+
+        let r2010 = to_dxf(&sheet, DxfVersion::R2010)?;
+        let r2018 = to_dxf(&sheet, DxfVersion::R2018)?;
+        let r12 = to_dxf(&sheet, DxfVersion::R12)?;
+
+        assert!(r2010.contains("$ACADVER\n1\nAC1024\n"));
+        assert!(r2018.contains("$ACADVER\n1\nAC1032\n"));
+        assert!(r2010.contains("0\nLWPOLYLINE\n"));
+        assert!(r2018.contains("0\nLWPOLYLINE\n"));
+        // Scallop bulge tan(30 deg) = 0.5774 and 90-degree arc bulge tan(22.5 deg) = 0.4142.
+        assert!(r2010.contains("42\n0.5774\n"));
+        assert!(r2010.contains("42\n0.4142\n"));
+        assert!(r2018.contains("42\n0.5774\n"));
+        assert!(r2018.contains("42\n0.4142\n"));
+        // R12 still emits POLYLINE/VERTEX with bulge 42 for revision cloud.
+        assert!(r12.contains("0\nPOLYLINE\n"));
+        assert!(r12.contains("42\n0.5774\n"));
         Ok(())
     }
 }

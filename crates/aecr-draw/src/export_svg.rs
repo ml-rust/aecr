@@ -4,7 +4,7 @@ use std::f64::consts::{PI, TAU};
 use std::fmt::{self, Write as _};
 
 use crate::error::DrawError;
-use crate::paper::{SheetPrimitive, TextAlign, ccw_arc_sweep};
+use crate::paper::{SheetPrimitive, TextAlign, ccw_arc_sweep, revision_cloud_scallops};
 use crate::sheet::{EvaluatedSheet, Fmt4, primitives_by_layer, validate_evaluated_sheet};
 
 /// Exports `sheet` to a deterministic UTF-8 SVG document with `viewBox="0 0 {w} {h}"` in mm.
@@ -179,6 +179,61 @@ pub fn to_svg(sheet: &EvaluatedSheet) -> Result<String, DrawError> {
                     )
                     .map_err(export_err)?;
                 }
+                SheetPrimitive::RevisionCloud {
+                    polygon,
+                    arc_radius_mm,
+                    metadata,
+                    ..
+                } => {
+                    let scallops = revision_cloud_scallops(polygon, *arc_radius_mm)?;
+                    if let Some(first) = scallops.first() {
+                        write!(
+                            out,
+                            "    <path d=\"M {} {}",
+                            Fmt4(first.start[0]),
+                            Fmt4(to_svg_y(first.start[1]))
+                        )
+                        .map_err(export_err)?;
+                        for arc in &scallops {
+                            // Sheet-CCW 120-degree scallop maps to SVG large-arc=0, sweep=0.
+                            write!(
+                                out,
+                                " A {} {} 0 0 0 {} {}",
+                                Fmt4(arc.radius),
+                                Fmt4(arc.radius),
+                                Fmt4(arc.end[0]),
+                                Fmt4(to_svg_y(arc.end[1]))
+                            )
+                            .map_err(export_err)?;
+                        }
+                        write!(out, " Z\" fill=\"none\"").map_err(export_err)?;
+                        if !metadata.revision_id.trim().is_empty() {
+                            write!(
+                                out,
+                                " data-revision-id=\"{}\"",
+                                XmlEscaped(&metadata.revision_id)
+                            )
+                            .map_err(export_err)?;
+                        }
+                        if !metadata.date.trim().is_empty() {
+                            write!(
+                                out,
+                                " data-revision-date=\"{}\"",
+                                XmlEscaped(&metadata.date)
+                            )
+                            .map_err(export_err)?;
+                        }
+                        if !metadata.description.trim().is_empty() {
+                            write!(
+                                out,
+                                " data-revision-description=\"{}\"",
+                                XmlEscaped(&metadata.description)
+                            )
+                            .map_err(export_err)?;
+                        }
+                        writeln!(out, "/>").map_err(export_err)?;
+                    }
+                }
             }
         }
 
@@ -306,6 +361,41 @@ mod tests {
         assert!(svg1.contains("WALL &amp; &lt;WINDOW&gt; &quot;A&quot; &apos;1&apos;"));
         assert_eq!(svg1.matches("<g ").count(), svg1.matches("</g>").count());
         assert!(svg1.trim_end().ends_with("</svg>"));
+        Ok(())
+    }
+
+    #[test]
+    fn svg_export_renders_revision_cloud_scallop_arcs_and_metadata() -> Result<(), DrawError> {
+        use crate::paper::RevisionCloudMetadata;
+
+        let sheet = EvaluatedSheet {
+            paper: PaperSize::IsoA4,
+            orientation: PaperOrientation::Landscape,
+            width_mm: 297.0,
+            height_mm: 210.0,
+            title_block: TitleBlockSpec::default(),
+            primitives: vec![SheetPrimitive::RevisionCloud {
+                polygon: vec![[20.0, 20.0], [80.0, 20.0], [80.0, 60.0], [20.0, 60.0]],
+                arc_radius_mm: 7.5,
+                metadata: RevisionCloudMetadata {
+                    revision_id: "P2".to_owned(),
+                    date: "2026-12-07".to_owned(),
+                    description: "Updated slab edge".to_owned(),
+                },
+                layer: DrawingLayer::Grid,
+            }],
+            revision: RevisionId::new(2),
+        };
+
+        let svg_a = to_svg(&sheet)?;
+        let svg_b = to_svg(&sheet)?;
+        assert_eq!(svg_a, svg_b);
+        assert!(svg_a.contains("<path d=\"M "));
+        assert!(svg_a.contains(" A "));
+        assert!(svg_a.contains(" Z\" fill=\"none\""));
+        assert!(svg_a.contains("data-revision-id=\"P2\""));
+        assert!(svg_a.contains("data-revision-date=\"2026-12-07\""));
+        assert!(svg_a.contains("data-revision-description=\"Updated slab edge\""));
         Ok(())
     }
 }

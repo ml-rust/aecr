@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod annotation;
 pub mod dimension;
 pub mod dossier;
 pub mod error;
@@ -19,6 +20,10 @@ pub mod sheet;
 pub mod symbolic;
 pub mod view_registry;
 
+pub use annotation::{
+    ArrowheadStyle, SmartTag, TagFrame, emit_smart_tag, emit_smart_tag_from_pig,
+    format_smart_tag_label,
+};
 pub use dimension::{
     DimensionChain, DimensionTick, GridOptions, auto_dimension_chains, build_auto_dimension_chains,
     project_dimension_chain, project_grid_axes, project_grid_axes_with_options,
@@ -32,11 +37,14 @@ pub use export_pdf_a::{
 };
 pub use export_svg::to_svg;
 pub use hatch::{HatchPattern, hatch_cut_loops};
-pub use keynote::{KeynoteDatabase, KeynoteEntry, KeynoteTag, compile_sheet_keynote_legend};
+pub use keynote::{
+    Keynote, KeynoteDatabase, KeynoteEntry, KeynoteLegend, KeynoteTag,
+    compile_sheet_keynote_legend, emit_keynote,
+};
 pub use layers::{DrawingLayer, LayerStyle, LineType, classify_segment_layer};
 pub use paper::{
-    DrawingScale, PaperOrientation, PaperSize, SheetPrimitive, TextAlign, TitleBlockSpec,
-    generate_scale_bar, generate_title_block,
+    DrawingScale, PaperOrientation, PaperSize, RevisionCloudMetadata, SheetPrimitive, TextAlign,
+    TitleBlockSpec, generate_scale_bar, generate_title_block,
 };
 pub use publisher::{
     BatchPublishItem, BatchPublishReport, PublishedArtifact, RevisionCloud, RevisionEntry,

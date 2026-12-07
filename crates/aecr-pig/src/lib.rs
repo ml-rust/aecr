@@ -8,6 +8,7 @@ pub mod command;
 pub mod datum;
 pub mod error;
 pub mod family;
+pub mod formula;
 pub mod graph;
 pub mod ids;
 pub mod modify;
@@ -37,14 +38,15 @@ pub use family::{
     FamilyParamSpec, FamilyParamValue, FamilyType, GroupInstance, PlaceInstanceSpec,
     TypePropagationReport,
 };
+pub use formula::evaluate_param_formula;
 pub use graph::{
     NodeKind, NodePayload, PigGraph, PigNode, PigSnapshot, decode_msgpack, encode_msgpack,
 };
 pub use ids::{ActorId, ContentHash, ElementGuid, NodeId, RevisionId, Sha256Hasher};
 pub use modify::{
-    AlignAxis, AlignmentConstraint, PinRegistry, align_nodes, copy_nodes, linear_array,
-    match_wall_properties, mirror_nodes, move_nodes, offset_wall, radial_array, rotate_nodes,
-    split_wall_at, trim_extend_wall_to_line,
+    AlignAxis, AlignmentConstraint, PinRegistry, align_nodes, copy_elements_to_level, copy_nodes,
+    linear_array, match_wall_properties, mirror_nodes, move_nodes, offset_wall, radial_array,
+    rotate_nodes, split_wall_at, trim_extend_wall_to_line,
 };
 pub use physics::{
     DisciplineRunReport, MepDuctEvalConfig, MepDuctReport, MepDuctSummary, PigPhysicsSpec,

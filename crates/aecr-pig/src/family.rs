@@ -617,6 +617,134 @@ impl FamilyCatalog {
         Ok(())
     }
 
+    /// Clones an existing [`FamilyType`] (`source_type_id`) within `family_id` into a new
+    /// validated type (`new_type_id`, `new_name`), applying `overrides` on top of the cloned
+    /// parameters.
+    pub fn clone_type(
+        &mut self,
+        family_id: &str,
+        source_type_id: &str,
+        new_type_id: impl Into<String>,
+        new_name: impl Into<String>,
+        overrides: BTreeMap<String, FamilyParamValue>,
+    ) -> Result<FamilyType, PigError> {
+        let new_type_id = new_type_id.into();
+        let new_name = new_name.into();
+        let Some(family) = self.families.get_mut(family_id) else {
+            return Err(PigError::InvalidParameter(format!(
+                "family '{family_id}' not found"
+            )));
+        };
+        let Some(source_type) = family.types.get(source_type_id) else {
+            return Err(PigError::InvalidParameter(format!(
+                "source type '{source_type_id}' not found on family '{family_id}'"
+            )));
+        };
+        if family.types.contains_key(&new_type_id) {
+            return Err(PigError::InvalidParameter(format!(
+                "type '{new_type_id}' already exists on family '{family_id}'"
+            )));
+        }
+
+        let mut parameters = source_type.parameters.clone();
+        for (key, value) in overrides {
+            parameters.insert(key, value);
+        }
+        let cloned = FamilyType {
+            type_id: new_type_id.clone(),
+            name: new_name,
+            parameters,
+        };
+        family.validate_type(&cloned)?;
+        family.types.insert(new_type_id, cloned.clone());
+        Ok(cloned)
+    }
+
+    /// Evaluates parametric `formulas` (merged with any [`FamilyParamSpec::formula`] entries on
+    /// `family_id`) against `(family_id, type_id)` in topological order with cycle and depth
+    /// guards, updating declared numeric type parameters in place and returning all evaluated
+    /// scalar values.
+    pub fn evaluate_type_formulas(
+        &mut self,
+        family_id: &str,
+        type_id: &str,
+        formulas: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, f64>, PigError> {
+        let Some(family) = self.families.get_mut(family_id) else {
+            return Err(PigError::InvalidParameter(format!(
+                "family '{family_id}' not found"
+            )));
+        };
+        let Some(family_type) = family.types.get(type_id) else {
+            return Err(PigError::InvalidParameter(format!(
+                "type '{type_id}' not found on family '{family_id}'"
+            )));
+        };
+
+        let mut base_params: BTreeMap<String, f64> = BTreeMap::new();
+        let mut combined_formulas: BTreeMap<String, String> = BTreeMap::new();
+        for spec in &family.parameter_specs {
+            if let Some(num) = param_value_as_f64(&spec.default_value) {
+                base_params.insert(spec.name.clone(), num);
+            }
+            if let Some(expr) = &spec.formula {
+                combined_formulas.insert(spec.name.clone(), expr.clone());
+            }
+        }
+        for (k, v) in &family_type.parameters {
+            if let Some(num) = param_value_as_f64(v) {
+                base_params.insert(k.clone(), num);
+            }
+        }
+        for (k, expr) in formulas {
+            combined_formulas.insert(k.clone(), expr.clone());
+        }
+
+        for param_name in combined_formulas.keys() {
+            if let Some(spec) = family.param_spec(param_name)
+                && !matches!(
+                    spec.kind,
+                    FamilyParamKind::LengthM | FamilyParamKind::AreaM2 | FamilyParamKind::Count
+                )
+            {
+                return Err(PigError::InvalidParameter(format!(
+                    "formula target '{param_name}' on family '{family_id}' has non-numeric kind {:?}",
+                    spec.kind
+                )));
+            }
+        }
+
+        let evaluated =
+            crate::formula::evaluate_param_formula_set(&base_params, &combined_formulas)?;
+
+        let mut updates: Vec<(String, FamilyParamValue)> = Vec::new();
+        for (name, &val) in &evaluated {
+            if let Some(spec) = family.param_spec(name) {
+                let typed = match spec.kind {
+                    FamilyParamKind::LengthM => FamilyParamValue::LengthM(val),
+                    FamilyParamKind::AreaM2 => FamilyParamValue::AreaM2(val),
+                    FamilyParamKind::Count => FamilyParamValue::Count(val.round() as i64),
+                    FamilyParamKind::Text | FamilyParamKind::Material | FamilyParamKind::Bool => {
+                        return Err(PigError::InvalidParameter(format!(
+                            "formula target '{name}' on family '{family_id}' has non-numeric kind {:?}",
+                            spec.kind
+                        )));
+                    }
+                };
+                typed.validate()?;
+                updates.push((name.clone(), typed));
+            }
+        }
+
+        if let Some(type_mut) = family.types.get_mut(type_id) {
+            for (name, value) in updates {
+                type_mut.parameters.insert(name, value);
+            }
+        }
+
+        Ok(evaluated)
+    }
+
     /// Places a new [`FamilyInstance`] and commits its backing [`PigNode`] via `bus`.
     pub fn place_instance(
         &mut self,
@@ -1106,6 +1234,16 @@ fn merge_effective_parameters(
         resolved.insert(k.clone(), v.clone());
     }
     resolved
+}
+
+fn param_value_as_f64(value: &FamilyParamValue) -> Option<f64> {
+    match value {
+        FamilyParamValue::LengthM(v) | FamilyParamValue::AreaM2(v) => Some(*v),
+        FamilyParamValue::Count(v) => Some(*v as f64),
+        FamilyParamValue::Text(_) | FamilyParamValue::Material(_) | FamilyParamValue::Bool(_) => {
+            None
+        }
+    }
 }
 
 fn build_instance_payload(
@@ -3271,6 +3409,78 @@ mod tests {
         assert_eq!(by_id[0].category, FamilyCategory::FireProtection);
 
         assert!(catalog.search("nonexistent-xyz-999", None).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn clone_type_and_evaluate_type_formulas_update_parameters_and_reject_cycles()
+    -> Result<(), PigError> {
+        let mut catalog = FamilyCatalog::with_starter_library();
+        let door_family = catalog
+            .family("door-single-flush")
+            .ok_or_else(|| PigError::InvalidParameter("missing starter door family".to_owned()))?;
+        let source_type_id =
+            door_family.types.keys().next().cloned().ok_or_else(|| {
+                PigError::InvalidParameter("missing starter door type".to_owned())
+            })?;
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert("width_m".to_owned(), FamilyParamValue::LengthM(1.10));
+        let cloned = catalog.clone_type(
+            "door-single-flush",
+            &source_type_id,
+            "D-CUSTOM-1100",
+            "Custom 1100mm Wide Door",
+            overrides,
+        )?;
+        assert_eq!(cloned.type_id, "D-CUSTOM-1100");
+        assert_eq!(
+            cloned.parameters.get("width_m"),
+            Some(&FamilyParamValue::LengthM(1.10))
+        );
+
+        // Duplicate target type_id must fail cleanly.
+        assert!(
+            catalog
+                .clone_type(
+                    "door-single-flush",
+                    &source_type_id,
+                    "D-CUSTOM-1100",
+                    "Duplicate",
+                    BTreeMap::new(),
+                )
+                .is_err()
+        );
+
+        let mut formulas = BTreeMap::new();
+        formulas.insert(
+            "height_m".to_owned(),
+            "max(2.10, round(width_m * 20) / 10)".to_owned(),
+        );
+        formulas.insert("clear_area_m2".to_owned(), "width_m * height_m".to_owned());
+
+        let evaluated =
+            catalog.evaluate_type_formulas("door-single-flush", "D-CUSTOM-1100", &formulas)?;
+        assert!((evaluated["height_m"] - 2.20).abs() < 1e-12);
+        assert!((evaluated["clear_area_m2"] - (1.10 * 2.20)).abs() < 1e-12);
+
+        let updated_type = catalog
+            .family("door-single-flush")
+            .and_then(|f| f.types.get("D-CUSTOM-1100"))
+            .ok_or_else(|| PigError::InvalidParameter("missing cloned type".to_owned()))?;
+        assert_eq!(
+            updated_type.parameters.get("height_m"),
+            Some(&FamilyParamValue::LengthM(2.20))
+        );
+
+        let mut cyclic = BTreeMap::new();
+        cyclic.insert("width_m".to_owned(), "height_m * 0.5".to_owned());
+        cyclic.insert("height_m".to_owned(), "width_m * 2.0".to_owned());
+        assert!(
+            catalog
+                .evaluate_type_formulas("door-single-flush", "D-CUSTOM-1100", &cyclic)
+                .is_err()
+        );
         Ok(())
     }
 }

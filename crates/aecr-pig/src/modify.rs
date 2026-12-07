@@ -1,6 +1,6 @@
 //! Atomic CAD modify commands over [`CommandBus`] with pin protection and exact undo/redo.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -140,6 +140,70 @@ pub fn copy_nodes(
         let payload = translate_payload(&src.payload, delta)?;
         let clone = clone_node_with_payload(src, new_id, payload, "copy", idx);
         created_ids.push(new_id);
+        commands.push(Command::UpsertNode { node: clone });
+    }
+
+    let record = bus.apply_batch(actor, ts, commands)?;
+    Ok((record, created_ids))
+}
+
+/// Clones `nodes` to `target_level_z_m` in a single atomic, undoable [`CommandBus`] transaction,
+/// deterministically updating each cloned element's elevation/Z coordinate and remapping internal
+/// dependencies among the cloned set.
+pub fn copy_elements_to_level(
+    bus: &mut CommandBus,
+    nodes: &[NodeId],
+    target_level_z_m: f64,
+    actor: ActorId,
+    ts: u64,
+) -> Result<(CommandRecord, Vec<NodeId>), PigError> {
+    check_non_empty(nodes, "copy_elements_to_level")?;
+    check_finite(target_level_z_m, "target_level_z_m")?;
+
+    let mut next_id = next_free_node_id(bus);
+    let mut remap: BTreeMap<NodeId, NodeId> = BTreeMap::new();
+    let mut created_ids = Vec::with_capacity(nodes.len());
+
+    for &id in nodes {
+        if remap.contains_key(&id) {
+            return Err(PigError::InvalidParameter(format!(
+                "duplicate node {id} in copy_elements_to_level"
+            )));
+        }
+        let _ = get_node(bus, id)?;
+        let new_id = alloc_id(bus, &mut next_id)?;
+        remap.insert(id, new_id);
+        created_ids.push(new_id);
+    }
+
+    let mut commands = Vec::with_capacity(nodes.len());
+    for (idx, &src_id) in nodes.iter().enumerate() {
+        let src = get_node(bus, src_id)?;
+        let Some(&new_id) = remap.get(&src_id) else {
+            return Err(PigError::NodeNotFound(src_id));
+        };
+        let payload = set_payload_elevation(&src.payload, target_level_z_m)?;
+        let seed = format!(
+            "copy_to_level:{}:{}:{}:{idx}",
+            src.guid.as_str(),
+            target_level_z_m.to_bits(),
+            new_id.get()
+        );
+        let inputs = src
+            .inputs
+            .iter()
+            .map(|inp| remap.get(inp).copied().unwrap_or(*inp))
+            .collect();
+        let clone = PigNode {
+            id: new_id,
+            guid: ElementGuid::from_seed(seed.as_bytes()),
+            name: format!("{}_lvl_{}", src.name, new_id.get()),
+            kind: src.kind,
+            inputs,
+            anchors: src.anchors.clone(),
+            payload,
+            content_hash: ContentHash::ZERO,
+        };
         commands.push(Command::UpsertNode { node: clone });
     }
 
@@ -672,6 +736,72 @@ fn clone_node_with_payload(
         anchors: src.anchors.clone(),
         payload,
         content_hash: ContentHash::ZERO,
+    }
+}
+
+fn set_payload_elevation(payload: &NodePayload, target_z_m: f64) -> Result<NodePayload, PigError> {
+    match payload {
+        NodePayload::BoxSolid { origin, size } => Ok(NodePayload::BoxSolid {
+            origin: [origin[0], origin[1], target_z_m],
+            size: *size,
+        }),
+        NodePayload::CylinderSolid {
+            origin,
+            axis,
+            radius,
+            height,
+        } => Ok(NodePayload::CylinderSolid {
+            origin: [origin[0], origin[1], target_z_m],
+            axis: *axis,
+            radius: *radius,
+            height: *height,
+        }),
+        NodePayload::DatumPlane { origin, normal } => Ok(NodePayload::DatumPlane {
+            origin: [origin[0], origin[1], target_z_m],
+            normal: *normal,
+        }),
+        NodePayload::Level { name, .. } => Ok(NodePayload::Level {
+            elevation_m: target_z_m,
+            name: name.clone(),
+        }),
+        NodePayload::Placement { parent, matrix } => {
+            let mut updated = *matrix;
+            updated[3][2] = target_z_m;
+            Ok(NodePayload::Placement {
+                parent: *parent,
+                matrix: updated,
+            })
+        }
+        NodePayload::GridAxis { start, end, label } => Ok(NodePayload::GridAxis {
+            start: *start,
+            end: *end,
+            label: label.clone(),
+        }),
+        NodePayload::CustomJson(Value::Object(map)) => {
+            let mut updated = map.clone();
+            let mut touched = false;
+            if let Some(Value::Array(origin_arr)) = updated.get_mut("origin")
+                && origin_arr.len() == 3
+            {
+                origin_arr[2] = Value::from(target_z_m);
+                touched = true;
+            }
+            if updated.contains_key("base_elevation_m") {
+                updated.insert("base_elevation_m".to_owned(), Value::from(target_z_m));
+                touched = true;
+            }
+            if updated.contains_key("elevation_m") {
+                updated.insert("elevation_m".to_owned(), Value::from(target_z_m));
+                touched = true;
+            }
+            if !touched {
+                updated.insert("base_elevation_m".to_owned(), Value::from(target_z_m));
+            }
+            Ok(NodePayload::CustomJson(Value::Object(updated)))
+        }
+        _ => Err(PigError::InvalidParameter(
+            "payload kind does not support level elevation copy".to_owned(),
+        )),
     }
 }
 
@@ -1486,6 +1616,79 @@ mod tests {
         let _ = bus.undo()?;
         assert_eq!(bus.graph().root_hash(), root_0);
 
+        Ok(())
+    }
+
+    #[test]
+    fn copy_elements_to_level_clones_atomically_updates_z_and_undoes_bit_exact()
+    -> Result<(), PigError> {
+        let mut bus = setup_bus()?;
+        let root_before = bus.graph().root_hash();
+
+        let (rec, cloned_ids) = super::copy_elements_to_level(
+            &mut bus,
+            &[NodeId(1), NodeId(2), NodeId(4)],
+            7.2,
+            actor(),
+            400,
+        )?;
+        assert_eq!(cloned_ids.len(), 3);
+        assert_eq!(rec.commands.len(), 3);
+
+        // Verify cloned BoxSolid Z == 7.2.
+        let c_box = bus
+            .graph()
+            .get(cloned_ids[0])
+            .ok_or(PigError::NodeNotFound(cloned_ids[0]))?;
+        if let NodePayload::BoxSolid { origin, .. } = c_box.payload {
+            assert!(approx(origin[2], 7.2));
+        } else {
+            return Err(PigError::InvalidParameter("expected BoxSolid".to_owned()));
+        }
+
+        // Verify cloned CylinderSolid Z == 7.2.
+        let c_cyl = bus
+            .graph()
+            .get(cloned_ids[1])
+            .ok_or(PigError::NodeNotFound(cloned_ids[1]))?;
+        if let NodePayload::CylinderSolid { origin, .. } = c_cyl.payload {
+            assert!(approx(origin[2], 7.2));
+        } else {
+            return Err(PigError::InvalidParameter(
+                "expected CylinderSolid".to_owned(),
+            ));
+        }
+
+        // Verify cloned CustomJson wall base_elevation_m == 7.2.
+        let c_wall = bus
+            .graph()
+            .get(cloned_ids[2])
+            .ok_or(PigError::NodeNotFound(cloned_ids[2]))?;
+        if let NodePayload::CustomJson(val) = &c_wall.payload {
+            let z = val
+                .get("base_elevation_m")
+                .and_then(serde_json::Value::as_f64)
+                .ok_or_else(|| PigError::InvalidParameter("missing base_elevation_m".to_owned()))?;
+            assert!(approx(z, 7.2));
+        } else {
+            return Err(PigError::InvalidParameter("expected CustomJson".to_owned()));
+        }
+
+        // Duplicate IDs or non-finite target Z must fail without mutating the graph.
+        assert!(
+            super::copy_elements_to_level(&mut bus, &[NodeId(1), NodeId(1)], 3.5, actor(), 401)
+                .is_err()
+        );
+        assert!(
+            super::copy_elements_to_level(&mut bus, &[NodeId(1)], f64::NAN, actor(), 402).is_err()
+        );
+
+        // Single undo reverts all three cloned nodes bit-for-bit.
+        let _ = bus.undo()?;
+        assert_eq!(bus.graph().root_hash(), root_before);
+        for id in &cloned_ids {
+            assert!(bus.graph().get(*id).is_none());
+        }
         Ok(())
     }
 }

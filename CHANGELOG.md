@@ -9,6 +9,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `aecr-pig`: add deterministic parametric expression evaluator (`evaluate_param_formula`), `FamilyCatalog::clone_type`, `FamilyCatalog::evaluate_type_formulas`, and atomic `copy_elements_to_level` multi-element cloning.
+- `aecr-draw`: add `SheetPrimitive::RevisionCloud` scalloped arcs across SVG/PDF/DXF, `SmartTag` / `Keynote` / `KeynoteLegend` annotations, and `DxfVersion::R2010` (`AC1024`) / `DxfVersion::R2018` (`AC1032`) `LWPOLYLINE` bulge export.
 - `aecr-civil`: add CSR-backed `TinSpatialIndex` with `O(1)` average elevation queries and `rayon` parallel `to_dem_grid` / `compute_cut_fill_tin`, parametric `Corridor`/`Assembly` sweep with superelevation and daylighting (`corridor`), 3D `FeatureLine3D` site grading and cut/fill balance solver (`grading`), and gravity `PipeNetwork` Manning/HGL/EGL hydraulic solver (`pipe_network`).
 - `aecr::coordination`: add exact narrow-phase OBB-OBB SAT, GJK/EPA cylinder-OBB/cylinder-cylinder, triangle-OBB SAT, and triangle-triangle clash tests (`narrow_phase`), `rayon` parallel clash execution, category include/exclude/self-clash rules, and proximity clash clustering (`ClashCluster`, `cluster_clashes_by_proximity`).
 - `aecr::timeliner`: add 4D/5D TimeLiner schedule engine (`TimeLinerSchedule`, Kahn CPM solver with FS/SS/FF/SF links, CSV / MS Project XML / Primavera P6 XER importers, rule-based BIM auto-attach, day-slice element status evaluator, and reconciled 5D S-curve cost series).

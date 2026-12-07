@@ -293,6 +293,8 @@ fn format_artifact_filename(sheet_number: &str, format: SheetFormat) -> String {
         SheetFormat::PdfA2b => ".pdf",
         SheetFormat::DxfR12 => "_r12.dxf",
         SheetFormat::DxfR2000 => ".dxf",
+        SheetFormat::DxfR2010 => "_r2010.dxf",
+        SheetFormat::DxfR2018 => "_r2018.dxf",
     };
     format!("{sheet_number}{suffix}")
 }

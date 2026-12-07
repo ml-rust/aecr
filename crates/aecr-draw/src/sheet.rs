@@ -38,6 +38,10 @@ pub enum SheetFormat {
     DxfR12,
     /// Pure-ASCII AutoCAD DXF Release 2000 (`AC1015`).
     DxfR2000,
+    /// Pure-ASCII AutoCAD DXF Release 2010 (`AC1024`).
+    DxfR2010,
+    /// Pure-ASCII AutoCAD DXF Release 2018 (`AC1032`).
+    DxfR2018,
 }
 
 /// Configured projection viewport embedded onto a [`DrawingSheet`].
@@ -380,6 +384,8 @@ impl DrawingSheet {
             }
             SheetFormat::DxfR12 => to_dxf(evaluated, DxfVersion::R12).map(String::into_bytes),
             SheetFormat::DxfR2000 => to_dxf(evaluated, DxfVersion::R2000).map(String::into_bytes),
+            SheetFormat::DxfR2010 => to_dxf(evaluated, DxfVersion::R2010).map(String::into_bytes),
+            SheetFormat::DxfR2018 => to_dxf(evaluated, DxfVersion::R2018).map(String::into_bytes),
         }
     }
 }
@@ -489,6 +495,13 @@ pub(crate) fn validate_evaluated_sheet(sheet: &EvaluatedSheet) -> Result<(), Dra
                         "text primitive has invalid position or height {height_mm}"
                     )));
                 }
+            }
+            SheetPrimitive::RevisionCloud {
+                polygon,
+                arc_radius_mm,
+                ..
+            } => {
+                let _ = crate::paper::revision_cloud_scallops(polygon, *arc_radius_mm)?;
             }
         }
     }

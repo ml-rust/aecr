@@ -1,6 +1,6 @@
 //! ISO paper sizes, metric drawing scales, 2D sheet primitives, title blocks, and scale bars.
 
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 use serde::{Deserialize, Serialize};
 
@@ -161,6 +161,17 @@ pub struct TitleBlockSpec {
     pub sheet_index: String,
 }
 
+/// Revision tracking metadata attached to a [`SheetPrimitive::RevisionCloud`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RevisionCloudMetadata {
+    /// Revision identifier or code (for example, `"REV-A"` or `"P2"`).
+    pub revision_id: String,
+    /// Issue or revision date (for example, `"2026-12-07"`).
+    pub date: String,
+    /// Concise summary of the revised scope.
+    pub description: String,
+}
+
 /// 2D vector drawing primitive expressed in sheet millimeters (`+X` right, `+Y` up from bottom-left).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SheetPrimitive {
@@ -217,6 +228,17 @@ pub enum SheetPrimitive {
         /// Horizontal text alignment relative to `pos`.
         align: TextAlign,
     },
+    /// Scalloped revision cloud along a closed polygon boundary with revision metadata.
+    RevisionCloud {
+        /// Closed boundary polygon vertices `[x_mm, y_mm]` in sheet millimeters (at least 3 vertices).
+        polygon: Vec<[f64; 2]>,
+        /// Target arc chord radius in sheet millimeters (must be finite and positive).
+        arc_radius_mm: f64,
+        /// Revision tracking metadata (`revision_id`, `date`, `description`).
+        metadata: RevisionCloudMetadata,
+        /// Assigned drawing layer.
+        layer: DrawingLayer,
+    },
 }
 
 impl SheetPrimitive {
@@ -228,9 +250,115 @@ impl SheetPrimitive {
             | Self::Polygon { layer, .. }
             | Self::Circle { layer, .. }
             | Self::Arc { layer, .. }
-            | Self::Text { layer, .. } => *layer,
+            | Self::Text { layer, .. }
+            | Self::RevisionCloud { layer, .. } => *layer,
         }
     }
+}
+
+/// Single deterministic outward-bulging circular arc scallop on a [`SheetPrimitive::RevisionCloud`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ScallopArc {
+    pub(crate) start: [f64; 2],
+    pub(crate) end: [f64; 2],
+    pub(crate) center: [f64; 2],
+    pub(crate) radius: f64,
+    pub(crate) start_angle_rad: f64,
+    pub(crate) sweep_rad: f64,
+    pub(crate) bulge: f64,
+}
+
+/// Subdivides a closed revision cloud polygon into deterministic CCW outward-bulging [`ScallopArc`]s.
+pub(crate) fn revision_cloud_scallops(
+    polygon: &[[f64; 2]],
+    arc_radius_mm: f64,
+) -> Result<Vec<ScallopArc>, DrawError> {
+    if polygon.len() < 3 {
+        return Err(DrawError::Export(
+            "revision cloud polygon must contain at least 3 vertices".to_owned(),
+        ));
+    }
+    if !arc_radius_mm.is_finite() || arc_radius_mm <= 0.0 {
+        return Err(DrawError::Export(format!(
+            "revision cloud arc_radius_mm must be finite and positive, got {arc_radius_mm}"
+        )));
+    }
+    for &[x, y] in polygon {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(DrawError::Export(
+                "revision cloud polygon contains non-finite vertex".to_owned(),
+            ));
+        }
+    }
+
+    // Normalize polygon winding to CCW so outward scallops consistently bulge right of each edge.
+    let mut signed_area2 = 0.0_f64;
+    for i in 0..polygon.len() {
+        let a = polygon[i];
+        let b = polygon[(i + 1) % polygon.len()];
+        signed_area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    let mut pts: Vec<[f64; 2]> = polygon.to_vec();
+    if signed_area2 < 0.0 {
+        pts.reverse();
+    }
+
+    // 120-degree CCW circular arc per chord: R = chord / sqrt(3), bulge = tan(30 deg) = 1 / sqrt(3).
+    let sweep_rad = (2.0 * PI) / 3.0;
+    let sqrt3 = 3.0_f64.sqrt();
+    let bulge = 1.0 / sqrt3;
+    let target_chord = 2.0 * arc_radius_mm;
+
+    let mut scallops = Vec::new();
+    for i in 0..pts.len() {
+        let p = pts[i];
+        let q = pts[(i + 1) % pts.len()];
+        let dx = q[0] - p[0];
+        let dy = q[1] - p[1];
+        let edge_len = dx.hypot(dy);
+        if edge_len <= 1e-9 {
+            continue;
+        }
+        let n_seg = (edge_len / target_chord).round().max(1.0) as usize;
+        let chord = edge_len / (n_seg as f64);
+        let radius = chord / sqrt3;
+        let center_offset = chord / (2.0 * sqrt3);
+        let n_left = [-dy / edge_len, dx / edge_len];
+
+        for k in 0..n_seg {
+            let t0 = (k as f64) / (n_seg as f64);
+            let t1 = ((k + 1) as f64) / (n_seg as f64);
+            let start = [p[0] + dx * t0, p[1] + dy * t0];
+            let end = if k + 1 == n_seg {
+                q
+            } else {
+                [p[0] + dx * t1, p[1] + dy * t1]
+            };
+            let mid = [0.5 * (start[0] + end[0]), 0.5 * (start[1] + end[1])];
+            let center = [
+                mid[0] + n_left[0] * center_offset,
+                mid[1] + n_left[1] * center_offset,
+            ];
+            let start_angle_rad = (start[1] - center[1]).atan2(start[0] - center[0]);
+            scallops.push(ScallopArc {
+                start,
+                end,
+                center,
+                radius,
+                start_angle_rad,
+                sweep_rad,
+                bulge,
+            });
+        }
+    }
+
+    if scallops.is_empty() {
+        return Err(DrawError::Export(
+            "revision cloud polygon has zero perimeter".to_owned(),
+        ));
+    }
+
+    Ok(scallops)
 }
 
 /// Computes the positive CCW angular sweep in `[0, TAU]` from `start_rad` to `end_rad`.

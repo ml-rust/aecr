@@ -4,7 +4,7 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fmt::{self, Write as _};
 
 use crate::error::DrawError;
-use crate::paper::{SheetPrimitive, TextAlign, ccw_arc_sweep};
+use crate::paper::{SheetPrimitive, TextAlign, ccw_arc_sweep, revision_cloud_scallops};
 use crate::sheet::{EvaluatedSheet, Fmt4, primitives_by_layer, validate_evaluated_sheet};
 
 /// Conversion factor from millimeters to PDF postscript points (`72 / 25.4`).
@@ -212,6 +212,33 @@ pub(crate) fn build_content_stream_with_width(
                     )
                     .map_err(export_err)?;
                 }
+                SheetPrimitive::RevisionCloud {
+                    polygon,
+                    arc_radius_mm,
+                    ..
+                } => {
+                    let scallops = revision_cloud_scallops(polygon, *arc_radius_mm)?;
+                    if let Some(first) = scallops.first() {
+                        writeln!(
+                            buf,
+                            "{} {} m",
+                            Fmt4(first.start[0] * PT_PER_MM),
+                            Fmt4(first.start[1] * PT_PER_MM)
+                        )
+                        .map_err(export_err)?;
+                        for arc in &scallops {
+                            write_pdf_arc_beziers_segment(
+                                &mut buf,
+                                arc.center[0] * PT_PER_MM,
+                                arc.center[1] * PT_PER_MM,
+                                arc.radius * PT_PER_MM,
+                                arc.start_angle_rad,
+                                arc.sweep_rad,
+                            )?;
+                        }
+                        writeln!(buf, "h\nS").map_err(export_err)?;
+                    }
+                }
             }
         }
 
@@ -234,9 +261,6 @@ fn write_pdf_arc_beziers(
     if sweep <= 1e-9 {
         return Ok(());
     }
-    let n = ((sweep / FRAC_PI_2).ceil() as usize).max(1);
-    let dtheta = sweep / (n as f64);
-    let k = (4.0 / 3.0) * (0.25 * dtheta).tan();
 
     let (s_start, c_start) = start_rad.sin_cos();
     writeln!(
@@ -246,6 +270,31 @@ fn write_pdf_arc_beziers(
         Fmt4(cy + rad * s_start)
     )
     .map_err(export_err)?;
+
+    write_pdf_arc_beziers_segment(buf, cx, cy, rad, start_rad, sweep)?;
+
+    if close_path {
+        writeln!(buf, "h\nS").map_err(export_err)?;
+    } else {
+        writeln!(buf, "S").map_err(export_err)?;
+    }
+    Ok(())
+}
+
+fn write_pdf_arc_beziers_segment(
+    buf: &mut String,
+    cx: f64,
+    cy: f64,
+    rad: f64,
+    start_rad: f64,
+    sweep: f64,
+) -> Result<(), DrawError> {
+    if sweep <= 1e-9 {
+        return Ok(());
+    }
+    let n = ((sweep / FRAC_PI_2).ceil() as usize).max(1);
+    let dtheta = sweep / (n as f64);
+    let k = (4.0 / 3.0) * (0.25 * dtheta).tan();
 
     for i in 0..n {
         let a0 = start_rad + (i as f64) * dtheta;
@@ -275,12 +324,6 @@ fn write_pdf_arc_beziers(
             Fmt4(y3)
         )
         .map_err(export_err)?;
-    }
-
-    if close_path {
-        writeln!(buf, "h\nS").map_err(export_err)?;
-    } else {
-        writeln!(buf, "S").map_err(export_err)?;
     }
     Ok(())
 }
@@ -447,6 +490,38 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pdf_export_renders_revision_cloud_as_closed_bezier_curves() -> Result<(), DrawError> {
+        use crate::paper::RevisionCloudMetadata;
+
+        let sheet = EvaluatedSheet {
+            paper: PaperSize::IsoA4,
+            orientation: PaperOrientation::Landscape,
+            width_mm: 297.0,
+            height_mm: 210.0,
+            title_block: TitleBlockSpec::default(),
+            primitives: vec![SheetPrimitive::RevisionCloud {
+                polygon: vec![[30.0, 30.0], [90.0, 30.0], [90.0, 70.0], [30.0, 70.0]],
+                arc_radius_mm: 7.5,
+                metadata: RevisionCloudMetadata {
+                    revision_id: "REV-B".to_owned(),
+                    date: "2026-12-07".to_owned(),
+                    description: "MEP riser shift".to_owned(),
+                },
+                layer: DrawingLayer::Grid,
+            }],
+            revision: RevisionId::new(3),
+        };
+
+        let pdf_a = to_pdf(&sheet)?;
+        let pdf_b = to_pdf(&sheet)?;
+        assert_eq!(pdf_a, pdf_b);
+        let pdf_text = String::from_utf8_lossy(&pdf_a);
+        assert!(pdf_text.contains(" c\n"));
+        assert!(pdf_text.contains("\nh\nS\n"));
         Ok(())
     }
 }
