@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod algebraic;
 pub mod bim_context;
 pub mod bridge;
 pub mod command;
@@ -11,6 +12,7 @@ pub mod family;
 pub mod formula;
 pub mod graph;
 pub mod ids;
+pub mod migration;
 pub mod modify;
 pub mod physics;
 pub mod snap;
@@ -18,6 +20,10 @@ pub mod snap;
 pub mod store;
 pub mod verify;
 
+pub use algebraic::{
+    AlgebraicCheckConfig, AlgebraicCheckReport, evaluate_algebraic_code_checks,
+    run_tier1_algebraic_code_check,
+};
 pub use bim_context::{
     DesignOption, DesignOptionFilter, DesignOptionId, DesignOptionSetId, NodeBimMeta, NodePhase,
     PhaseDefinition, PhaseFilter, PhaseGraphicStatus, PhaseId, ProjectBimContext,
@@ -43,6 +49,9 @@ pub use graph::{
     NodeKind, NodePayload, PigGraph, PigNode, PigSnapshot, decode_msgpack, encode_msgpack,
 };
 pub use ids::{ActorId, ContentHash, ElementGuid, NodeId, RevisionId, Sha256Hasher};
+pub use migration::{
+    CURRENT_ELEMENT_SCHEMA_VERSION, SchemaAuditEntry, SchemaMigrationReport, migrate_graph_schema,
+};
 pub use modify::{
     AlignAxis, AlignmentConstraint, PinRegistry, align_nodes, copy_elements_to_level, copy_nodes,
     linear_array, match_wall_properties, mirror_nodes, move_nodes, offset_wall, radial_array,

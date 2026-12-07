@@ -23,6 +23,7 @@ pub use aecr_draw as draw;
 pub use aecr_pig as pig;
 pub use aecr_sync as sync;
 pub use aecr_view as view;
+pub use coordination::federation;
 pub use ifc::{
     AecrIfcError, IfcExportConfig, IfcImportConfig, IfcImportReport, append_rebar_cage_to_ifc,
     export_pig_to_ifc, export_rebar_cage_ifc43, export_rebar_cage_ifc43_with_config,

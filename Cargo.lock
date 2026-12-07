@@ -32,6 +32,7 @@ dependencies = [
  "serde_json",
  "sonic-rs",
  "thiserror",
+ "zerompk",
 ]
 
 [[package]]
@@ -466,33 +467,36 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cadr"
-version = "0.3.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbd68e37f2aa7752bac8584ca9f96a20c942d7b5758cd2201e2cc93ee89aa1c6"
+checksum = "7a0a3967c1ffee5ade79edb52f346c3d7d2ef441da164077a42b55a87bd896ec"
 dependencies = [
  "cadr-brep",
  "cadr-constraints",
  "cadr-hlr",
+ "cadr-mesh",
  "cadr-nurbs",
  "cadr-predicates",
+ "cadr-subd",
 ]
 
 [[package]]
 name = "cadr-brep"
-version = "0.3.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41db90d58015f855911572014e6435583f62989efe6555f6b318754c517c47d8"
+checksum = "0e3ff9f055d5c12b2e45101f773b7ea0994c33f08db79d681eb464c691f973cf"
 dependencies = [
  "cadr-nurbs",
  "cadr-predicates",
+ "rayon",
  "thiserror",
 ]
 
 [[package]]
 name = "cadr-constraints"
-version = "0.3.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2adb044121cd92049474fc1b71cd729db52e5b2edd6fd24125a658457e6968f"
+checksum = "f9d976700ecaa34723ba01722cc436d6fd3068d5ad572ac95ba00726606187c2"
 dependencies = [
  "numr",
  "thiserror",
@@ -500,20 +504,33 @@ dependencies = [
 
 [[package]]
 name = "cadr-hlr"
-version = "0.3.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9ac276619aab45a4b23071633661fe088dfbb58cd85743adb5eec8d0985c798"
+checksum = "4e2775f741f79adef94bc11733b564674222cfaa7cad85de262d321728d056e2"
 dependencies = [
  "cadr-brep",
+ "cadr-nurbs",
+ "cadr-predicates",
+ "thiserror",
+]
+
+[[package]]
+name = "cadr-mesh"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8afac40f27b458317edcc0d5bac7d4ebc5b3aad55996fe8eef994b970bffc94e"
+dependencies = [
+ "cadr-brep",
+ "cadr-nurbs",
  "cadr-predicates",
  "thiserror",
 ]
 
 [[package]]
 name = "cadr-nurbs"
-version = "0.3.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0732727d957727ea893df6813904bd68f1885f8d144ca03a1703d117b3dbce5"
+checksum = "2c988c47c5fc2f47c0894ee161a8eb997f169cd3cba71ae57acd155f4abc6389"
 dependencies = [
  "numr",
  "thiserror",
@@ -521,10 +538,21 @@ dependencies = [
 
 [[package]]
 name = "cadr-predicates"
-version = "0.3.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b1be416e626a777a7f96a48c163db5708ef85c94e108bbea82449493f5ea4e1"
+checksum = "53f4ae33c63fa8ab97bb08ff6dabfc098c0eb05e0335c4a40591f2cb7442f461"
 dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "cadr-subd"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a67bb90d128c672f02b937301c3758ea52c363ad5e1c60948fc3578ac5597c8"
+dependencies = [
+ "cadr-brep",
+ "cadr-nurbs",
  "thiserror",
 ]
 

@@ -12,7 +12,7 @@ repository = "https://github.com/ml-rust/aecr"
 publish = true
 
 [workspace.dependencies]
-cadr = { version = "0.3", default-features = false }
+cadr = { version = "0.5.1", default-features = false }
 electr = { version = "0.2", default-features = false }
 femr = { version = "0.2", default-features = false }
 ifcr = { version = "0.4", default-features = false }
@@ -88,6 +88,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sonic-rs = { workspace = true }
 thiserror = { workspace = true }
+zerompk = { workspace = true }
 
 [dev-dependencies]
 fluxbench = "0.2"

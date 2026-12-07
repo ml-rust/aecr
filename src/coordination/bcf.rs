@@ -23,6 +23,40 @@ const ZIP_METHOD_DEFLATED: u16 = 8;
 const ZIP_VERSION_NEEDED: u16 = 20;
 const ZIP_FLAG_UTF8: u16 = 1 << 11;
 
+/// Standard 8-byte PNG signature (`\x89PNG\r\n\x1a\n`).
+pub const PNG_MAGIC: [u8; 8] = *b"\x89PNG\r\n\x1a\n";
+
+/// Validates that `bytes` starts with the standard 8-byte PNG magic signature.
+pub fn validate_png_bytes(bytes: &[u8]) -> Result<(), CoordinationError> {
+    if bytes.len() < PNG_MAGIC.len() || bytes[..PNG_MAGIC.len()] != PNG_MAGIC {
+        return Err(CoordinationError::InvalidArchive(
+            "invalid PNG snapshot: missing 8-byte PNG magic header".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Parsed or exported BCF 3.0 viewpoint entry attached to a [`BcfTopic`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BcfViewpoint {
+    /// RFC 4122 UUID string identifying this viewpoint.
+    pub guid: String,
+    /// Relative `.bcfv` file name inside the topic folder (for example, `"viewpoint.bcfv"`).
+    pub viewpoint_file: String,
+    /// Optional relative PNG snapshot file name (for example, `"snapshot.png"`).
+    #[serde(default)]
+    pub snapshot_file: Option<String>,
+    /// Optional 3D camera / clash coordinate `[x, y, z]` in meters.
+    #[serde(default)]
+    pub clash_point: Option<[f64; 3]>,
+    /// Selected IFC element GlobalIds referenced by this viewpoint.
+    #[serde(default)]
+    pub component_guids: Vec<ElementGuid>,
+    /// Optional embedded PNG snapshot image bytes (validated against [`PNG_MAGIC`]).
+    #[serde(default)]
+    pub snapshot_png: Option<Vec<u8>>,
+}
+
 /// Single BCF 3.0 discussion comment attached to a [`BcfTopic`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BcfComment {
@@ -61,11 +95,35 @@ pub struct BcfTopic {
     pub component_guids: Vec<ElementGuid>,
     /// Ordered discussion comments attached to the topic.
     pub comments: Vec<BcfComment>,
+    /// Optional primary PNG viewpoint snapshot bytes embedded as `{topic_guid}/snapshot.png`.
+    #[serde(default)]
+    pub snapshot_png: Option<Vec<u8>>,
+    /// Ordered BCF 3.0 viewpoints associated with this topic.
+    #[serde(default)]
+    pub viewpoints: Vec<BcfViewpoint>,
 }
 
 /// Exports `clashes` into a valid buildingSMART BCF 3.0 `.bcfzip` archive (Deflate ZIP + CRC-32).
 pub fn export_clashes_to_bcf3_zip(
     clashes: &[ClashRecord],
+    project_name: &str,
+    author: &str,
+    date_iso: &str,
+) -> Result<Vec<u8>, CoordinationError> {
+    export_clashes_to_bcf3_zip_with_snapshots(
+        clashes,
+        &BTreeMap::new(),
+        project_name,
+        author,
+        date_iso,
+    )
+}
+
+/// Exports `clashes` with optional per-clash PNG snapshots (keyed by [`ClashRecord::id`]) into a
+/// valid buildingSMART BCF 3.0 `.bcfzip` archive (Deflate method 8 + CRC-32).
+pub fn export_clashes_to_bcf3_zip_with_snapshots(
+    clashes: &[ClashRecord],
+    snapshots: &BTreeMap<String, Vec<u8>>,
     project_name: &str,
     author: &str,
     date_iso: &str,
@@ -158,9 +216,17 @@ pub fn export_clashes_to_bcf3_zip(
             markup.push_str("  <Comments/>\n");
         }
 
+        let snapshot_bytes = snapshots.get(&clash.id);
+        if let Some(png) = snapshot_bytes {
+            validate_png_bytes(png)?;
+        }
+
         markup.push_str("  <Viewpoints>\n");
         let _ = writeln!(markup, "    <ViewPoint Guid=\"{vp_guid}\">");
         markup.push_str("      <Viewpoint>viewpoint.bcfv</Viewpoint>\n");
+        if snapshot_bytes.is_some() {
+            markup.push_str("      <Snapshot>snapshot.png</Snapshot>\n");
+        }
         markup.push_str("    </ViewPoint>\n");
         markup.push_str("  </Viewpoints>\n");
         markup.push_str("</Markup>\n");
@@ -204,6 +270,181 @@ pub fn export_clashes_to_bcf3_zip(
             format!("{topic_guid}/viewpoint.bcfv"),
             viewpoint.into_bytes(),
         ));
+        if let Some(png) = snapshot_bytes {
+            entries.push((format!("{topic_guid}/snapshot.png"), png.clone()));
+        }
+    }
+
+    write_zip_entries(&entries, ZIP_METHOD_DEFLATED)
+}
+
+/// Exports [`BcfTopic`] records (including optional [`BcfTopic::snapshot_png`] / [`BcfViewpoint::snapshot_png`])
+/// into a valid buildingSMART BCF 3.0 `.bcfzip` archive (Deflate method 8 + CRC-32).
+pub fn export_topics_to_bcf3_zip(
+    topics: &[BcfTopic],
+    project_name: &str,
+) -> Result<Vec<u8>, CoordinationError> {
+    if project_name.trim().is_empty() {
+        return Err(CoordinationError::InvalidModel(
+            "BCF project_name must not be empty".to_owned(),
+        ));
+    }
+
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(2 + topics.len() * 3);
+    let version_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<Version VersionId=\"3.0\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"/>\n";
+    entries.push(("bcf.version".to_owned(), version_xml.as_bytes().to_vec()));
+
+    let proj_guid = deterministic_uuid(format!("bcf3-project:{project_name}").as_bytes());
+    let project_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<ProjectInfo>\n\
+  <Project ProjectId=\"{proj_guid}\">\n\
+    <Name>{}</Name>\n\
+  </Project>\n\
+</ProjectInfo>\n",
+        xml_escape(project_name),
+    );
+    entries.push(("project.bcfp".to_owned(), project_xml.into_bytes()));
+
+    for topic in topics {
+        let topic_guid = if topic.guid.trim().is_empty() {
+            deterministic_uuid(format!("bcf3-topic:{}", topic.title).as_bytes())
+        } else {
+            topic.guid.clone()
+        };
+        let vp_guid = topic
+            .viewpoints
+            .first()
+            .map(|vp| vp.guid.clone())
+            .unwrap_or_else(|| {
+                deterministic_uuid(format!("bcf3-viewpoint:{topic_guid}").as_bytes())
+            });
+
+        let snapshot_bytes = topic.snapshot_png.as_ref().or_else(|| {
+            topic
+                .viewpoints
+                .first()
+                .and_then(|vp| vp.snapshot_png.as_ref())
+        });
+        if let Some(png) = snapshot_bytes {
+            validate_png_bytes(png)?;
+        }
+
+        let mut markup = String::new();
+        markup.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Markup>\n");
+        let _ = writeln!(
+            markup,
+            "  <Topic Guid=\"{}\" TopicType=\"Clash\" TopicStatus=\"{}\">",
+            xml_escape(&topic_guid),
+            xml_escape(&topic.status),
+        );
+        let _ = writeln!(markup, "    <Title>{}</Title>", xml_escape(&topic.title));
+        let _ = writeln!(
+            markup,
+            "    <Priority>{}</Priority>",
+            xml_escape(&topic.priority),
+        );
+        let _ = writeln!(
+            markup,
+            "    <CreationDate>{}</CreationDate>",
+            xml_escape(&topic.creation_date),
+        );
+        let _ = writeln!(
+            markup,
+            "    <CreationAuthor>{}</CreationAuthor>",
+            xml_escape(&topic.creation_author),
+        );
+        if let Some(assignee) = &topic.assigned_to {
+            let _ = writeln!(
+                markup,
+                "    <AssignedTo>{}</AssignedTo>",
+                xml_escape(assignee),
+            );
+        }
+        let _ = writeln!(
+            markup,
+            "    <Description>{}</Description>",
+            xml_escape(&topic.description),
+        );
+        markup.push_str("  </Topic>\n");
+
+        if topic.comments.is_empty() {
+            markup.push_str("  <Comments/>\n");
+        } else {
+            markup.push_str("  <Comments>\n");
+            for c in &topic.comments {
+                let _ = writeln!(markup, "    <Comment Guid=\"{}\">", xml_escape(&c.guid));
+                let _ = writeln!(markup, "      <Date>{}</Date>", xml_escape(&c.date));
+                let _ = writeln!(markup, "      <Author>{}</Author>", xml_escape(&c.author));
+                let _ = writeln!(
+                    markup,
+                    "      <Comment>{}</Comment>",
+                    xml_escape(&c.comment),
+                );
+                markup.push_str("    </Comment>\n");
+            }
+            markup.push_str("  </Comments>\n");
+        }
+
+        markup.push_str("  <Viewpoints>\n");
+        let _ = writeln!(markup, "    <ViewPoint Guid=\"{}\">", xml_escape(&vp_guid));
+        markup.push_str("      <Viewpoint>viewpoint.bcfv</Viewpoint>\n");
+        if snapshot_bytes.is_some() {
+            markup.push_str("      <Snapshot>snapshot.png</Snapshot>\n");
+        }
+        markup.push_str("    </ViewPoint>\n");
+        markup.push_str("  </Viewpoints>\n");
+        markup.push_str("</Markup>\n");
+
+        let mut selection_xml = String::new();
+        for guid in &topic.component_guids {
+            let _ = writeln!(
+                selection_xml,
+                "      <Component IfcGuid=\"{}\"/>",
+                xml_escape(guid.as_str()),
+            );
+        }
+        let [cx, cy, cz] = topic.clash_point.unwrap_or([0.0, 0.0, 0.0]);
+        let viewpoint = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<VisualizationInfo Guid=\"{}\">\n\
+  <Components>\n\
+    <Selection>\n\
+{selection_xml}\
+    </Selection>\n\
+  </Components>\n\
+  <PerspectiveCamera>\n\
+    <CameraViewPoint>\n\
+      <X>{cx}</X>\n\
+      <Y>{cy}</Y>\n\
+      <Z>{cz}</Z>\n\
+    </CameraViewPoint>\n\
+    <CameraDirection>\n\
+      <X>-0.5773502691896257</X>\n\
+      <Y>-0.5773502691896257</Y>\n\
+      <Z>-0.5773502691896257</Z>\n\
+    </CameraDirection>\n\
+    <CameraUpVector>\n\
+      <X>0.0</X>\n\
+      <Y>0.0</Y>\n\
+      <Z>1.0</Z>\n\
+    </CameraUpVector>\n\
+    <FieldOfView>60.0</FieldOfView>\n\
+    <AspectRatio>1.7777777777777777</AspectRatio>\n\
+  </PerspectiveCamera>\n\
+</VisualizationInfo>\n",
+            xml_escape(&vp_guid),
+        );
+
+        entries.push((format!("{topic_guid}/markup.bcf"), markup.into_bytes()));
+        entries.push((
+            format!("{topic_guid}/viewpoint.bcfv"),
+            viewpoint.into_bytes(),
+        ));
+        if let Some(png) = snapshot_bytes {
+            entries.push((format!("{topic_guid}/snapshot.png"), png.clone()));
+        }
     }
 
     write_zip_entries(&entries, ZIP_METHOD_DEFLATED)
@@ -318,19 +559,71 @@ fn parse_markup_topic(
 
     let mut clash_point = None;
     let mut component_guids = Vec::new();
-    if let Some(vps_el) = markup.child("Viewpoints")
-        && let Some(vp_el) = vps_el.child("ViewPoint")
-        && let Some(vp_file) = vp_el.child_text("Viewpoint")
-    {
-        let vp_path = format!("{topic_dir}/{vp_file}");
-        let vp_bytes = files.get(&vp_path).ok_or_else(|| {
-            CoordinationError::InvalidArchive(format!("referenced viewpoint '{vp_path}' missing"))
-        })?;
-        let vp_str = std::str::from_utf8(vp_bytes).map_err(|err| {
-            CoordinationError::InvalidXml(format!("{vp_path} UTF-8 error: {err}"))
-        })?;
-        let vp_doc = parse_xml_document(vp_str).map_err(CoordinationError::InvalidXml)?;
-        parse_viewpoint(&vp_doc, &mut clash_point, &mut component_guids)?;
+    let mut snapshot_png: Option<Vec<u8>> = None;
+    let mut viewpoints: Vec<BcfViewpoint> = Vec::new();
+
+    if let Some(vps_el) = markup.child("Viewpoints") {
+        for vp_el in vps_el.children_named("ViewPoint") {
+            let vp_guid = vp_el.attr("Guid").unwrap_or_default().to_owned();
+            let mut vp_point = None;
+            let mut vp_guids = Vec::new();
+            let viewpoint_file = vp_el.child_text("Viewpoint").unwrap_or_default();
+
+            if !viewpoint_file.is_empty() {
+                let vp_path = format!("{topic_dir}/{viewpoint_file}");
+                let vp_bytes = files.get(&vp_path).ok_or_else(|| {
+                    CoordinationError::InvalidArchive(format!(
+                        "referenced viewpoint '{vp_path}' missing"
+                    ))
+                })?;
+                let vp_str = std::str::from_utf8(vp_bytes).map_err(|err| {
+                    CoordinationError::InvalidXml(format!("{vp_path} UTF-8 error: {err}"))
+                })?;
+                let vp_doc = parse_xml_document(vp_str).map_err(CoordinationError::InvalidXml)?;
+                parse_viewpoint(&vp_doc, &mut vp_point, &mut vp_guids)?;
+            }
+
+            let snapshot_file = vp_el.child_text("Snapshot").filter(|s| !s.is_empty());
+            let vp_snapshot = if let Some(ref snap_file) = snapshot_file {
+                let snap_path = format!("{topic_dir}/{snap_file}");
+                let snap_bytes = files.get(&snap_path).ok_or_else(|| {
+                    CoordinationError::InvalidArchive(format!(
+                        "referenced snapshot '{snap_path}' missing"
+                    ))
+                })?;
+                validate_png_bytes(snap_bytes)?;
+                Some(snap_bytes.clone())
+            } else {
+                None
+            };
+
+            if clash_point.is_none() {
+                clash_point = vp_point;
+            }
+            if component_guids.is_empty() && !vp_guids.is_empty() {
+                component_guids.clone_from(&vp_guids);
+            }
+            if snapshot_png.is_none() && vp_snapshot.is_some() {
+                snapshot_png.clone_from(&vp_snapshot);
+            }
+
+            viewpoints.push(BcfViewpoint {
+                guid: vp_guid,
+                viewpoint_file,
+                snapshot_file,
+                clash_point: vp_point,
+                component_guids: vp_guids,
+                snapshot_png: vp_snapshot,
+            });
+        }
+    }
+
+    if snapshot_png.is_none() {
+        let default_snap_path = format!("{topic_dir}/snapshot.png");
+        if let Some(snap_bytes) = files.get(&default_snap_path) {
+            validate_png_bytes(snap_bytes)?;
+            snapshot_png = Some(snap_bytes.clone());
+        }
     }
 
     Ok(BcfTopic {
@@ -345,6 +638,8 @@ fn parse_markup_topic(
         clash_point,
         component_guids,
         comments,
+        snapshot_png,
+        viewpoints,
     })
 }
 
@@ -1021,6 +1316,97 @@ mod tests {
             stream_topics[0].component_guids,
             vec![clashes[0].guid_a.clone()]
         );
+        Ok(())
+    }
+
+    fn minimal_valid_png() -> Vec<u8> {
+        let mut png = Vec::from(super::PNG_MAGIC);
+        // Minimal IHDR chunk (13 bytes payload) + IEND chunk.
+        png.extend_from_slice(&13_u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&[0_u8; 13]);
+        png.extend_from_slice(&[0_u8; 4]); // placeholder CRC
+        png.extend_from_slice(&0_u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+        png
+    }
+
+    #[test]
+    fn bcf3_png_snapshot_roundtrip_and_magic_validation() -> Result<(), CoordinationError> {
+        let clashes = sample_clashes();
+        let png = minimal_valid_png();
+        let mut snapshots = std::collections::BTreeMap::new();
+        snapshots.insert(clashes[0].id.clone(), png.clone());
+
+        let zip_bytes = super::export_clashes_to_bcf3_zip_with_snapshots(
+            &clashes,
+            &snapshots,
+            "Snapshot Project",
+            "lead@aecr.dev",
+            "2026-12-07T03:45:00Z",
+        )?;
+
+        let topics = import_bcf3_zip(&zip_bytes)?;
+        assert_eq!(topics.len(), clashes.len());
+        let with_snap = topics
+            .iter()
+            .find(|t| t.snapshot_png.is_some())
+            .ok_or_else(|| {
+                CoordinationError::InvalidArchive("missing snapshot topic".to_owned())
+            })?;
+        assert_eq!(with_snap.snapshot_png.as_deref(), Some(png.as_slice()));
+        assert_eq!(with_snap.viewpoints.len(), 1);
+        assert_eq!(
+            with_snap.viewpoints[0].snapshot_file.as_deref(),
+            Some("snapshot.png")
+        );
+        assert_eq!(
+            with_snap.viewpoints[0].snapshot_png.as_deref(),
+            Some(png.as_slice())
+        );
+
+        // Round-trip through export_topics_to_bcf3_zip preserves snapshot bytes.
+        let re_zip = super::export_topics_to_bcf3_zip(&topics, "Snapshot Project")?;
+        let re_topics = import_bcf3_zip(&re_zip)?;
+        let re_snap = re_topics
+            .iter()
+            .find(|t| t.guid == with_snap.guid)
+            .ok_or_else(|| {
+                CoordinationError::InvalidArchive("missing re-exported topic".to_owned())
+            })?;
+        assert_eq!(re_snap.snapshot_png.as_deref(), Some(png.as_slice()));
+
+        // Reject non-PNG bytes during export.
+        let mut bad_snapshots = std::collections::BTreeMap::new();
+        bad_snapshots.insert(clashes[0].id.clone(), b"NOT_A_PNG_IMAGE".to_vec());
+        let err = super::export_clashes_to_bcf3_zip_with_snapshots(
+            &clashes,
+            &bad_snapshots,
+            "Snapshot Project",
+            "lead@aecr.dev",
+            "2026-12-07T03:45:00Z",
+        );
+        assert!(matches!(err, Err(CoordinationError::InvalidArchive(_))));
+
+        // Backward-compatible serde deserialization without snapshot_png / viewpoints.
+        let legacy_json = serde_json::json!({
+            "guid": "11111111-1111-4111-8111-111111111111",
+            "title": "Legacy Topic",
+            "description": "No snapshot field",
+            "status": "Active",
+            "priority": "Normal",
+            "assigned_to": null,
+            "creation_date": "2026-01-01T00:00:00Z",
+            "creation_author": "user",
+            "clash_point": null,
+            "component_guids": [],
+            "comments": []
+        });
+        let parsed: super::BcfTopic = serde_json::from_value(legacy_json)
+            .map_err(|e| CoordinationError::InvalidModel(e.to_string()))?;
+        assert!(parsed.snapshot_png.is_none());
+        assert!(parsed.viewpoints.is_empty());
         Ok(())
     }
 }

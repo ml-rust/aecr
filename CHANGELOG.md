@@ -7,6 +7,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `aecr-pig`: add deterministic `v1/v2 -> v3` `ElementSpec` schema migration with Merkle re-stamp audit (`migration::migrate_graph_schema`) and Tier 1 algebraic code checks (`algebraic::run_tier1_algebraic_code_check` for beam span-to-depth, column slenderness, concrete cover, and wall aspect ratio).
+- `aecr::coordination`: add BCF 3.0 PNG viewpoint snapshot embedding/extraction (`snapshot.png`, Deflate method 8 + CRC-32 + PNG magic check) and pure-Rust multi-format federation loaders (`.obj`, ASCII/binary `.stl`, `.gltf`/`.glb`, `.dxf`) with SHA-256 keyed `zerompk` `.aecr-cache` streaming (`federation`).
+
+### Changed
+
+- `workspace`: upgrade `cadr` from `0.3` to `0.5.1`.
+
 ## [0.13.0] - 2026-12-07
 
 ### Added
