@@ -78,6 +78,19 @@ pub enum SyncError {
         actual: ContentHash,
     },
 
+    /// Compressed or uncompressed frame size exceeds the negotiated or configured RAM budget.
+    #[error("frame payload size {requested} bytes exceeds RAM budget of {limit} bytes")]
+    BudgetExceeded {
+        /// Requested byte count exceeding the RAM or flow-control budget.
+        requested: u64,
+        /// Maximum permitted budget in bytes.
+        limit: u64,
+    },
+
+    /// Chunked frame header, compression, digest, or Merkle verification failed.
+    #[error("chunk integrity error: {0}")]
+    ChunkIntegrity(String),
+
     /// Underlying Parametric Intent Graph or Command Bus error.
     #[error("PIG error: {0}")]
     Pig(#[from] PigError),
@@ -148,6 +161,16 @@ mod tests {
             actual: ContentHash::from_bytes([1_u8; 32]),
         };
         assert!(mismatch.to_string().contains("mismatch"));
+
+        let budget = SyncError::BudgetExceeded {
+            requested: 512,
+            limit: 256,
+        };
+        assert!(budget.to_string().contains("512"));
+        assert!(budget.to_string().contains("256"));
+
+        let chunk_err = SyncError::ChunkIntegrity("bad merkle root".to_owned());
+        assert!(chunk_err.to_string().contains("bad merkle root"));
 
         let pig_err = SyncError::from(PigError::NodeNotFound(NodeId(9)));
         assert!(matches!(pig_err, SyncError::Pig(_)));

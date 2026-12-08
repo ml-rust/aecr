@@ -190,6 +190,9 @@ version = "0.18.0"
 dependencies = [
  "aecr-pig",
  "axum",
+ "blake3",
+ "bytes",
+ "flate2",
  "futures-util",
  "http-body-util",
  "hyper",

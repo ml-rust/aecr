@@ -5,11 +5,12 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, RwLock as StdRwLock};
 
-use aecr_pig::{CommandBus, ContentHash, NodeId, PigGraph, PigSnapshot};
+use aecr_pig::{ActorId, CommandBus, ContentHash, NodeId, PigGraph, PigSnapshot};
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{FromRequestParts, Path as AxumPath, Query, State};
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path as AxumPath, Query, State};
 use axum::http::request::Parts;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -17,19 +18,21 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{RwLock, broadcast};
 
-use crate::delta::{apply_delta, collect_affected_nodes, export_delta};
+use crate::chunk::{CHUNK_MAX_BYTES, ChunkedFrameAssembler, DEFAULT_RAM_BUDGET_BYTES, DeltaChunk};
+use crate::delta::{DeltaEnvelope, apply_delta, collect_affected_nodes, export_delta};
 use crate::error::SyncError;
 use crate::gate::{archive_container, promote_to_published, promote_to_shared};
 use crate::iso19650::{
     CdeState, ContainerId, ContainerMetadata, SuitabilityCode, TransitionRecord,
 };
 pub use crate::protocol::{
-    AcquireWorksetRequest, AcquireWorksetResponse, CreateProjectRequest, CreateRoomRequest,
-    ForceRelinquishRequest, ForceRelinquishResponse, GrantBorrowRequest, GrantBorrowResponse,
-    HealthResponse, ListProjectsResponse, ProjectSummary, PromoteContainerRequest,
-    PromoteContainerResponse, PushDeltaRequest, PushDeltaResponse, ReleaseWorksetRequest,
-    ReleaseWorksetResponse, RequestBorrowResponse, RoomStateResponse, ServerHealthResponse,
-    SyncEvent,
+    AcquireWorksetRequest, AcquireWorksetResponse, CommitChunkedPushRequest, CreateProjectRequest,
+    CreateRoomRequest, FlowControlWindow, ForceRelinquishRequest, ForceRelinquishResponse,
+    GrantBorrowRequest, GrantBorrowResponse, HealthResponse, InitChunkedPushRequest,
+    InitChunkedPushResponse, ListProjectsResponse, ProjectSummary, PromoteContainerRequest,
+    PromoteContainerResponse, PushChunkResponse, PushDeltaRequest, PushDeltaResponse,
+    ReleaseWorksetRequest, ReleaseWorksetResponse, RequestBorrowResponse, RoomStateResponse,
+    ServerHealthResponse, SyncClientMessage, SyncEvent,
 };
 pub use crate::room::SyncRoomState;
 #[cfg(feature = "store")]
@@ -37,6 +40,13 @@ use crate::store::SyncServerStore;
 use crate::workset::{BorrowRequest, WorksetRegistry};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
+const CHUNKED_BODY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug)]
+struct InFlightFrame {
+    actor: ActorId,
+    assembler: ChunkedFrameAssembler,
+}
 
 #[cfg(feature = "store")]
 #[derive(Debug, Clone)]
@@ -50,6 +60,8 @@ struct RoomPersistence {
 pub struct SyncServerState {
     room: Arc<RwLock<SyncRoomState>>,
     events: broadcast::Sender<SyncEvent>,
+    in_flight_frames: Arc<RwLock<BTreeMap<[u8; 16], InFlightFrame>>>,
+    max_ram_budget_bytes: u64,
     #[cfg(feature = "store")]
     persistence: Option<RoomPersistence>,
 }
@@ -66,6 +78,8 @@ impl SyncServerState {
         Self {
             room: Arc::new(RwLock::new(room)),
             events,
+            in_flight_frames: Arc::new(RwLock::new(BTreeMap::new())),
+            max_ram_budget_bytes: DEFAULT_RAM_BUDGET_BYTES,
             #[cfg(feature = "store")]
             persistence: None,
         }
@@ -81,8 +95,23 @@ impl SyncServerState {
         Self {
             room: Arc::new(RwLock::new(room)),
             events,
+            in_flight_frames: Arc::new(RwLock::new(BTreeMap::new())),
+            max_ram_budget_bytes: DEFAULT_RAM_BUDGET_BYTES,
             persistence: Some(RoomPersistence { project_id, store }),
         }
+    }
+
+    /// Overrides the per-frame RAM budget ceiling enforced for chunked uploads in this room.
+    #[inline]
+    pub const fn with_max_ram_budget(mut self, max_ram_budget_bytes: u64) -> Self {
+        self.max_ram_budget_bytes = max_ram_budget_bytes;
+        self
+    }
+
+    /// Returns the per-frame RAM budget ceiling enforced by this room.
+    #[inline]
+    pub const fn max_ram_budget_bytes(&self) -> u64 {
+        self.max_ram_budget_bytes
     }
 
     /// Returns the shared synchronized room handle.
@@ -292,6 +321,18 @@ impl FromRequestParts<SyncServer> for ResolvedRoom {
     }
 }
 
+fn chunked_push_routes<S>() -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+    ResolvedRoom: FromRequestParts<S>,
+{
+    Router::new()
+        .route("/delta/push/init", post(room_push_chunked_init_ep))
+        .route("/delta/push/chunk", post(room_push_chunked_chunk_ep))
+        .route("/delta/push/commit", post(room_push_chunked_commit_ep))
+        .layer(DefaultBodyLimit::max(CHUNKED_BODY_LIMIT_BYTES))
+}
+
 fn room_routes<S>() -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -308,6 +349,7 @@ where
         .route("/containers/promote", post(room_promote_ep))
         .route("/delta", get(room_get_delta_ep))
         .route("/delta/push", post(room_push_delta_ep))
+        .merge(chunked_push_routes::<S>())
         .route("/ws", get(room_ws_ep))
 }
 
@@ -863,11 +905,187 @@ async fn room_push_delta_ep(
     ResolvedRoom(state): ResolvedRoom,
     Json(req): Json<PushDeltaRequest>,
 ) -> Response {
+    apply_room_delta(&state, req.actor, &req.envelope).await
+}
+
+async fn room_push_chunked_init_ep(
+    ResolvedRoom(state): ResolvedRoom,
+    Json(req): Json<InitChunkedPushRequest>,
+) -> Response {
     if req.actor.as_str().trim().is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "actor must not be empty");
     }
 
-    let touched_nodes: Vec<NodeId> = collect_affected_nodes(&req.envelope.records)
+    {
+        let room = state.room.read().await;
+        if room.metadata.is_immutable() {
+            return sync_error_response(SyncError::ContainerLocked(room.metadata.state));
+        }
+    }
+
+    let accepted_ram_budget_bytes = req
+        .max_ram_budget_bytes
+        .map_or(state.max_ram_budget_bytes, |requested| {
+            requested.min(state.max_ram_budget_bytes)
+        });
+
+    let frame_id = req.header.frame_id;
+    let assembler = match ChunkedFrameAssembler::new(req.header, accepted_ram_budget_bytes) {
+        Ok(assembler) => assembler,
+        Err(err) => return sync_error_response(err),
+    };
+
+    {
+        let mut frames = state.in_flight_frames.write().await;
+        if frames.contains_key(&frame_id) {
+            return sync_error_response(SyncError::ChunkIntegrity(
+                "frame_id already in flight".to_owned(),
+            ));
+        }
+        frames.insert(
+            frame_id,
+            InFlightFrame {
+                actor: req.actor,
+                assembler,
+            },
+        );
+    }
+
+    (
+        StatusCode::OK,
+        Json(InitChunkedPushResponse {
+            frame_id,
+            accepted_ram_budget_bytes,
+            max_chunk_bytes: u32::try_from(CHUNK_MAX_BYTES).unwrap_or(u32::MAX),
+        }),
+    )
+        .into_response()
+}
+
+async fn room_push_chunked_chunk_ep(
+    ResolvedRoom(state): ResolvedRoom,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let is_binary = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|val| val.to_str().ok())
+        .is_some_and(|ct| {
+            ct.trim()
+                .to_ascii_lowercase()
+                .starts_with("application/octet-stream")
+        });
+
+    let chunk = if is_binary {
+        match DeltaChunk::from_wire_bytes(body) {
+            Ok(chunk) => chunk,
+            Err(err) => return sync_error_response(err),
+        }
+    } else {
+        match serde_json::from_slice::<DeltaChunk>(&body) {
+            Ok(chunk) => chunk,
+            Err(err) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid chunk JSON payload: {err}"),
+                );
+            }
+        }
+    };
+
+    let frame_id = chunk.frame_id;
+    let seq = chunk.seq;
+    let (received_chunks, remaining_chunks) = {
+        let mut frames = state.in_flight_frames.write().await;
+        let Some(in_flight) = frames.get_mut(&frame_id) else {
+            return sync_error_response(SyncError::ChunkIntegrity(
+                "unknown or uncommitted frame_id".to_owned(),
+            ));
+        };
+        if let Err(err) = in_flight.assembler.push_chunk(chunk) {
+            return sync_error_response(err);
+        }
+        let received = in_flight.assembler.received_chunks();
+        let remaining = in_flight
+            .assembler
+            .header()
+            .chunk_count
+            .saturating_sub(received);
+        (received, remaining)
+    };
+
+    (
+        StatusCode::OK,
+        Json(PushChunkResponse {
+            frame_id,
+            seq,
+            received_chunks,
+            remaining_chunks,
+        }),
+    )
+        .into_response()
+}
+
+async fn room_push_chunked_commit_ep(
+    ResolvedRoom(state): ResolvedRoom,
+    Json(req): Json<CommitChunkedPushRequest>,
+) -> Response {
+    let in_flight = {
+        let mut frames = state.in_flight_frames.write().await;
+        let Some(existing) = frames.get(&req.frame_id) else {
+            return sync_error_response(SyncError::ChunkIntegrity(
+                "unknown or uncommitted frame_id".to_owned(),
+            ));
+        };
+        if let Some(ref actor) = req.actor
+            && *actor != existing.actor
+        {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "commit actor does not match chunked init actor",
+            );
+        }
+        if !existing.assembler.is_complete() {
+            return sync_error_response(SyncError::ChunkIntegrity(format!(
+                "incomplete chunked frame: received {} of {} chunks",
+                existing.assembler.received_chunks(),
+                existing.assembler.header().chunk_count
+            )));
+        }
+        let Some(removed) = frames.remove(&req.frame_id) else {
+            return sync_error_response(SyncError::ChunkIntegrity(
+                "unknown or uncommitted frame_id".to_owned(),
+            ));
+        };
+        removed
+    };
+
+    let raw_bytes = match in_flight.assembler.finish() {
+        Ok(bytes) => bytes,
+        Err(err) => return sync_error_response(err),
+    };
+    let envelope: DeltaEnvelope = match serde_json::from_slice(&raw_bytes) {
+        Ok(envelope) => envelope,
+        Err(err) => {
+            return sync_error_response(SyncError::ChunkIntegrity(format!(
+                "invalid reassembled delta envelope JSON: {err}"
+            )));
+        }
+    };
+
+    apply_room_delta(&state, in_flight.actor, &envelope).await
+}
+
+async fn apply_room_delta(
+    state: &SyncServerState,
+    actor: ActorId,
+    envelope: &DeltaEnvelope,
+) -> Response {
+    if actor.as_str().trim().is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "actor must not be empty");
+    }
+
+    let touched_nodes: Vec<NodeId> = collect_affected_nodes(&envelope.records)
         .into_iter()
         .collect();
 
@@ -876,12 +1094,12 @@ async fn room_push_delta_ep(
         if room.metadata.is_immutable() {
             return sync_error_response(SyncError::ContainerLocked(room.metadata.state));
         }
-        if let Err(err) = room.worksets.check_editable(&touched_nodes, &req.actor) {
+        if let Err(err) = room.worksets.check_editable(&touched_nodes, &actor) {
             return sync_error_response(err);
         }
         if state.has_persistence() {
             let mut next_bus = room.bus.clone();
-            let outcome = match apply_delta(&mut next_bus, &req.envelope) {
+            let outcome = match apply_delta(&mut next_bus, envelope) {
                 Ok(outcome) => outcome,
                 Err(err) => return sync_error_response(err),
             };
@@ -897,7 +1115,7 @@ async fn room_push_delta_ep(
             room.metadata = next_meta;
             (outcome, revision, root_hash.to_hex())
         } else {
-            let outcome = match apply_delta(&mut room.bus, &req.envelope) {
+            let outcome = match apply_delta(&mut room.bus, envelope) {
                 Ok(outcome) => outcome,
                 Err(err) => return sync_error_response(err),
             };
@@ -910,7 +1128,7 @@ async fn room_push_delta_ep(
     };
 
     let _ = state.events.send(SyncEvent::DeltaApplied {
-        actor: req.actor,
+        actor,
         revision,
         root_hash: root_hash_hex.clone(),
         outcome: outcome.clone(),
@@ -938,17 +1156,21 @@ async fn room_ws_ep(ResolvedRoom(state): ResolvedRoom, ws: WebSocketUpgrade) -> 
         };
         (rx, welcome)
     };
-    ws.on_upgrade(move |socket| handle_ws(socket, rx, welcome))
+    let max_ram_budget_bytes = state.max_ram_budget_bytes;
+    ws.on_upgrade(move |socket| handle_ws(socket, rx, welcome, max_ram_budget_bytes))
 }
 
 async fn handle_ws(
     mut socket: WebSocket,
     mut rx: broadcast::Receiver<SyncEvent>,
     welcome: SyncEvent,
+    max_ram_budget_bytes: u64,
 ) {
     if !send_ws_event(&mut socket, &welcome).await {
         return;
     }
+
+    let mut flow_window: Option<FlowControlWindow> = None;
 
     loop {
         tokio::select! {
@@ -966,9 +1188,67 @@ async fn handle_ws(
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(Message::Text(text))) => {
+                        if !handle_ws_client_bytes(
+                            text.as_bytes(),
+                            &mut socket,
+                            &mut flow_window,
+                            max_ram_budget_bytes,
+                        ).await {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Binary(bin))) => {
+                        if !handle_ws_client_bytes(
+                            &bin,
+                            &mut socket,
+                            &mut flow_window,
+                            max_ram_budget_bytes,
+                        ).await {
+                            break;
+                        }
+                    }
                     Some(Ok(_)) => {}
                 }
             }
+        }
+    }
+}
+
+async fn handle_ws_client_bytes(
+    raw: &[u8],
+    socket: &mut WebSocket,
+    flow_window: &mut Option<FlowControlWindow>,
+    max_ram_budget_bytes: u64,
+) -> bool {
+    let Ok(msg) = serde_json::from_slice::<SyncClientMessage>(raw) else {
+        return true;
+    };
+    match msg {
+        SyncClientMessage::Hello {
+            max_ram_budget_bytes: requested_budget,
+            window_bytes: requested_window,
+        } => {
+            let accepted_ram_budget_bytes = requested_budget.min(max_ram_budget_bytes);
+            let max_window = u32::try_from(accepted_ram_budget_bytes).unwrap_or(u32::MAX);
+            let accepted_window = requested_window.min(max_window);
+            *flow_window = Some(FlowControlWindow::new(accepted_window));
+            let negotiated = SyncEvent::Negotiated {
+                accepted_ram_budget_bytes,
+                max_chunk_bytes: u32::try_from(CHUNK_MAX_BYTES).unwrap_or(u32::MAX),
+                window_bytes: accepted_window,
+            };
+            send_ws_event(socket, &negotiated).await
+        }
+        SyncClientMessage::ChunkAck {
+            frame_id: _,
+            seq: _,
+            credit_bytes,
+        } => {
+            if let Some(window) = flow_window.as_mut() {
+                window.on_ack(credit_bytes);
+            }
+            true
         }
     }
 }
@@ -997,7 +1277,10 @@ fn sync_error_response(err: SyncError) -> Response {
         SyncError::UnknownBaseHash(_)
         | SyncError::BorrowRequestNotFound { .. }
         | SyncError::RoomNotFound(_) => StatusCode::NOT_FOUND,
-        SyncError::HashMismatch { .. } | SyncError::Pig(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        SyncError::HashMismatch { .. } | SyncError::ChunkIntegrity(_) | SyncError::Pig(_) => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
+        SyncError::BudgetExceeded { .. } => StatusCode::PAYLOAD_TOO_LARGE,
         SyncError::InvalidContainerId(_)
         | SyncError::InvalidTransition { .. }
         | SyncError::PromotionBlocked(_)

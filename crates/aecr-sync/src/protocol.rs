@@ -5,11 +5,97 @@ use std::collections::BTreeMap;
 use aecr_pig::{ActorId, NodeId, PigSnapshot, RevisionId, VerificationPipeline};
 use serde::{Deserialize, Serialize};
 
+use crate::chunk::DeltaFrameHeader;
 use crate::delta::{DeltaEnvelope, SyncApplyOutcome};
+use crate::error::SyncError;
 use crate::iso19650::{
     CdeState, ContainerId, ContainerMetadata, SuitabilityCode, TransitionRecord,
 };
 use crate::workset::{BorrowLease, BorrowRequest};
+
+/// Client-to-server WebSocket control message for RAM-budget negotiation and windowed flow control.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SyncClientMessage {
+    /// Handshake message proposing client per-frame RAM budget and flow-control window parameters.
+    Hello {
+        /// Maximum per-frame RAM budget in bytes proposed by the client.
+        max_ram_budget_bytes: u64,
+        /// Flow-control send/receive window size in bytes.
+        window_bytes: u32,
+    },
+    /// Per-chunk acknowledgment returning flow-control byte credits to the sender.
+    ChunkAck {
+        /// Parent frame identifier of the acknowledged chunk.
+        frame_id: [u8; 16],
+        /// Sequence index of the acknowledged chunk.
+        seq: u32,
+        /// Number of in-flight payload bytes freed by this acknowledgment.
+        credit_bytes: u32,
+    },
+}
+
+/// Sliding byte-credit flow-control window enforcing `in_flight_bytes <= window_bytes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowControlWindow {
+    window_bytes: u32,
+    in_flight_bytes: u32,
+}
+
+impl FlowControlWindow {
+    /// Creates a new [`FlowControlWindow`] with `window_bytes` capacity and zero bytes in flight.
+    #[inline]
+    pub const fn new(window_bytes: u32) -> Self {
+        Self {
+            window_bytes,
+            in_flight_bytes: 0,
+        }
+    }
+
+    /// Returns the configured maximum in-flight byte capacity of this window.
+    #[inline]
+    pub const fn window_bytes(&self) -> u32 {
+        self.window_bytes
+    }
+
+    /// Returns the current unacknowledged byte count tracked in flight.
+    #[inline]
+    pub const fn in_flight_bytes(&self) -> u32 {
+        self.in_flight_bytes
+    }
+
+    /// Returns remaining byte capacity available before hitting `window_bytes`.
+    #[inline]
+    pub const fn available_bytes(&self) -> u32 {
+        self.window_bytes.saturating_sub(self.in_flight_bytes)
+    }
+
+    /// Returns `true` when sending `bytes` keeps `in_flight_bytes <= window_bytes`.
+    #[inline]
+    pub const fn can_send(&self, bytes: u32) -> bool {
+        matches!(
+            self.in_flight_bytes.checked_add(bytes),
+            Some(next) if next <= self.window_bytes
+        )
+    }
+
+    /// Reserves `bytes` in the flow-control window, failing with [`SyncError::BudgetExceeded`]
+    /// if `in_flight_bytes + bytes > window_bytes`.
+    pub fn on_send(&mut self, bytes: u32) -> Result<(), SyncError> {
+        let requested = u64::from(self.in_flight_bytes) + u64::from(bytes);
+        let limit = u64::from(self.window_bytes);
+        if requested > limit {
+            return Err(SyncError::BudgetExceeded { requested, limit });
+        }
+        self.in_flight_bytes = self.in_flight_bytes.saturating_add(bytes);
+        Ok(())
+    }
+
+    /// Credits `credit_bytes` acknowledged by the receiver, saturating at zero in flight.
+    pub fn on_ack(&mut self, credit_bytes: u32) {
+        self.in_flight_bytes = self.in_flight_bytes.saturating_sub(credit_bytes);
+    }
+}
 
 /// Live WebSocket synchronization event streamed from the server to connected clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +109,15 @@ pub enum SyncEvent {
         root_hash: String,
         /// Current ISO 19650 container lifecycle state.
         cde_state: CdeState,
+    },
+    /// Server handshake acknowledgment emitted in response to [`SyncClientMessage::Hello`].
+    Negotiated {
+        /// Accepted per-frame RAM budget in bytes enforced for this session.
+        accepted_ram_budget_bytes: u64,
+        /// Maximum permitted single-chunk payload size in bytes.
+        max_chunk_bytes: u32,
+        /// Accepted flow-control window size in bytes.
+        window_bytes: u32,
     },
     /// Broadcast emitted when an actor acquires exclusive borrow leases on one or more nodes.
     WorksetAcquired {
@@ -99,7 +194,7 @@ pub enum SyncEvent {
     },
 }
 
-/// Server-level health response returned by `GET /health` on [`crate::server::SyncServer`].
+/// Server-level health response returned by `GET /health` on `SyncServer`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerHealthResponse {
     /// Health status string (`"ok"`).
@@ -324,4 +419,133 @@ pub struct PushDeltaResponse {
     pub revision: RevisionId,
     /// Server PIG Merkle root hash encoded as 64-character lowercase hex.
     pub root_hash: String,
+}
+
+/// Request payload for `POST /delta/push/init` and `POST /v1/projects/{id}/delta/push/init`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitChunkedPushRequest {
+    /// Actor pushing the chunked delta frame.
+    pub actor: ActorId,
+    /// Chunked frame header describing total sizes, digests, and chunk count.
+    pub header: DeltaFrameHeader,
+    /// Optional per-frame RAM budget override clamped to the server ceiling.
+    #[serde(default)]
+    pub max_ram_budget_bytes: Option<u64>,
+}
+
+/// Response returned by `POST /delta/push/init` and `POST /v1/projects/{id}/delta/push/init`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitChunkedPushResponse {
+    /// Frame identifier registered for incoming chunks.
+    pub frame_id: [u8; 16],
+    /// Accepted per-frame RAM budget in bytes.
+    pub accepted_ram_budget_bytes: u64,
+    /// Maximum single-chunk payload size in bytes.
+    pub max_chunk_bytes: u32,
+}
+
+/// Response returned by `POST /delta/push/chunk` and `POST /v1/projects/{id}/delta/push/chunk`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushChunkResponse {
+    /// Frame identifier that accepted the chunk.
+    pub frame_id: [u8; 16],
+    /// Sequence index of the accepted chunk.
+    pub seq: u32,
+    /// Number of verified chunks stored so far for this frame.
+    pub received_chunks: u32,
+    /// Number of chunks still outstanding before commit.
+    pub remaining_chunks: u32,
+}
+
+/// Request payload for `POST /delta/push/commit` and `POST /v1/projects/{id}/delta/push/commit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitChunkedPushRequest {
+    /// Frame identifier to verify, reassemble, and commit onto the room Command Bus.
+    pub frame_id: [u8; 16],
+    /// Optional actor asserting ownership of the initiated chunked transfer.
+    #[serde(default)]
+    pub actor: Option<ActorId>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FlowControlWindow, SyncClientMessage, SyncEvent};
+    use crate::error::SyncError;
+
+    #[test]
+    fn flow_control_window_enforces_backpressure_and_credit_release() -> Result<(), SyncError> {
+        let mut window = FlowControlWindow::new(1024);
+        assert_eq!(window.window_bytes(), 1024);
+        assert_eq!(window.in_flight_bytes(), 0);
+        assert_eq!(window.available_bytes(), 1024);
+        assert!(window.can_send(1024));
+        assert!(!window.can_send(1025));
+
+        window.on_send(600)?;
+        assert_eq!(window.in_flight_bytes(), 600);
+        assert_eq!(window.available_bytes(), 424);
+        assert!(window.can_send(424));
+        assert!(!window.can_send(425));
+
+        // Attempting to exceed window returns BudgetExceeded without mutating in_flight_bytes.
+        assert!(matches!(
+            window.on_send(425),
+            Err(SyncError::BudgetExceeded {
+                requested: 1025,
+                limit: 1024,
+            })
+        ));
+        assert_eq!(window.in_flight_bytes(), 600);
+
+        // Overflowing u32 sum is safely rejected.
+        assert!(!window.can_send(u32::MAX));
+        assert!(matches!(
+            window.on_send(u32::MAX),
+            Err(SyncError::BudgetExceeded { .. })
+        ));
+
+        window.on_send(424)?;
+        assert_eq!(window.in_flight_bytes(), 1024);
+        assert_eq!(window.available_bytes(), 0);
+        assert!(!window.can_send(1));
+
+        // Partial ACK frees exact credit_bytes; excess ACK saturates cleanly at zero.
+        window.on_ack(300);
+        assert_eq!(window.in_flight_bytes(), 724);
+        assert!(window.can_send(300));
+        window.on_ack(10_000);
+        assert_eq!(window.in_flight_bytes(), 0);
+        assert_eq!(window.available_bytes(), 1024);
+        Ok(())
+    }
+
+    #[test]
+    fn client_message_and_negotiated_event_serde_roundtrip() -> Result<(), serde_json::Error> {
+        let hello = SyncClientMessage::Hello {
+            max_ram_budget_bytes: 64 * 1024 * 1024,
+            window_bytes: 8 * 1024 * 1024,
+        };
+        let hello_json = serde_json::to_string(&hello)?;
+        assert_eq!(
+            serde_json::from_str::<SyncClientMessage>(&hello_json)?,
+            hello
+        );
+
+        let ack = SyncClientMessage::ChunkAck {
+            frame_id: [7_u8; 16],
+            seq: 3,
+            credit_bytes: 1024 * 1024,
+        };
+        let ack_json = serde_json::to_string(&ack)?;
+        assert_eq!(serde_json::from_str::<SyncClientMessage>(&ack_json)?, ack);
+
+        let neg = SyncEvent::Negotiated {
+            accepted_ram_budget_bytes: 64 * 1024 * 1024,
+            max_chunk_bytes: 4 * 1024 * 1024,
+            window_bytes: 8 * 1024 * 1024,
+        };
+        let neg_json = serde_json::to_string(&neg)?;
+        assert_eq!(serde_json::from_str::<SyncEvent>(&neg_json)?, neg);
+        Ok(())
+    }
 }
