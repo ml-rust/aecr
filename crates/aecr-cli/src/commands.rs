@@ -17,7 +17,7 @@ use aecr_ai::{McpContext, McpRouter, SpatialDiffSession, parse_tool_call_json};
 use aecr_axp::{
     AuditSeverity, BimSessionEngine, BimWorld, PlanRenderOptions, StillRenderOptions,
     is_loopback_host, render_plan_png, render_plan_svg, render_still_png, render_still_svg,
-    run_full_model_audit, serve_loopback_until_shutdown,
+    run_full_model_audit, serve_loopback_until_shutdown_filtered,
 };
 use aecr_codes::{
     BuildingComplianceInput, CodeError, ComplianceEngine, JurisdictionId, Severity,
@@ -418,9 +418,35 @@ pub fn cmd_boq(
     baseline_path: Option<&Path>,
     out_path: Option<&Path>,
 ) -> Result<CommandOutput, CliError> {
+    cmd_boq_scoped(
+        input_path,
+        region,
+        rate_pack,
+        format,
+        baseline_path,
+        out_path,
+        None,
+    )
+}
+
+pub(crate) fn cmd_boq_scoped(
+    input_path: &Path,
+    region: Option<RegionCode>,
+    rate_pack: Option<&str>,
+    format: BoqFormat,
+    baseline_path: Option<&Path>,
+    out_path: Option<&Path>,
+    scope_root: Option<&Path>,
+) -> Result<CommandOutput, CliError> {
     let raw = std::fs::read_to_string(input_path)?;
-    let (document, rate_book) =
-        compile_boq_from_raw(input_path, &raw, region.as_ref(), rate_pack, None)?;
+    let (document, rate_book) = compile_boq_from_raw(
+        input_path,
+        &raw,
+        region.as_ref(),
+        rate_pack,
+        None,
+        scope_root,
+    )?;
 
     if format == BoqFormat::Xlsx {
         if baseline_path.is_some() {
@@ -448,7 +474,13 @@ pub fn cmd_boq(
 
     let format_csv = format == BoqFormat::Csv;
     let payload = if let Some(base_path) = baseline_path {
-        let baseline_doc = load_baseline_boq(base_path, &rate_book, region.as_ref(), rate_pack)?;
+        let baseline_doc = load_baseline_boq(
+            base_path,
+            &rate_book,
+            region.as_ref(),
+            rate_pack,
+            scope_root,
+        )?;
         if baseline_doc.currency != document.currency {
             return Err(CliError::Cost(CostError::InvalidRatePack {
                 reason: format!(
@@ -610,6 +642,14 @@ pub fn cmd_bbs(
 
 /// Exports an ISO 19005-2 PDF/A-2b engineering calculation dossier from an `.aecr` project.
 pub fn cmd_dossier(project_path: &Path, out_path: &Path) -> Result<CommandOutput, CliError> {
+    cmd_dossier_scoped(project_path, out_path, None)
+}
+
+pub(crate) fn cmd_dossier_scoped(
+    project_path: &Path,
+    out_path: &Path,
+    scope_root: Option<&Path>,
+) -> Result<CommandOutput, CliError> {
     let project = ProjectFile::load(project_path)?;
     let header = DossierHeader {
         project_name: project.name.clone(),
@@ -662,7 +702,9 @@ pub fn cmd_dossier(project_path: &Path, out_path: &Path) -> Result<CommandOutput
         });
     }
 
-    let boq_total_label = load_rate_book(&project.rate_pack).ok().and_then(|book| {
+    let resolved_pack =
+        resolve_pack_spec_scoped(&project.rate_pack, RateBook::builtin_pack_ids(), scope_root)?;
+    let boq_total_label = load_rate_book(&resolved_pack).ok().and_then(|book| {
         let elements = extract_box_elements(project.snapshot.nodes.values(), &book).ok()?;
         let compiler = BoqCompiler::new(book, project.region.clone());
         let doc = compiler.compile(&project.name, &elements).ok()?;
@@ -813,6 +855,7 @@ fn compile_boq_from_raw(
     region_override: Option<&RegionCode>,
     rate_pack_override: Option<&str>,
     fallback_book: Option<&RateBook>,
+    scope_root: Option<&Path>,
 ) -> Result<(BoqDocument, RateBook), CliError> {
     let trimmed = raw.trim_start();
     if trimmed.starts_with('[') {
@@ -827,9 +870,9 @@ fn compile_boq_from_raw(
             .cloned()
             .unwrap_or_else(RegionCode::default_region);
         let rate_book = match (rate_pack_override, fallback_book) {
-            (Some(spec), _) => load_rate_book(spec)?,
+            (Some(spec), _) => load_rate_book_scoped(spec, scope_root)?,
             (None, Some(book)) => book.clone(),
-            (None, None) => load_rate_book(DEFAULT_RATE_PACK)?,
+            (None, None) => load_rate_book_scoped(DEFAULT_RATE_PACK, scope_root)?,
         };
         let compiler = BoqCompiler::new(rate_book.clone(), target_region);
         let document = compiler.compile(&fallback_name, &elements)?;
@@ -839,8 +882,8 @@ fn compile_boq_from_raw(
     let project = ProjectFile::from_json_str(raw)?;
     let target_region = region_override.cloned().unwrap_or(project.region);
     let rate_book = match rate_pack_override {
-        Some(spec) => load_rate_book(spec)?,
-        None => load_rate_book(&project.rate_pack)?,
+        Some(spec) => load_rate_book_scoped(spec, scope_root)?,
+        None => load_rate_book_scoped(&project.rate_pack, scope_root)?,
     };
     let elements = extract_box_elements(project.snapshot.nodes.values(), &rate_book)?;
     let compiler = BoqCompiler::new(rate_book.clone(), target_region);
@@ -853,6 +896,7 @@ fn load_baseline_boq(
     primary_book: &RateBook,
     region_override: Option<&RegionCode>,
     rate_pack_override: Option<&str>,
+    scope_root: Option<&Path>,
 ) -> Result<BoqDocument, CliError> {
     let raw = std::fs::read_to_string(path)?;
     if let Ok(doc) = serde_json::from_str::<BoqDocument>(&raw) {
@@ -864,6 +908,7 @@ fn load_baseline_boq(
         region_override,
         rate_pack_override,
         Some(primary_book),
+        scope_root,
     )?;
     Ok(doc)
 }
@@ -1784,22 +1829,25 @@ pub(crate) fn resolve_pack_spec_scoped(
     let Some(root) = scope_root else {
         return Ok(trimmed.to_owned());
     };
-    let looks_like_path = trimmed.ends_with(".json")
-        || trimmed.starts_with('.')
-        || trimmed.starts_with('/')
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || root.join(trimmed).exists();
-    if looks_like_path {
-        let resolved = resolve_scoped_path(root, Path::new(trimmed))?;
-        return Ok(resolved.to_string_lossy().into_owned());
-    }
-    Ok(trimmed.to_owned())
+    let resolved = resolve_scoped_path(root, Path::new(trimmed))?;
+    Ok(resolved.to_string_lossy().into_owned())
 }
 
-fn load_rate_book_scoped(spec: &str, scope_root: Option<&Path>) -> Result<RateBook, CliError> {
+pub(crate) fn load_rate_book_scoped(
+    spec: &str,
+    scope_root: Option<&Path>,
+) -> Result<RateBook, CliError> {
     let resolved = resolve_pack_spec_scoped(spec, RateBook::builtin_pack_ids(), scope_root)?;
     load_rate_book(&resolved)
+}
+
+#[allow(dead_code)]
+pub(crate) fn load_rule_pack_scoped(
+    spec: &str,
+    scope_root: Option<&Path>,
+) -> Result<StatutoryRulePack, CliError> {
+    let resolved = resolve_pack_spec_scoped(spec, StatutoryRulePack::builtin_ids(), scope_root)?;
+    load_rule_pack(&resolved)
 }
 
 fn load_engine_for_cli(
@@ -2026,6 +2074,17 @@ pub fn cmd_serve(
     axp: bool,
     mcp: bool,
 ) -> Result<CommandOutput, CliError> {
+    cmd_serve_scoped(project_path, workspace_root, bind_addr, axp, mcp, false)
+}
+
+pub(crate) fn cmd_serve_scoped(
+    project_path: Option<&Path>,
+    workspace_root: Option<&Path>,
+    bind_addr: &str,
+    axp: bool,
+    mcp: bool,
+    read_only: bool,
+) -> Result<CommandOutput, CliError> {
     if !is_loopback_host(bind_addr) {
         return Err(CliError::Usage(format!(
             "refusing non-loopback --bind address '{bind_addr}' (expected 127.0.0.1, localhost, or [::1])"
@@ -2058,10 +2117,11 @@ pub fn cmd_serve(
         _ => "AXP+MCP",
     };
 
-    rt.block_on(serve_loopback_until_shutdown(
+    rt.block_on(serve_loopback_until_shutdown_filtered(
         engine,
         &resolved_root,
         bind_addr,
+        read_only,
         |info| {
             use std::io::Write as _;
             let mut stdout = std::io::stdout().lock();
