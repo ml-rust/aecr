@@ -16,9 +16,11 @@ use aecr_sync::{ContainerId, SyncError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::cli::PermissionSet;
 use crate::commands::{
-    CommandOutput, ExitCode, current_utc_ns, extract_box_elements, load_rate_book, load_rule_pack,
-    pipeline_from_project,
+    CommandOutput, ExitCode, canonicalize_workspace_root, current_utc_ns, extract_box_elements,
+    load_rate_book, load_rate_book_scoped, load_rule_pack, pipeline_from_project,
+    resolve_pack_spec_scoped, resolve_scoped_path,
 };
 use crate::error::CliError;
 use crate::project::{DEFAULT_RATE_PACK, ProjectFile};
@@ -30,6 +32,7 @@ const JSONRPC_INVALID_REQUEST: i64 = -32600;
 const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
 const JSONRPC_INVALID_PARAMS: i64 = -32602;
 const JSONRPC_INTERNAL_ERROR: i64 = -32603;
+const JSONRPC_PERMISSION_DENIED: i64 = -32001;
 
 /// Mutable server state shared across MCP JSON-RPC 2.0 requests in a stdio session.
 #[derive(Debug, Clone)]
@@ -42,6 +45,8 @@ pub struct McpServerState {
     session: SpatialDiffSession,
     actor: String,
     auto_commit: bool,
+    scope_root: Option<PathBuf>,
+    allow: PermissionSet,
 }
 
 impl McpServerState {
@@ -51,18 +56,56 @@ impl McpServerState {
         actor: impl Into<String>,
         auto_commit: bool,
     ) -> Result<Self, CliError> {
+        Self::load_or_default_scoped(
+            project_path,
+            actor,
+            auto_commit,
+            None,
+            PermissionSet::default(),
+        )
+    }
+
+    /// Loads an `.aecr` project with explicit workspace `--root` confinement and `--allow`
+    /// permission enforcement.
+    pub fn load_or_default_scoped(
+        project_path: Option<&Path>,
+        actor: impl Into<String>,
+        auto_commit: bool,
+        scope_root: Option<&Path>,
+        allow: PermissionSet,
+    ) -> Result<Self, CliError> {
         let actor = actor.into();
         if actor.trim().is_empty() {
             return Err(CliError::Usage("actor must not be empty".to_owned()));
         }
+        if project_path.is_some() && !allow.read {
+            return Err(CliError::Usage(
+                "mcp-stdio --project requires 'read' permission (--allow)".to_owned(),
+            ));
+        }
+        if auto_commit && (!allow.edit || !allow.save) {
+            return Err(CliError::Usage(
+                "mcp-stdio --auto-commit requires 'edit' and 'save' permissions (--allow)"
+                    .to_owned(),
+            ));
+        }
+
+        let canon_root = match scope_root {
+            Some(root) => Some(canonicalize_workspace_root(root)?),
+            None => None,
+        };
 
         let (project, bus, pipeline, rate_book, stored_path) = match project_path {
             Some(path) => {
-                let project = ProjectFile::load(path)?;
+                let resolved_path = match canon_root.as_deref() {
+                    Some(root) => resolve_scoped_path(root, path)?,
+                    None => path.to_path_buf(),
+                };
+                let project = ProjectFile::load(&resolved_path)?;
                 let bus = project.to_command_bus()?;
                 let pipeline = pipeline_from_project(&project, bus.graph().revision())?;
-                let rate_book = load_rate_book(&project.rate_pack)?;
-                (project, bus, pipeline, rate_book, Some(path.to_path_buf()))
+                let rate_book = load_rate_book_scoped(&project.rate_pack, canon_root.as_deref())?;
+                (project, bus, pipeline, rate_book, Some(resolved_path))
             }
             None => {
                 let container_id = ContainerId::parse(DEFAULT_CONTAINER_CODE)?;
@@ -73,7 +116,7 @@ impl McpServerState {
                     DEFAULT_RATE_PACK,
                     JurisdictionId::iso_baseline(),
                 );
-                let rate_book = load_rate_book(&project.rate_pack)?;
+                let rate_book = load_rate_book_scoped(&project.rate_pack, canon_root.as_deref())?;
                 (
                     project,
                     CommandBus::new(),
@@ -93,6 +136,8 @@ impl McpServerState {
             session: SpatialDiffSession::new(),
             actor,
             auto_commit,
+            scope_root: canon_root,
+            allow,
         })
     }
 
@@ -149,6 +194,18 @@ impl McpServerState {
         self.auto_commit
     }
 
+    /// Returns the workspace `--root` confinement directory, if configured.
+    #[inline]
+    pub fn scope_root(&self) -> Option<&Path> {
+        self.scope_root.as_deref()
+    }
+
+    /// Returns the active [`PermissionSet`] enforced on MCP tool calls.
+    #[inline]
+    pub const fn permissions(&self) -> PermissionSet {
+        self.allow
+    }
+
     fn ensure_mutable_container(&self) -> Result<(), CliError> {
         if self.project.container.is_immutable() {
             return Err(CliError::Sync(SyncError::ContainerLocked(
@@ -190,7 +247,30 @@ pub fn run_mcp_stdio_cmd(
     actor: &str,
     auto_commit: bool,
 ) -> Result<CommandOutput, CliError> {
-    let mut state = McpServerState::load_or_default(project_path, actor, auto_commit)?;
+    run_mcp_stdio_cmd_scoped(
+        project_path,
+        actor,
+        auto_commit,
+        None,
+        PermissionSet::default(),
+    )
+}
+
+/// Runs the synchronous JSON-RPC 2.0 MCP server with explicit `--root` confinement and `--allow` permissions.
+pub fn run_mcp_stdio_cmd_scoped(
+    project_path: Option<&Path>,
+    actor: &str,
+    auto_commit: bool,
+    scope_root: Option<&Path>,
+    allow: PermissionSet,
+) -> Result<CommandOutput, CliError> {
+    let mut state = McpServerState::load_or_default_scoped(
+        project_path,
+        actor,
+        auto_commit,
+        scope_root,
+        allow,
+    )?;
     let stdin = std::io::stdin().lock();
     let stdout = std::io::stdout().lock();
     run_mcp_stdio(stdin, stdout, &mut state)?;
@@ -496,6 +576,76 @@ fn mcp_tools_list() -> Vec<McpToolDef> {
     defs
 }
 
+enum ToolCallFailure {
+    JsonRpc(i64, String),
+    Tool(CliError),
+}
+
+impl From<CliError> for ToolCallFailure {
+    fn from(err: CliError) -> Self {
+        Self::Tool(err)
+    }
+}
+
+impl From<serde_json::Error> for ToolCallFailure {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Tool(CliError::from(err))
+    }
+}
+
+impl From<sonic_rs::Error> for ToolCallFailure {
+    fn from(err: sonic_rs::Error) -> Self {
+        Self::Tool(CliError::from(err))
+    }
+}
+
+impl From<aecr_ai::AiError> for ToolCallFailure {
+    fn from(err: aecr_ai::AiError) -> Self {
+        Self::Tool(CliError::from(err))
+    }
+}
+
+impl From<aecr_codes::CodeError> for ToolCallFailure {
+    fn from(err: aecr_codes::CodeError) -> Self {
+        Self::Tool(CliError::from(err))
+    }
+}
+
+impl From<aecr_cost::CostError> for ToolCallFailure {
+    fn from(err: aecr_cost::CostError) -> Self {
+        Self::Tool(CliError::from(err))
+    }
+}
+
+fn require_mcp_perm(allowed: bool, op: &str, tool: &str) -> Result<(), ToolCallFailure> {
+    if !allowed {
+        return Err(ToolCallFailure::JsonRpc(
+            JSONRPC_PERMISSION_DENIED,
+            format!("tool '{tool}' denied: requires '{op}' permission (--allow)"),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_mcp_pack_spec(
+    spec: &str,
+    builtin_ids: &[&str],
+    state: &McpServerState,
+    tool: &str,
+) -> Result<String, ToolCallFailure> {
+    if spec.trim().is_empty() {
+        return Err(ToolCallFailure::Tool(CliError::Usage(
+            "pack identifier or path must not be empty".to_owned(),
+        )));
+    }
+    let resolved = resolve_pack_spec_scoped(spec, builtin_ids, state.scope_root.as_deref())
+        .map_err(|err| ToolCallFailure::JsonRpc(JSONRPC_PERMISSION_DENIED, err.to_string()))?;
+    if !builtin_ids.contains(&resolved.as_str()) {
+        require_mcp_perm(state.allow.read, "read", tool)?;
+    }
+    Ok(resolved)
+}
+
 fn dispatch_tools_call(
     params: Option<&Value>,
     state: &mut McpServerState,
@@ -530,9 +680,11 @@ fn dispatch_tools_call(
     };
 
     let outcome = match name {
-        "pig_project_info" => tool_pig_project_info(arguments, state),
+        "pig_project_info" => {
+            tool_pig_project_info(arguments, state).map_err(ToolCallFailure::from)
+        }
         "pig_apply_review" => tool_pig_apply_review(arguments, state),
-        "codes_evaluate" => tool_codes_evaluate(arguments),
+        "codes_evaluate" => tool_codes_evaluate(arguments, state),
         "cost_compile_boq" => tool_cost_compile_boq(arguments, state),
         _ if is_ai_tool_name(name) => dispatch_ai_tool(name, arguments, state),
         _ => {
@@ -550,7 +702,8 @@ fn dispatch_tools_call(
                 format!("Internal error serializing tool output: {err}"),
             )
         }),
-        Err(err) => Ok(CallToolResult::error(err.to_string())),
+        Err(ToolCallFailure::JsonRpc(code, msg)) => Err((code, msg)),
+        Err(ToolCallFailure::Tool(err)) => Ok(CallToolResult::error(err.to_string())),
     }
 }
 
@@ -568,11 +721,25 @@ fn is_ai_tool_name(name: &str) -> bool {
     )
 }
 
+fn is_mutating_ai_tool_name(name: &str) -> bool {
+    matches!(
+        name,
+        "propose_commands" | "propose_rehost_orphan" | "propose_conflict_resolution"
+    )
+}
+
 fn dispatch_ai_tool(
     name: &str,
     arguments: Value,
     state: &mut McpServerState,
-) -> Result<Value, CliError> {
+) -> Result<Value, ToolCallFailure> {
+    if is_mutating_ai_tool_name(name) {
+        require_mcp_perm(state.allow.edit, "edit", name)?;
+        if state.auto_commit {
+            require_mcp_perm(state.allow.save, "save", name)?;
+        }
+    }
+
     let tagged = json!({ "tool": name, "args": arguments });
     let call = parse_tool_call_json(&sonic_rs::to_string(&tagged)?)?;
     let router = McpRouter::new();
@@ -585,6 +752,11 @@ fn dispatch_ai_tool(
             &state.project.region,
         );
         return Ok(router.dispatch_read(&call, &ctx)?);
+    }
+
+    require_mcp_perm(state.allow.edit, "edit", name)?;
+    if state.auto_commit {
+        require_mcp_perm(state.allow.save, "save", name)?;
     }
 
     let group_id = {
@@ -675,19 +847,28 @@ struct PigApplyReviewArgs {
     actor: Option<String>,
 }
 
-fn tool_pig_apply_review(arguments: Value, state: &mut McpServerState) -> Result<Value, CliError> {
+fn tool_pig_apply_review(
+    arguments: Value,
+    state: &mut McpServerState,
+) -> Result<Value, ToolCallFailure> {
+    require_mcp_perm(state.allow.edit, "edit", "pig_apply_review")?;
     let args: PigApplyReviewArgs = serde_json::from_value(arguments)?;
+    if args.commit {
+        require_mcp_perm(state.allow.save, "save", "pig_apply_review")?;
+    }
     if args.group_id.is_some() != args.decision.is_some() {
-        return Err(CliError::Usage(
+        return Err(ToolCallFailure::Tool(CliError::Usage(
             "pig_apply_review requires both 'group_id' and 'decision' when deciding a group"
                 .to_owned(),
-        ));
+        )));
     }
 
     if let Some(custom) = args.actor.as_deref()
         && custom.trim().is_empty()
     {
-        return Err(CliError::Usage("actor must not be empty".to_owned()));
+        return Err(ToolCallFailure::Tool(CliError::Usage(
+            "actor must not be empty".to_owned(),
+        )));
     }
 
     if let (Some(group_id), Some(decision)) = (args.group_id, args.decision) {
@@ -738,14 +919,22 @@ struct CodesToolOutput {
     report: ComplianceReport,
 }
 
-fn tool_codes_evaluate(arguments: Value) -> Result<Value, CliError> {
+fn tool_codes_evaluate(arguments: Value, state: &McpServerState) -> Result<Value, ToolCallFailure> {
     let args: CodesEvaluateArgs = serde_json::from_value(arguments)?;
     let mut input = args.input;
     if let Some(jurisdiction) = args.jurisdiction {
         input.jurisdiction = jurisdiction;
     }
     let pack = match args.rule_pack.as_deref() {
-        Some(spec) => load_rule_pack(spec)?,
+        Some(spec) => {
+            let resolved = resolve_mcp_pack_spec(
+                spec,
+                StatutoryRulePack::builtin_ids(),
+                state,
+                "codes_evaluate",
+            )?;
+            load_rule_pack(&resolved)?
+        }
         None => StatutoryRulePack::builtin(input.jurisdiction.as_str())?,
     };
     let report = ComplianceEngine::evaluate(&input, &pack)?;
@@ -774,17 +963,30 @@ struct BoqToolOutput {
     document: BoqDocument,
 }
 
-fn tool_cost_compile_boq(arguments: Value, state: &McpServerState) -> Result<Value, CliError> {
+fn tool_cost_compile_boq(
+    arguments: Value,
+    state: &McpServerState,
+) -> Result<Value, ToolCallFailure> {
     let args: CostCompileBoqArgs = serde_json::from_value(arguments)?;
     let region = args.region.unwrap_or_else(|| state.project.region.clone());
     let rate_book = match args.rate_pack.as_deref() {
-        Some(spec) => load_rate_book(spec)?,
+        Some(spec) => {
+            let resolved = resolve_mcp_pack_spec(
+                spec,
+                RateBook::builtin_pack_ids(),
+                state,
+                "cost_compile_boq",
+            )?;
+            load_rate_book(&resolved)?
+        }
         None => state.rate_book.clone(),
     };
     let project_name = match args.project_name.as_deref() {
         Some(name) if !name.trim().is_empty() => name,
         Some(_) => {
-            return Err(CliError::Usage("project_name must not be empty".to_owned()));
+            return Err(ToolCallFailure::Tool(CliError::Usage(
+                "project_name must not be empty".to_owned(),
+            )));
         }
         None => state.project.name.as_str(),
     };

@@ -6,6 +6,7 @@ use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aecr_cli::cli::PermissionSet;
 use aecr_cli::mcp::{McpServerState, run_mcp_stdio};
 use aecr_cli::project::{DEFAULT_RATE_PACK, ProjectFile};
 use aecr_codes::JurisdictionId;
@@ -550,6 +551,240 @@ fn subprocess_mcp_stdio_pipe_roundtrips_json_rpc_requests() -> TestResult {
     assert_eq!(reloaded.snapshot.nodes.len(), 1);
     assert_eq!(reloaded.history.len(), 1);
     assert_eq!(reloaded.history[0].actor.as_str(), "subproc-agent");
+
+    Ok(())
+}
+
+#[test]
+fn mcp_stdio_enforces_root_confinement_and_allow_permissions() -> TestResult {
+    let ws = TempTestDir::create("mcp_scope_ws")?;
+    let outside = TempTestDir::create("mcp_scope_outside")?;
+
+    let project_path = ws.path().join("scoped.aecr");
+    let container_id = ContainerId::parse("PRJ3-ARC-ZZ-01-M3-A-0003")?;
+    let initial_project = ProjectFile::new_default(
+        "Scoped MCP Project",
+        container_id.clone(),
+        RegionCode::default_region(),
+        DEFAULT_RATE_PACK,
+        JurisdictionId::iso_baseline(),
+    );
+    initial_project.save(&project_path)?;
+    let initial_bytes = std::fs::read(&project_path)?;
+
+    // Project referencing an escaping rate_pack outside --root must be rejected on load
+    let escaped_pack = outside.path().join("outside_rates");
+    std::fs::write(&escaped_pack, "{}")?;
+    let evil_project_path = ws.path().join("evil.aecr");
+    let evil_project = ProjectFile::new_default(
+        "Evil MCP Project",
+        container_id,
+        RegionCode::default_region(),
+        escaped_pack.to_string_lossy().into_owned(),
+        JurisdictionId::iso_baseline(),
+    );
+    evil_project.save(&evil_project_path)?;
+    let load_escaped = McpServerState::load_or_default_scoped(
+        Some(&evil_project_path),
+        "mcp-tester",
+        false,
+        Some(ws.path()),
+        PermissionSet::parse("read")?,
+    );
+    assert!(load_escaped.is_err());
+
+    // Loading a project outside --root must be rejected
+    let outside_proj = outside.path().join("outside.aecr");
+    initial_project.save(&outside_proj)?;
+    let load_outside = McpServerState::load_or_default_scoped(
+        Some(&outside_proj),
+        "mcp-tester",
+        false,
+        Some(ws.path()),
+        PermissionSet::parse("read")?,
+    );
+    assert!(load_outside.is_err());
+
+    // Read-only (--allow read) allows read tools, blocks mutations and pack escapes with JSON-RPC error
+    let propose_cmd = sample_slab_command(11, b"mcp-readonly-denied");
+    let compliance_input = json!({
+        "project_name": "Scoped MCP Project",
+        "jurisdiction": "iso-baseline",
+        "local_authority": "default",
+        "purpose_group": "Office",
+        "topmost_occupied_floor_m": 12.0,
+        "sprinklered": false,
+        "has_fire_lift": false,
+        "has_dry_riser": false,
+        "has_wet_riser": false,
+        "compartments": [],
+        "escape_routes": [],
+        "staircases": [
+            { "element_id": "ST-1", "node_id": null, "global_id": null, "clear_width_mm": 1150.0 },
+            { "element_id": "ST-2", "node_id": null, "global_id": null, "clear_width_mm": 1150.0 }
+        ],
+        "doors": [],
+        "corridors": [],
+        "ramps": [],
+        "accessible_toilets": [],
+        "habitable_rooms": []
+    });
+
+    let ro_requests = [
+        serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "query_cost_rate",
+                "arguments": { "rate_code": "ISO-CONC-C25", "region": "DEFAULT" }
+            }
+        }))?,
+        serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "propose_commands",
+                "arguments": {
+                    "group_label": "blocked-write",
+                    "commands": [propose_cmd.clone()]
+                }
+            }
+        }))?,
+        serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "pig_apply_review",
+                "arguments": { "commit": true }
+            }
+        }))?,
+        serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "codes_evaluate",
+                "arguments": {
+                    "input": compliance_input,
+                    "rule_pack": "../outside_rules.json"
+                }
+            }
+        }))?,
+        serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "cost_compile_boq",
+                "arguments": {
+                    "rate_pack": "../outside_rates"
+                }
+            }
+        }))?,
+    ];
+    let mut ro_state = McpServerState::load_or_default_scoped(
+        Some(&project_path),
+        "mcp-tester",
+        false,
+        Some(ws.path()),
+        PermissionSet::parse("read")?,
+    )?;
+    let mut ro_out = Vec::new();
+    run_mcp_stdio(
+        Cursor::new(format!("{}\n", ro_requests.join("\n")).as_bytes()),
+        &mut ro_out,
+        &mut ro_state,
+    )?;
+    let ro_responses: Vec<Value> = String::from_utf8(ro_out)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(ro_responses.len(), 5);
+    let (err_q, _) = parse_tool_text_json(&ro_responses[0])?;
+    assert!(!err_q);
+    for denied in &ro_responses[1..] {
+        assert_eq!(
+            denied.pointer("/error/code").and_then(Value::as_i64),
+            Some(-32001),
+            "expected JSON-RPC -32001 error, got {denied}"
+        );
+    }
+    assert!(ro_state.session().groups().is_empty());
+    assert_eq!(std::fs::read(&project_path)?, initial_bytes);
+
+    // --allow read,edit permits staging and non-committing review, but blocks commit=true save
+    let edit_requests = [
+        serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "propose_commands",
+                "arguments": {
+                    "group_label": "staged-only",
+                    "commands": [propose_cmd]
+                }
+            }
+        }))?,
+        serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "pig_apply_review",
+                "arguments": { "group_id": 1, "decision": "accept", "commit": true }
+            }
+        }))?,
+        serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "pig_apply_review",
+                "arguments": { "group_id": 1, "decision": "accept", "commit": false }
+            }
+        }))?,
+    ];
+    let mut edit_state = McpServerState::load_or_default_scoped(
+        Some(&project_path),
+        "mcp-tester",
+        false,
+        Some(ws.path()),
+        PermissionSet::parse("read,edit")?,
+    )?;
+    let mut edit_out = Vec::new();
+    run_mcp_stdio(
+        Cursor::new(format!("{}\n", edit_requests.join("\n")).as_bytes()),
+        &mut edit_out,
+        &mut edit_state,
+    )?;
+    let edit_responses: Vec<Value> = String::from_utf8(edit_out)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(edit_responses.len(), 3);
+    let (err_stage, stage_payload) = parse_tool_text_json(&edit_responses[0])?;
+    assert!(!err_stage);
+    assert_eq!(
+        stage_payload.get("committed").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        edit_responses[1]
+            .pointer("/error/code")
+            .and_then(Value::as_i64),
+        Some(-32001)
+    );
+    let (err_review_no_commit, review_no_commit) = parse_tool_text_json(&edit_responses[2])?;
+    assert!(!err_review_no_commit);
+    assert_eq!(
+        review_no_commit.get("committed").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(std::fs::read(&project_path)?, initial_bytes);
 
     Ok(())
 }
