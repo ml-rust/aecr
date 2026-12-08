@@ -7,6 +7,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-08
+
+### Added
+
+- `aecr-axp`: add headless AXP 0.1 AI-native runtime crate (`BimSessionEngine`, `AecAxpHost`, 23 BIM capabilities including headless CPU `aec.render_plan_view`/`aec.render_still` SVG/PNG renderers, intra-batch `$var` atomic `batch_mutate`, generic `place_family`, structured review auditors, hardened BYOK `llm` client with SSRF/bounded-body guards, multi-worker `AssistantHarness` with zero-unsafe versioned `rkyv` session persistence, `ActivityBus` SSE replay, and DNS-rebinding-protected loopback AXP/MCP/automation routers).
+- `aecr-civil`: add serializable `SewerCodePreset`, `CivilSewerageSummary`, and `CivilSiteSummary` KPI summary types.
+- `aecr-cli`: wire `aecr-axp` with global `--root` path confinement, `--allow read,edit,save` permission gating (enforced across CLI, `mcp-stdio`, and `serve`), and `plan-render`, `still-render`, `audit`, and `serve` subcommands.
+
+### Changed
+
+- `aecr`: gate `aecr-view` behind optional `view` feature (enabled in `default`) so headless consumers compiling with `default-features = false` drop `wgpu` and `aecr-view`.
+
 ## [0.17.0] - 2026-12-07
 
 ### Added
