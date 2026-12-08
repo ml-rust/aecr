@@ -45,6 +45,10 @@ pub enum CivilError {
     #[error("invalid LAS point cloud: {0}")]
     InvalidLas(String),
 
+    /// ASTM E57 binary header, CRC page, XML metadata, or point packet is invalid.
+    #[error("invalid E57 point cloud: {0}")]
+    InvalidE57(String),
+
     /// Underlying `hydr` hydrology or hydraulic routing error.
     #[error("hydraulics engine error: {0}")]
     Hydr(String),

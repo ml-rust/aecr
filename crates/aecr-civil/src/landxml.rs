@@ -5,17 +5,113 @@
 //! (`[x, y, z]`) order, and parses `<Alignments>` (`<CoordGeom>` `<Line>` / `<Curve>`) into
 //! validated `C1`-continuous [`HorizontalAlignment`] chains.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 use crate::alignment::{HorizontalAlignment, HorizontalElement, TurnSign};
 use crate::error::CivilError;
 use crate::tin::TinSurface;
+use crate::xml::{XmlNode, local_name, parse_xml_document};
 
-const MAX_XML_DEPTH: usize = 256;
 const GEOM_LEN_EPS: f64 = 1e-9;
+const CONTINUITY_POS_TOL_M: f64 = 1e-6;
+const CONTINUITY_ANG_TOL_RAD: f64 = 1e-6;
+const LENGTH_MISMATCH_REL_TOL: f64 = 1e-4;
+const LENGTH_MISMATCH_ABS_TOL_M: f64 = 1e-3;
+
+/// Diagnostic details for a horizontal discontinuity between consecutive LandXML `<CoordGeom>` segments.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DisconnectedSegmentDiagnostic {
+    /// Alignment name from `<Alignment name="...">`.
+    pub alignment_name: String,
+    /// Zero-based index of the preceding segment.
+    pub prev_index: usize,
+    /// Zero-based index of the following segment.
+    pub next_index: usize,
+    /// Computed terminal `[east, north]` coordinate (meters) of `prev_index`.
+    pub expected_end_xy: [f64; 2],
+    /// Declared starting `[east, north]` coordinate (meters) of `next_index`.
+    pub actual_start_xy: [f64; 2],
+    /// Euclidean positional gap (meters) between `expected_end_xy` and `actual_start_xy`.
+    pub gap_m: f64,
+    /// Absolute angular tangent mismatch (radians) at the join.
+    pub angular_err_rad: f64,
+}
+
+impl fmt::Display for DisconnectedSegmentDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "alignment '{}' disconnected between segment {} and segment {}: expected end [{:.6}, {:.6}], actual start [{:.6}, {:.6}], gap={:.6} m, angular_err={:.6} rad",
+            self.alignment_name,
+            self.prev_index,
+            self.next_index,
+            self.expected_end_xy[0],
+            self.expected_end_xy[1],
+            self.actual_start_xy[0],
+            self.actual_start_xy[1],
+            self.gap_m,
+            self.angular_err_rad
+        )
+    }
+}
+
+/// Diagnostic details when a LandXML `<Line>` or `<Curve>` declared `length` disagrees with computed geometry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LengthMismatchDiagnostic {
+    /// Alignment name from `<Alignment name="...">`.
+    pub alignment_name: String,
+    /// Zero-based index of the mismatched segment within `<CoordGeom>`.
+    pub element_index: usize,
+    /// Declared `length` attribute in meters.
+    pub declared_m: f64,
+    /// Computed geometric length in meters.
+    pub computed_m: f64,
+}
+
+impl fmt::Display for LengthMismatchDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "alignment '{}' segment {} declared length {:.6} m mismatches computed length {:.6} m",
+            self.alignment_name, self.element_index, self.declared_m, self.computed_m
+        )
+    }
+}
+
+/// Inspects consecutive horizontal elements and returns diagnostics for any positional or angular gaps.
+pub fn inspect_alignment_continuity(
+    alignment_name: &str,
+    elements: &[HorizontalElement],
+) -> Result<Vec<DisconnectedSegmentDiagnostic>, CivilError> {
+    let mut diags = Vec::new();
+    for pair_idx in 0..elements.len().saturating_sub(1) {
+        let prev = &elements[pair_idx];
+        let next = &elements[pair_idx + 1];
+        let (expected_end_xy, expected_end_az) = prev.end_pose()?;
+        let actual_start_xy = next.start_xy();
+        let actual_start_az = next.start_azimuth_rad();
+        let gap_m = (actual_start_xy[0] - expected_end_xy[0])
+            .hypot(actual_start_xy[1] - expected_end_xy[1]);
+        let diff = (actual_start_az - expected_end_az).rem_euclid(TAU);
+        let angular_err_rad = diff.min(TAU - diff);
+        if gap_m > CONTINUITY_POS_TOL_M || angular_err_rad > CONTINUITY_ANG_TOL_RAD {
+            diags.push(DisconnectedSegmentDiagnostic {
+                alignment_name: alignment_name.to_owned(),
+                prev_index: pair_idx,
+                next_index: pair_idx + 1,
+                expected_end_xy,
+                actual_start_xy,
+                gap_m,
+                angular_err_rad,
+            });
+        }
+    }
+    Ok(diags)
+}
 
 /// Named TIN terrain surface extracted from a LandXML 1.2 `<Surface>` element.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -70,7 +166,7 @@ impl LandXmlDocument {
 /// Returns [`CivilError::InvalidLandXml`] on malformed XML, missing point/face references,
 /// or unsupported/invalid geometry definitions, and propagates TIN or alignment validation errors.
 pub fn parse_landxml(xml: &str) -> Result<LandXmlDocument, CivilError> {
-    let root = parse_xml_document(xml)?;
+    let root = parse_xml_document(xml).map_err(CivilError::InvalidLandXml)?;
     if local_name(&root.name) != "LandXML" {
         return Err(CivilError::InvalidLandXml(format!(
             "expected root <LandXML> element, found <{}>",
@@ -79,13 +175,21 @@ pub fn parse_landxml(xml: &str) -> Result<LandXmlDocument, CivilError> {
     }
 
     let mut surfaces = Vec::new();
+    let mut seen_surface_names = HashSet::new();
     let mut alignments = Vec::new();
 
     for child in &root.children {
         match local_name(&child.name) {
             "Surfaces" => {
                 for surf_node in child.children_named("Surface") {
-                    surfaces.push(parse_surface_node(surf_node)?);
+                    let surface = parse_surface_node(surf_node)?;
+                    if !seen_surface_names.insert(surface.name.clone()) {
+                        return Err(CivilError::InvalidLandXml(format!(
+                            "duplicate <Surface name=\"{}\"> block in LandXML document",
+                            surface.name
+                        )));
+                    }
+                    surfaces.push(surface);
                 }
             }
             "Alignments" => {
@@ -222,13 +326,13 @@ fn parse_alignment_node(node: &XmlNode) -> Result<LandXmlAlignment, CivilError> 
     })?;
 
     let mut elements = Vec::new();
-    for seg in &coord_geom.children {
+    for (element_index, seg) in coord_geom.children.iter().enumerate() {
         match local_name(&seg.name) {
-            "Line" => elements.push(parse_line_segment(seg, &name)?),
-            "Curve" => elements.push(parse_curve_segment(seg, &name)?),
+            "Line" => elements.push(parse_line_segment(seg, &name, element_index)?),
+            "Curve" => elements.push(parse_curve_segment(seg, &name, element_index)?),
             other => {
                 return Err(CivilError::InvalidLandXml(format!(
-                    "alignment '{name}' contains unsupported <CoordGeom> element <{other}>"
+                    "alignment '{name}' segment {element_index} uses unsupported <CoordGeom> element <{other}>"
                 )));
             }
         }
@@ -240,6 +344,11 @@ fn parse_alignment_node(node: &XmlNode) -> Result<LandXmlAlignment, CivilError> 
         )));
     }
 
+    let continuity_diags = inspect_alignment_continuity(&name, &elements)?;
+    if let Some(first_diag) = continuity_diags.into_iter().next() {
+        return Err(CivilError::InvalidLandXml(first_diag.to_string()));
+    }
+
     let alignment = HorizontalAlignment::new(elements)?;
     Ok(LandXmlAlignment {
         name,
@@ -248,15 +357,19 @@ fn parse_alignment_node(node: &XmlNode) -> Result<LandXmlAlignment, CivilError> 
     })
 }
 
-fn parse_line_segment(node: &XmlNode, align_name: &str) -> Result<HorizontalElement, CivilError> {
+fn parse_line_segment(
+    node: &XmlNode,
+    align_name: &str,
+    element_index: usize,
+) -> Result<HorizontalElement, CivilError> {
     let start_node = node.first_child_named("Start").ok_or_else(|| {
         CivilError::InvalidLandXml(format!(
-            "alignment '{align_name}' <Line> is missing <Start> element"
+            "alignment '{align_name}' segment {element_index} <Line> is missing <Start> element"
         ))
     })?;
     let end_node = node.first_child_named("End").ok_or_else(|| {
         CivilError::InvalidLandXml(format!(
-            "alignment '{align_name}' <Line> is missing <End> element"
+            "alignment '{align_name}' segment {element_index} <Line> is missing <End> element"
         ))
     })?;
 
@@ -268,7 +381,7 @@ fn parse_line_segment(node: &XmlNode, align_name: &str) -> Result<HorizontalElem
     let length_m = de.hypot(dn);
     if !length_m.is_finite() || length_m <= GEOM_LEN_EPS {
         return Err(CivilError::InvalidLandXml(format!(
-            "alignment '{align_name}' <Line> has zero length"
+            "alignment '{align_name}' segment {element_index} <Line> has zero length"
         )));
     }
 
@@ -277,8 +390,17 @@ fn parse_line_segment(node: &XmlNode, align_name: &str) -> Result<HorizontalElem
             parse_finite_f64(attr_len, &format!("alignment '{align_name}' Line length"))?;
         if declared <= 0.0 {
             return Err(CivilError::InvalidLandXml(format!(
-                "alignment '{align_name}' <Line> length attribute must be positive (got {declared})"
+                "alignment '{align_name}' segment {element_index} <Line> length attribute must be positive (got {declared})"
             )));
+        }
+        if (declared - length_m).abs() > length_tolerance_m(length_m) {
+            let diag = LengthMismatchDiagnostic {
+                alignment_name: align_name.to_owned(),
+                element_index,
+                declared_m: declared,
+                computed_m: length_m,
+            };
+            return Err(CivilError::InvalidLandXml(diag.to_string()));
         }
     }
 
@@ -290,10 +412,14 @@ fn parse_line_segment(node: &XmlNode, align_name: &str) -> Result<HorizontalElem
     })
 }
 
-fn parse_curve_segment(node: &XmlNode, align_name: &str) -> Result<HorizontalElement, CivilError> {
+fn parse_curve_segment(
+    node: &XmlNode,
+    align_name: &str,
+    element_index: usize,
+) -> Result<HorizontalElement, CivilError> {
     let rot_raw = node.attr("rot").ok_or_else(|| {
         CivilError::InvalidLandXml(format!(
-            "alignment '{align_name}' <Curve> is missing 'rot' attribute ('cw' or 'ccw')"
+            "alignment '{align_name}' segment {element_index} <Curve> is missing 'rot' attribute ('cw' or 'ccw')"
         ))
     })?;
     let turn = match rot_raw.trim().to_ascii_lowercase().as_str() {
@@ -301,19 +427,19 @@ fn parse_curve_segment(node: &XmlNode, align_name: &str) -> Result<HorizontalEle
         "ccw" => TurnSign::Left,
         other => {
             return Err(CivilError::InvalidLandXml(format!(
-                "alignment '{align_name}' <Curve> has invalid rot '{other}' (expected 'cw' or 'ccw')"
+                "alignment '{align_name}' segment {element_index} <Curve> has invalid rot '{other}' (expected 'cw' or 'ccw')"
             )));
         }
     };
 
     let start_node = node.first_child_named("Start").ok_or_else(|| {
         CivilError::InvalidLandXml(format!(
-            "alignment '{align_name}' <Curve> is missing <Start> element"
+            "alignment '{align_name}' segment {element_index} <Curve> is missing <Start> element"
         ))
     })?;
     let end_node = node.first_child_named("End").ok_or_else(|| {
         CivilError::InvalidLandXml(format!(
-            "alignment '{align_name}' <Curve> is missing <End> element"
+            "alignment '{align_name}' segment {element_index} <Curve> is missing <End> element"
         ))
     })?;
 
@@ -389,16 +515,27 @@ fn parse_curve_segment(node: &XmlNode, align_name: &str) -> Result<HorizontalEle
         TurnSign::Right => (ang_start - ang_end).rem_euclid(TAU),
         TurnSign::Left => (ang_end - ang_start).rem_euclid(TAU),
     };
-    let computed_length = if sweep <= 1e-12 {
+    let length_m = if sweep <= 1e-12 {
         attr_length.ok_or_else(|| {
             CivilError::InvalidLandXml(format!(
-                "alignment '{align_name}' <Curve> has zero angular sweep and no length attribute"
+                "alignment '{align_name}' segment {element_index} <Curve> has zero angular sweep and no length attribute"
             ))
         })?
     } else {
-        radius_m * sweep
+        let computed_length = radius_m * sweep;
+        if let Some(declared) = attr_length
+            && (declared - computed_length).abs() > length_tolerance_m(computed_length)
+        {
+            let diag = LengthMismatchDiagnostic {
+                alignment_name: align_name.to_owned(),
+                element_index,
+                declared_m: declared,
+                computed_m: computed_length,
+            };
+            return Err(CivilError::InvalidLandXml(diag.to_string()));
+        }
+        computed_length
     };
-    let length_m = attr_length.unwrap_or(computed_length);
 
     Ok(HorizontalElement::CircularArc {
         start,
@@ -407,6 +544,11 @@ fn parse_curve_segment(node: &XmlNode, align_name: &str) -> Result<HorizontalEle
         length_m,
         turn,
     })
+}
+
+#[inline]
+fn length_tolerance_m(computed_m: f64) -> f64 {
+    (computed_m * LENGTH_MISMATCH_REL_TOL).max(LENGTH_MISMATCH_ABS_TOL_M)
 }
 
 fn derive_arc_center(
@@ -500,326 +642,6 @@ fn parse_finite_f64(raw: &str, label: &str) -> Result<f64, CivilError> {
         )));
     }
     Ok(val)
-}
-
-fn local_name(tag: &str) -> &str {
-    match tag.rsplit_once(':') {
-        Some((_, local)) => local,
-        None => tag,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Minimal pure-Rust strict XML DOM parser
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-struct XmlNode {
-    name: String,
-    attrs: Vec<(String, String)>,
-    children: Vec<XmlNode>,
-    text: String,
-}
-
-impl XmlNode {
-    fn attr(&self, key: &str) -> Option<&str> {
-        self.attrs
-            .iter()
-            .find(|(k, _)| local_name(k) == key)
-            .map(|(_, v)| v.as_str())
-    }
-
-    fn first_child_named(&self, name: &str) -> Option<&XmlNode> {
-        self.children.iter().find(|c| local_name(&c.name) == name)
-    }
-
-    fn children_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a XmlNode> {
-        self.children
-            .iter()
-            .filter(move |c| local_name(&c.name) == name)
-    }
-}
-
-struct XmlParser<'a> {
-    src: &'a str,
-    pos: usize,
-}
-
-impl<'a> XmlParser<'a> {
-    fn new(src: &'a str) -> Self {
-        let trimmed = src.strip_prefix('\u{feff}').unwrap_or(src);
-        Self {
-            src: trimmed,
-            pos: 0,
-        }
-    }
-
-    fn remaining(&self) -> &'a str {
-        &self.src[self.pos..]
-    }
-
-    fn is_eof(&self) -> bool {
-        self.pos >= self.src.len()
-    }
-
-    fn skip_whitespace(&mut self) {
-        while let Some(ch) = self.remaining().chars().next() {
-            if ch.is_ascii_whitespace() {
-                self.pos += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn starts_with(&self, pat: &str) -> bool {
-        self.remaining().starts_with(pat)
-    }
-
-    fn skip_prolog_misc(&mut self) -> Result<(), CivilError> {
-        loop {
-            self.skip_whitespace();
-            if self.starts_with("<!--") {
-                self.consume_until("-->", "unterminated XML comment")?;
-            } else if self.starts_with("<?") {
-                self.consume_until("?>", "unterminated XML processing instruction")?;
-            } else if self.starts_with("<!DOCTYPE") {
-                self.consume_until(">", "unterminated DOCTYPE declaration")?;
-            } else {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    fn consume_until(&mut self, delim: &str, err_msg: &str) -> Result<&'a str, CivilError> {
-        let rem = self.remaining();
-        let found = rem
-            .find(delim)
-            .ok_or_else(|| CivilError::InvalidLandXml(err_msg.to_owned()))?;
-        let slice = &rem[..found];
-        self.pos += found + delim.len();
-        Ok(slice)
-    }
-
-    fn parse_name(&mut self) -> Result<&'a str, CivilError> {
-        let start = self.pos;
-        for (offset, ch) in self.remaining().char_indices() {
-            let valid = if offset == 0 {
-                ch.is_ascii_alphabetic() || ch == '_' || ch == ':'
-            } else {
-                ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':')
-            };
-            if !valid {
-                break;
-            }
-            self.pos = start + offset + ch.len_utf8();
-        }
-        if self.pos == start {
-            return Err(CivilError::InvalidLandXml(format!(
-                "expected XML identifier at byte offset {}",
-                self.pos
-            )));
-        }
-        Ok(&self.src[start..self.pos])
-    }
-
-    fn parse_attr_value(&mut self) -> Result<String, CivilError> {
-        let quote = self
-            .remaining()
-            .chars()
-            .next()
-            .filter(|&c| c == '"' || c == '\'')
-            .ok_or_else(|| {
-                CivilError::InvalidLandXml(format!(
-                    "expected quoted attribute value at byte offset {}",
-                    self.pos
-                ))
-            })?;
-        self.pos += quote.len_utf8();
-        let start = self.pos;
-        let rem = self.remaining();
-        let end_rel = rem.find(quote).ok_or_else(|| {
-            CivilError::InvalidLandXml(format!(
-                "unterminated attribute value starting at byte offset {start}"
-            ))
-        })?;
-        let raw = &rem[..end_rel];
-        self.pos += end_rel + quote.len_utf8();
-        unescape_xml(raw)
-    }
-
-    fn parse_element(&mut self, depth: usize) -> Result<XmlNode, CivilError> {
-        if depth > MAX_XML_DEPTH {
-            return Err(CivilError::InvalidLandXml(
-                "XML nesting exceeds maximum allowed depth".to_owned(),
-            ));
-        }
-        if !self.starts_with("<") {
-            return Err(CivilError::InvalidLandXml(format!(
-                "expected '<' at byte offset {}",
-                self.pos
-            )));
-        }
-        self.pos += 1;
-        let name = self.parse_name()?.to_owned();
-        let mut attrs = Vec::new();
-
-        loop {
-            self.skip_whitespace();
-            if self.starts_with("/>") {
-                self.pos += 2;
-                return Ok(XmlNode {
-                    name,
-                    attrs,
-                    children: Vec::new(),
-                    text: String::new(),
-                });
-            }
-            if self.starts_with(">") {
-                self.pos += 1;
-                break;
-            }
-            if self.is_eof() {
-                return Err(CivilError::InvalidLandXml(format!(
-                    "unterminated opening tag <{name}>"
-                )));
-            }
-            let attr_name = self.parse_name()?.to_owned();
-            self.skip_whitespace();
-            if !self.starts_with("=") {
-                return Err(CivilError::InvalidLandXml(format!(
-                    "expected '=' after attribute '{attr_name}' in <{name}>"
-                )));
-            }
-            self.pos += 1;
-            self.skip_whitespace();
-            let attr_val = self.parse_attr_value()?;
-            attrs.push((attr_name, attr_val));
-        }
-
-        let mut children = Vec::new();
-        let mut text = String::new();
-
-        loop {
-            if self.is_eof() {
-                return Err(CivilError::InvalidLandXml(format!(
-                    "unexpected EOF before closing tag </{name}>"
-                )));
-            }
-            if self.starts_with("</") {
-                self.pos += 2;
-                let close_name = self.parse_name()?;
-                self.skip_whitespace();
-                if !self.starts_with(">") {
-                    return Err(CivilError::InvalidLandXml(format!(
-                        "expected '>' in closing tag </{close_name}>"
-                    )));
-                }
-                self.pos += 1;
-                if close_name != name {
-                    return Err(CivilError::InvalidLandXml(format!(
-                        "mismatched closing tag </{close_name}> for opening tag <{name}>"
-                    )));
-                }
-                break;
-            } else if self.starts_with("<!--") {
-                self.consume_until("-->", "unterminated XML comment")?;
-            } else if self.starts_with("<![CDATA[") {
-                self.pos += "<![CDATA[".len();
-                let cdata = self.consume_until("]]>", "unterminated CDATA section")?;
-                text.push_str(cdata);
-            } else if self.starts_with("<?") {
-                self.consume_until("?>", "unterminated XML processing instruction")?;
-            } else if self.starts_with("<") {
-                children.push(self.parse_element(depth + 1)?);
-            } else {
-                let rem = self.remaining();
-                let next_lt = rem.find('<').unwrap_or(rem.len());
-                let raw_chunk = &rem[..next_lt];
-                self.pos += next_lt;
-                text.push_str(&unescape_xml(raw_chunk)?);
-            }
-        }
-
-        Ok(XmlNode {
-            name,
-            attrs,
-            children,
-            text,
-        })
-    }
-}
-
-fn parse_xml_document(xml: &str) -> Result<XmlNode, CivilError> {
-    let mut parser = XmlParser::new(xml);
-    parser.skip_prolog_misc()?;
-    if parser.is_eof() {
-        return Err(CivilError::InvalidLandXml(
-            "empty LandXML document".to_owned(),
-        ));
-    }
-    let root = parser.parse_element(0)?;
-    parser.skip_prolog_misc()?;
-    if !parser.is_eof() {
-        return Err(CivilError::InvalidLandXml(format!(
-            "unexpected trailing content after </{}> at byte offset {}",
-            root.name, parser.pos
-        )));
-    }
-    Ok(root)
-}
-
-fn unescape_xml(raw: &str) -> Result<String, CivilError> {
-    if !raw.contains('&') {
-        return Ok(raw.to_owned());
-    }
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(amp_idx) = rest.find('&') {
-        out.push_str(&rest[..amp_idx]);
-        let after = &rest[amp_idx + 1..];
-        let semi_idx = after.find(';').ok_or_else(|| {
-            CivilError::InvalidLandXml(format!("unterminated XML entity in '{raw}'"))
-        })?;
-        let entity = &after[..semi_idx];
-        match entity {
-            "amp" => out.push('&'),
-            "lt" => out.push('<'),
-            "gt" => out.push('>'),
-            "quot" => out.push('"'),
-            "apos" => out.push('\''),
-            num if num.starts_with('#') => {
-                let code = if let Some(hex) =
-                    num.strip_prefix("#x").or_else(|| num.strip_prefix("#X"))
-                {
-                    u32::from_str_radix(hex, 16).map_err(|_| {
-                        CivilError::InvalidLandXml(format!("invalid hex XML entity '&{entity};'"))
-                    })?
-                } else {
-                    num[1..].parse::<u32>().map_err(|_| {
-                        CivilError::InvalidLandXml(format!(
-                            "invalid decimal XML entity '&{entity};'"
-                        ))
-                    })?
-                };
-                let ch = char::from_u32(code).ok_or_else(|| {
-                    CivilError::InvalidLandXml(format!(
-                        "invalid Unicode scalar value in XML entity '&{entity};'"
-                    ))
-                })?;
-                out.push(ch);
-            }
-            other => {
-                return Err(CivilError::InvalidLandXml(format!(
-                    "unknown XML entity '&{other};'"
-                )));
-            }
-        }
-        rest = &after[semi_idx + 1..];
-    }
-    out.push_str(rest);
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -983,5 +805,156 @@ mod tests {
             parse_landxml(missing_face_id),
             Err(CivilError::InvalidLandXml(_))
         ));
+    }
+
+    #[test]
+    fn preserves_multiple_tins_and_rejects_duplicate_surface_names() -> Result<(), CivilError> {
+        let multi_tin = r#"
+<LandXML version="1.2">
+  <Surfaces>
+    <Surface name="ExistingGround">
+      <Definition surfType="TIN">
+        <Pnts>
+          <P id="1">0 0 10</P>
+          <P id="2">0 100 10</P>
+          <P id="3">100 100 10</P>
+        </Pnts>
+        <Faces><F>1 2 3</F></Faces>
+      </Definition>
+    </Surface>
+    <Surface name="ProposedGrade">
+      <Definition surfType="TIN">
+        <Pnts>
+          <P id="1">0 0 25</P>
+          <P id="2">0 100 25</P>
+          <P id="3">100 100 25</P>
+        </Pnts>
+        <Faces><F>1 2 3</F></Faces>
+      </Definition>
+    </Surface>
+  </Surfaces>
+</LandXML>"#;
+        let doc = parse_landxml(multi_tin)?;
+        assert_eq!(doc.surfaces.len(), 2);
+        let eg = doc
+            .surface("ExistingGround")
+            .ok_or_else(|| CivilError::InvalidLandXml("missing ExistingGround".to_owned()))?;
+        let pg = doc
+            .surface("ProposedGrade")
+            .ok_or_else(|| CivilError::InvalidLandXml("missing ProposedGrade".to_owned()))?;
+        assert_eq!(eg.surface.sample_elevation(50.0, 20.0), Some(10.0));
+        assert_eq!(pg.surface.sample_elevation(50.0, 20.0), Some(25.0));
+
+        // Duplicate surface name across <Surfaces> blocks must be rejected.
+        let dup_surface = r#"
+<LandXML version="1.2">
+  <Surfaces>
+    <Surface name="ExistingGround">
+      <Definition><Pnts><P id="1">0 0 1</P><P id="2">0 10 1</P><P id="3">10 10 1</P></Pnts><Faces><F>1 2 3</F></Faces></Definition>
+    </Surface>
+    <Surface name="ExistingGround">
+      <Definition><Pnts><P id="1">0 0 9</P><P id="2">0 10 9</P><P id="3">10 10 9</P></Pnts><Faces><F>1 2 3</F></Faces></Definition>
+    </Surface>
+  </Surfaces>
+</LandXML>"#;
+        let err = match parse_landxml(dup_surface) {
+            Err(CivilError::InvalidLandXml(msg)) => msg,
+            other => {
+                return Err(CivilError::InvalidLandXml(format!(
+                    "expected duplicate surface error, got {other:?}"
+                )));
+            }
+        };
+        assert!(err.contains("duplicate"));
+        assert!(err.contains("ExistingGround"));
+        Ok(())
+    }
+
+    #[test]
+    fn reports_disconnected_segment_and_length_mismatch_diagnostics() -> Result<(), CivilError> {
+        // Segment 0 ends at (E=0, N=100); segment 1 starts at (E=12.5, N=103.0).
+        let disconnected_xml = r#"
+<LandXML version="1.2">
+  <Alignments>
+    <Alignment name="AccessRoad">
+      <CoordGeom>
+        <Line length="100.0">
+          <Start>0.0 0.0</Start>
+          <End>100.0 0.0</End>
+        </Line>
+        <Line length="50.0">
+          <Start>103.0 12.5</Start>
+          <End>153.0 12.5</End>
+        </Line>
+      </CoordGeom>
+    </Alignment>
+  </Alignments>
+</LandXML>"#;
+        let disc_err = match parse_landxml(disconnected_xml) {
+            Err(CivilError::InvalidLandXml(msg)) => msg,
+            other => {
+                return Err(CivilError::InvalidLandXml(format!(
+                    "expected disconnected segment error, got {other:?}"
+                )));
+            }
+        };
+        assert!(disc_err.contains("AccessRoad"));
+        assert!(disc_err.contains("segment 0"));
+        assert!(disc_err.contains("segment 1"));
+        assert!(disc_err.contains("[0.000000, 100.000000]"));
+        assert!(disc_err.contains("[12.500000, 103.000000]"));
+
+        // Direct continuity helper check.
+        let elems = vec![
+            crate::alignment::HorizontalElement::Tangent {
+                start: [0.0, 0.0],
+                azimuth_rad: 0.0,
+                length_m: 100.0,
+            },
+            crate::alignment::HorizontalElement::Tangent {
+                start: [12.5, 103.0],
+                azimuth_rad: 0.0,
+                length_m: 50.0,
+            },
+        ];
+        let diags = super::inspect_alignment_continuity("AccessRoad", &elems)?;
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].prev_index, 0);
+        assert_eq!(diags[0].next_index, 1);
+        assert_eq!(diags[0].expected_end_xy, [0.0, 100.0]);
+        assert_eq!(diags[0].actual_start_xy, [12.5, 103.0]);
+        assert!((diags[0].gap_m - 12.5f64.hypot(3.0)).abs() < 1e-12);
+
+        // Declared length mismatch check.
+        let bad_len_xml = r#"
+<LandXML version="1.2">
+  <Alignments>
+    <Alignment name="BypassLane">
+      <CoordGeom>
+        <Line length="100.0">
+          <Start>0.0 0.0</Start>
+          <End>100.0 0.0</End>
+        </Line>
+        <Line length="95.0">
+          <Start>100.0 0.0</Start>
+          <End>150.0 0.0</End>
+        </Line>
+      </CoordGeom>
+    </Alignment>
+  </Alignments>
+</LandXML>"#;
+        let len_err = match parse_landxml(bad_len_xml) {
+            Err(CivilError::InvalidLandXml(msg)) => msg,
+            other => {
+                return Err(CivilError::InvalidLandXml(format!(
+                    "expected length mismatch error, got {other:?}"
+                )));
+            }
+        };
+        assert!(len_err.contains("BypassLane"));
+        assert!(len_err.contains("segment 1"));
+        assert!(len_err.contains("95.000000"));
+        assert!(len_err.contains("50.000000"));
+        Ok(())
     }
 }

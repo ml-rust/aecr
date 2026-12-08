@@ -3,11 +3,13 @@
 
 pub mod alignment;
 pub mod corridor;
+pub mod e57;
 pub mod earthworks;
 pub mod error;
 pub mod grading;
 pub mod landxml;
 pub mod las;
+pub mod octree;
 pub mod pipe_network;
 pub mod sewerage;
 pub mod shortcut;
@@ -15,6 +17,7 @@ pub mod stormwater;
 pub mod summary;
 pub mod surface_dag;
 pub mod tin;
+mod xml;
 
 pub use alignment::{
     Alignment3D, AlignmentSample, HorizontalAlignment, HorizontalElement, TurnSign,
@@ -24,14 +27,28 @@ pub use corridor::{
     Assembly, CorridorEngine, CorridorResult, CorridorSection, CorridorSpec, Subassembly,
     SuperelevationSchedule, SuperelevationStation,
 };
+pub use e57::{
+    E57_DEFAULT_PAGE_SIZE, E57_FILE_SIGNATURE, E57_HEADER_SIZE, E57Data3DMetadata, E57FieldKind,
+    E57Header, E57Metadata, E57PointField, E57StreamReader, compute_e57_crc32c,
+    parse_e57_xml_metadata, read_e57_header, strip_e57_crc_pages, strip_e57_crc_pages_verified,
+    verify_e57_page_crc,
+};
 pub use earthworks::{EarthworkSummary, compute_cut_fill_tin, earthwork_to_cost_inputs};
 pub use error::CivilError;
 pub use grading::{
     FeatureLine3D, GradingEngine, GradingResult, GradingSide, GradingSpec, GradingTarget,
 };
-pub use landxml::{LandXmlAlignment, LandXmlDocument, LandXmlSurface, parse_landxml};
+pub use landxml::{
+    DisconnectedSegmentDiagnostic, LandXmlAlignment, LandXmlDocument, LandXmlSurface,
+    LengthMismatchDiagnostic, inspect_alignment_continuity, parse_landxml,
+};
 pub use las::{
-    LAS_GROUND_CLASS, LasFilter, LasHeader, LasPointCloud, parse_las_header, parse_las_points,
+    LAS_GROUND_CLASS, LasFilter, LasHeader, LasPointCloud, LasStreamReader, LasVlr,
+    parse_las_header, parse_las_points,
+};
+pub use octree::{
+    OctreeBuildConfig, OctreeLodEntry, OctreeLodIndex, OctreeTile, OutOfCoreOctreeBuilder,
+    PointSample, morton_encode_3d,
 };
 pub use pipe_network::{
     GravityPipe, Manhole, PipeCheckRule, PipeHydraulicResult, PipeNetwork, PipeNetworkReport,
