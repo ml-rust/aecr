@@ -2,7 +2,7 @@
 //! generic `place_family` with host validation, `matlr` lookup, `aecr-civil::sewerage`
 //! analysis, BOQ CSV export, and symlink-safe workspace discovery.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -13,13 +13,13 @@ use aecr_civil::{
 };
 use aecr_cost::{compute_material_takeoff, format_minor_units};
 use aecr_pig::{
-    Command, NodeId, NodeKind, NodePayload, PigNode, aec_material_registry, material_pbr_rgba,
-    resolve_aec_material,
+    ActorId, Command, NodeId, NodeKind, NodePayload, PigNode, aec_material_registry,
+    material_pbr_rgba, resolve_aec_material,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::engine::{BimSessionEngine, make_node};
+use crate::engine::{BimSessionEngine, BimWorld, make_node};
 use crate::error::AecrAxpError;
 
 /// Maximum number of files returned by `list_workspace_files_in_root`.
@@ -332,6 +332,220 @@ pub fn place_family(
     })
 }
 
+struct ResolvedBatch {
+    commands: Vec<Command>,
+    aliases: BTreeMap<String, u64>,
+    affected_nodes: Vec<u64>,
+}
+
+fn resolve_batch_operations(
+    w: &BimWorld,
+    operations: &[BatchOperation],
+) -> Result<ResolvedBatch, AecrAxpError> {
+    let mut virtual_nodes: BTreeMap<u64, PigNode> = w
+        .bus
+        .graph()
+        .nodes()
+        .iter()
+        .map(|(k, v)| (k.0, v.clone()))
+        .collect();
+    let mut next_id = w.next_free_node_id().0;
+    let mut aliases: BTreeMap<String, u64> = BTreeMap::new();
+    let mut last_id: Option<u64> = None;
+    let mut commands = Vec::with_capacity(operations.len());
+    let mut affected = Vec::with_capacity(operations.len());
+
+    for op in operations {
+        match op {
+            BatchOperation::PlaceFamily {
+                alias,
+                family,
+                name,
+                origin_m,
+                size_m,
+                host_id,
+                level_id,
+            } => {
+                if name.trim().is_empty() {
+                    return Err(AecrAxpError::StructuredValidation {
+                        code: "EMPTY_NAME".to_owned(),
+                        guid: None,
+                        field: Some("name".to_owned()),
+                        hint: "element `name` must be a non-empty string".to_owned(),
+                    });
+                }
+                validate_finite_vec3(*origin_m, "origin_m")?;
+                let dims = size_m.unwrap_or_else(|| family.default_size_m());
+                validate_positive_size(dims, "size_m")?;
+
+                let mut inputs = Vec::new();
+                if let Some(h_ref) = host_id {
+                    let resolved_host = resolve_node_ref(h_ref, &aliases, last_id, "host_id")?;
+                    let host_node = virtual_nodes.get(&resolved_host).ok_or_else(|| {
+                        AecrAxpError::StructuredValidation {
+                            code: "HOST_NOT_FOUND".to_owned(),
+                            guid: Some(resolved_host.to_string()),
+                            field: Some("host_id".to_owned()),
+                            hint: format!(
+                                "host node {resolved_host} does not exist in graph or earlier batch steps"
+                            ),
+                        }
+                    })?;
+                    if !matches!(host_node.kind, NodeKind::SolidFeature)
+                        || !matches!(host_node.payload, NodePayload::BoxSolid { .. })
+                    {
+                        return Err(AecrAxpError::StructuredValidation {
+                            code: "INVALID_HOST_KIND".to_owned(),
+                            guid: Some(resolved_host.to_string()),
+                            field: Some("host_id".to_owned()),
+                            hint: format!(
+                                "host node {resolved_host} must be a SolidFeature BoxSolid (for example a Wall)"
+                            ),
+                        });
+                    }
+                    inputs.push(NodeId(resolved_host));
+                } else if family.requires_host() {
+                    return Err(AecrAxpError::StructuredValidation {
+                        code: "MISSING_HOST_ID".to_owned(),
+                        guid: None,
+                        field: Some("host_id".to_owned()),
+                        hint: format!(
+                            "{family:?} requires a valid `host_id` referencing a wall or solid node"
+                        ),
+                    });
+                }
+
+                if let Some(l_ref) = level_id {
+                    let resolved_level = resolve_node_ref(l_ref, &aliases, last_id, "level_id")?;
+                    if !virtual_nodes.contains_key(&resolved_level) {
+                        return Err(AecrAxpError::StructuredValidation {
+                            code: "LEVEL_NOT_FOUND".to_owned(),
+                            guid: Some(resolved_level.to_string()),
+                            field: Some("level_id".to_owned()),
+                            hint: format!("level node {resolved_level} does not exist"),
+                        });
+                    }
+                    if !inputs.contains(&NodeId(resolved_level)) {
+                        inputs.push(NodeId(resolved_level));
+                    }
+                }
+
+                let assigned_id = next_id;
+                next_id = next_id.saturating_add(1);
+                let node = make_node(
+                    assigned_id,
+                    name.clone(),
+                    family.node_kind(),
+                    inputs,
+                    NodePayload::BoxSolid {
+                        origin: *origin_m,
+                        size: dims,
+                    },
+                );
+                virtual_nodes.insert(assigned_id, node.clone());
+                commands.push(Command::UpsertNode { node });
+                affected.push(assigned_id);
+                last_id = Some(assigned_id);
+                if let Some(al) = alias {
+                    let clean = al.trim().trim_start_matches(['$', '@']).to_owned();
+                    if !clean.is_empty() {
+                        aliases.insert(clean, assigned_id);
+                    }
+                }
+            }
+            BatchOperation::ResizeMember {
+                node_id,
+                width_m,
+                depth_m,
+                height_m,
+            } => {
+                let resolved = resolve_node_ref(node_id, &aliases, last_id, "node_id")?;
+                let existing = virtual_nodes.get(&resolved).cloned().ok_or_else(|| {
+                    AecrAxpError::StructuredValidation {
+                        code: "NODE_NOT_FOUND".to_owned(),
+                        guid: Some(resolved.to_string()),
+                        field: Some("node_id".to_owned()),
+                        hint: format!("node {resolved} not found"),
+                    }
+                })?;
+                let NodePayload::BoxSolid { origin, size } = existing.payload else {
+                    return Err(AecrAxpError::StructuredValidation {
+                        code: "NOT_RESIZABLE_SOLID".to_owned(),
+                        guid: Some(resolved.to_string()),
+                        field: Some("node_id".to_owned()),
+                        hint: format!("node {resolved} is not a resizable BoxSolid"),
+                    });
+                };
+                let new_size = [*width_m, *depth_m, height_m.unwrap_or(size[2])];
+                validate_positive_size(new_size, "size_m")?;
+                let mut updated = existing;
+                updated.payload = NodePayload::BoxSolid {
+                    origin,
+                    size: new_size,
+                };
+                virtual_nodes.insert(resolved, updated.clone());
+                commands.push(Command::UpsertNode { node: updated });
+                affected.push(resolved);
+                last_id = Some(resolved);
+            }
+            BatchOperation::MoveNode { node_id, delta_m } => {
+                validate_finite_vec3(*delta_m, "delta_m")?;
+                let resolved = resolve_node_ref(node_id, &aliases, last_id, "node_id")?;
+                let existing = virtual_nodes.get(&resolved).cloned().ok_or_else(|| {
+                    AecrAxpError::StructuredValidation {
+                        code: "NODE_NOT_FOUND".to_owned(),
+                        guid: Some(resolved.to_string()),
+                        field: Some("node_id".to_owned()),
+                        hint: format!("node {resolved} not found"),
+                    }
+                })?;
+                let NodePayload::BoxSolid { origin, size } = existing.payload else {
+                    return Err(AecrAxpError::StructuredValidation {
+                        code: "NOT_MOVABLE_SOLID".to_owned(),
+                        guid: Some(resolved.to_string()),
+                        field: Some("node_id".to_owned()),
+                        hint: format!("node {resolved} is not a movable BoxSolid"),
+                    });
+                };
+                let mut updated = existing;
+                updated.payload = NodePayload::BoxSolid {
+                    origin: [
+                        origin[0] + delta_m[0],
+                        origin[1] + delta_m[1],
+                        origin[2] + delta_m[2],
+                    ],
+                    size,
+                };
+                virtual_nodes.insert(resolved, updated.clone());
+                commands.push(Command::UpsertNode { node: updated });
+                affected.push(resolved);
+                last_id = Some(resolved);
+            }
+            BatchOperation::RemoveNode { node_id } => {
+                let resolved = resolve_node_ref(node_id, &aliases, last_id, "node_id")?;
+                if virtual_nodes.remove(&resolved).is_none() {
+                    return Err(AecrAxpError::StructuredValidation {
+                        code: "NODE_NOT_FOUND".to_owned(),
+                        guid: Some(resolved.to_string()),
+                        field: Some("node_id".to_owned()),
+                        hint: format!("node {resolved} not found for removal"),
+                    });
+                }
+                commands.push(Command::RemoveNode {
+                    id: NodeId(resolved),
+                });
+                affected.push(resolved);
+            }
+        }
+    }
+
+    Ok(ResolvedBatch {
+        commands,
+        aliases,
+        affected_nodes: affected,
+    })
+}
+
 /// Executes an ordered list of BIM mutations with intra-batch `$var` / `@alias.id` / `$last`
 /// referencing inside a single atomic undo frame (or validates without mutating when `dry_run`).
 pub fn batch_mutate(
@@ -343,241 +557,35 @@ pub fn batch_mutate(
             "batch_mutate requires at least one operation".to_owned(),
         ));
     }
-    engine.check_revision(req.expected_revision)?;
-
-    struct ResolvedBatch {
-        commands: Vec<Command>,
-        aliases: BTreeMap<String, u64>,
-        affected_nodes: Vec<u64>,
-    }
-
-    let resolved =
-        engine.read_world(|w| -> Result<ResolvedBatch, AecrAxpError> {
-            let mut virtual_nodes: BTreeMap<u64, PigNode> = w
-                .bus
-                .graph()
-                .nodes()
-                .iter()
-                .map(|(k, v)| (k.0, v.clone()))
-                .collect();
-            let mut next_id = w.next_free_node_id().0;
-            let mut aliases: BTreeMap<String, u64> = BTreeMap::new();
-            let mut last_id: Option<u64> = None;
-            let mut commands = Vec::with_capacity(req.operations.len());
-            let mut affected = Vec::with_capacity(req.operations.len());
-
-            for op in &req.operations {
-                match op {
-                    BatchOperation::PlaceFamily {
-                        alias,
-                        family,
-                        name,
-                        origin_m,
-                        size_m,
-                        host_id,
-                        level_id,
-                    } => {
-                        if name.trim().is_empty() {
-                            return Err(AecrAxpError::StructuredValidation {
-                                code: "EMPTY_NAME".to_owned(),
-                                guid: None,
-                                field: Some("name".to_owned()),
-                                hint: "element `name` must be a non-empty string".to_owned(),
-                            });
-                        }
-                        validate_finite_vec3(*origin_m, "origin_m")?;
-                        let dims = size_m.unwrap_or_else(|| family.default_size_m());
-                        validate_positive_size(dims, "size_m")?;
-
-                        let mut inputs = Vec::new();
-                        if let Some(h_ref) = host_id {
-                            let resolved_host =
-                                resolve_node_ref(h_ref, &aliases, last_id, "host_id")?;
-                            let host_node = virtual_nodes.get(&resolved_host).ok_or_else(|| {
-                                AecrAxpError::StructuredValidation {
-                                    code: "HOST_NOT_FOUND".to_owned(),
-                                    guid: Some(resolved_host.to_string()),
-                                    field: Some("host_id".to_owned()),
-                                    hint: format!(
-                                        "host node {resolved_host} does not exist in graph or earlier batch steps"
-                                    ),
-                                }
-                            })?;
-                            if !matches!(host_node.kind, NodeKind::SolidFeature)
-                                || !matches!(host_node.payload, NodePayload::BoxSolid { .. })
-                            {
-                                return Err(AecrAxpError::StructuredValidation {
-                                    code: "INVALID_HOST_KIND".to_owned(),
-                                    guid: Some(resolved_host.to_string()),
-                                    field: Some("host_id".to_owned()),
-                                    hint: format!(
-                                        "host node {resolved_host} must be a SolidFeature BoxSolid (for example a Wall)"
-                                    ),
-                                });
-                            }
-                            inputs.push(NodeId(resolved_host));
-                        } else if family.requires_host() {
-                            return Err(AecrAxpError::StructuredValidation {
-                                code: "MISSING_HOST_ID".to_owned(),
-                                guid: None,
-                                field: Some("host_id".to_owned()),
-                                hint: format!(
-                                    "{family:?} requires a valid `host_id` referencing a wall or solid node"
-                                ),
-                            });
-                        }
-
-                        if let Some(l_ref) = level_id {
-                            let resolved_level =
-                                resolve_node_ref(l_ref, &aliases, last_id, "level_id")?;
-                            if !virtual_nodes.contains_key(&resolved_level) {
-                                return Err(AecrAxpError::StructuredValidation {
-                                    code: "LEVEL_NOT_FOUND".to_owned(),
-                                    guid: Some(resolved_level.to_string()),
-                                    field: Some("level_id".to_owned()),
-                                    hint: format!("level node {resolved_level} does not exist"),
-                                });
-                            }
-                            if !inputs.contains(&NodeId(resolved_level)) {
-                                inputs.push(NodeId(resolved_level));
-                            }
-                        }
-
-                        let assigned_id = next_id;
-                        next_id = next_id.saturating_add(1);
-                        let node = make_node(
-                            assigned_id,
-                            name.clone(),
-                            family.node_kind(),
-                            inputs,
-                            NodePayload::BoxSolid {
-                                origin: *origin_m,
-                                size: dims,
-                            },
-                        );
-                        virtual_nodes.insert(assigned_id, node.clone());
-                        commands.push(Command::UpsertNode { node });
-                        affected.push(assigned_id);
-                        last_id = Some(assigned_id);
-                        if let Some(al) = alias {
-                            let clean = al.trim().trim_start_matches(['$', '@']).to_owned();
-                            if !clean.is_empty() {
-                                aliases.insert(clean, assigned_id);
-                            }
-                        }
-                    }
-                    BatchOperation::ResizeMember {
-                        node_id,
-                        width_m,
-                        depth_m,
-                        height_m,
-                    } => {
-                        let resolved = resolve_node_ref(node_id, &aliases, last_id, "node_id")?;
-                        let existing = virtual_nodes.get(&resolved).cloned().ok_or_else(|| {
-                            AecrAxpError::StructuredValidation {
-                                code: "NODE_NOT_FOUND".to_owned(),
-                                guid: Some(resolved.to_string()),
-                                field: Some("node_id".to_owned()),
-                                hint: format!("node {resolved} not found"),
-                            }
-                        })?;
-                        let NodePayload::BoxSolid { origin, size } = existing.payload else {
-                            return Err(AecrAxpError::StructuredValidation {
-                                code: "NOT_RESIZABLE_SOLID".to_owned(),
-                                guid: Some(resolved.to_string()),
-                                field: Some("node_id".to_owned()),
-                                hint: format!("node {resolved} is not a resizable BoxSolid"),
-                            });
-                        };
-                        let new_size = [*width_m, *depth_m, height_m.unwrap_or(size[2])];
-                        validate_positive_size(new_size, "size_m")?;
-                        let mut updated = existing;
-                        updated.payload = NodePayload::BoxSolid {
-                            origin,
-                            size: new_size,
-                        };
-                        virtual_nodes.insert(resolved, updated.clone());
-                        commands.push(Command::UpsertNode { node: updated });
-                        affected.push(resolved);
-                        last_id = Some(resolved);
-                    }
-                    BatchOperation::MoveNode { node_id, delta_m } => {
-                        validate_finite_vec3(*delta_m, "delta_m")?;
-                        let resolved = resolve_node_ref(node_id, &aliases, last_id, "node_id")?;
-                        let existing = virtual_nodes.get(&resolved).cloned().ok_or_else(|| {
-                            AecrAxpError::StructuredValidation {
-                                code: "NODE_NOT_FOUND".to_owned(),
-                                guid: Some(resolved.to_string()),
-                                field: Some("node_id".to_owned()),
-                                hint: format!("node {resolved} not found"),
-                            }
-                        })?;
-                        let NodePayload::BoxSolid { origin, size } = existing.payload else {
-                            return Err(AecrAxpError::StructuredValidation {
-                                code: "NOT_MOVABLE_SOLID".to_owned(),
-                                guid: Some(resolved.to_string()),
-                                field: Some("node_id".to_owned()),
-                                hint: format!("node {resolved} is not a movable BoxSolid"),
-                            });
-                        };
-                        let mut updated = existing;
-                        updated.payload = NodePayload::BoxSolid {
-                            origin: [
-                                origin[0] + delta_m[0],
-                                origin[1] + delta_m[1],
-                                origin[2] + delta_m[2],
-                            ],
-                            size,
-                        };
-                        virtual_nodes.insert(resolved, updated.clone());
-                        commands.push(Command::UpsertNode { node: updated });
-                        affected.push(resolved);
-                        last_id = Some(resolved);
-                    }
-                    BatchOperation::RemoveNode { node_id } => {
-                        let resolved = resolve_node_ref(node_id, &aliases, last_id, "node_id")?;
-                        if virtual_nodes.remove(&resolved).is_none() {
-                            return Err(AecrAxpError::StructuredValidation {
-                                code: "NODE_NOT_FOUND".to_owned(),
-                                guid: Some(resolved.to_string()),
-                                field: Some("node_id".to_owned()),
-                                hint: format!("node {resolved} not found for removal"),
-                            });
-                        }
-                        commands.push(Command::RemoveNode {
-                            id: NodeId(resolved),
-                        });
-                        affected.push(resolved);
-                    }
-                }
-            }
-            Ok(ResolvedBatch {
-                commands,
-                aliases,
-                affected_nodes: affected,
-            })
-        })?;
-    let ResolvedBatch {
-        commands,
-        aliases,
-        affected_nodes,
-    } = resolved;
 
     if req.dry_run {
-        let _preview = engine.preview_batch(&req.label, commands)?;
-        return Ok(BatchMutateOutcome {
-            dry_run: true,
-            label: req.label.clone(),
-            operation_count: req.operations.len(),
-            aliases,
-            affected_nodes,
-            revision: engine.revision(),
-            revision_tag: engine.revision_tag(),
+        return engine.read_world(|w| -> Result<BatchMutateOutcome, AecrAxpError> {
+            engine.check_revision(req.expected_revision)?;
+            let resolved = resolve_batch_operations(w, &req.operations)?;
+            let mut preview_bus = w.bus.clone();
+            let _ = preview_bus.apply_batch(ActorId::new("dry-run"), 0, resolved.commands)?;
+            let rev = engine.revision();
+            let rev_tag = format!("rev-{rev}-d{}", w.diff_session.groups().len());
+            Ok(BatchMutateOutcome {
+                dry_run: true,
+                label: req.label.clone(),
+                operation_count: req.operations.len(),
+                aliases: resolved.aliases,
+                affected_nodes: resolved.affected_nodes,
+                revision: rev,
+                revision_tag: rev_tag,
+            })
         });
     }
 
-    let commit =
-        engine.apply_atomic_batch("aec-axp", &req.label, commands, req.expected_revision)?;
+    let (commit, (aliases, affected_nodes)) =
+        engine.apply_atomic_batch_with("aec-axp", &req.label, req.expected_revision, |w| {
+            let resolved = resolve_batch_operations(w, &req.operations)?;
+            Ok((
+                resolved.commands,
+                (resolved.aliases, resolved.affected_nodes),
+            ))
+        })?;
     Ok(BatchMutateOutcome {
         dry_run: false,
         label: commit.label,
@@ -847,23 +855,28 @@ pub fn list_workspace_files_in_root(
 
     let mut files = Vec::new();
     let mut truncated = false;
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    visited_dirs.insert(canon_root.clone());
+    visited_dirs.insert(start_dir.clone());
+    let mut seen_files: HashSet<String> = HashSet::new();
     let mut stack: Vec<PathBuf> = vec![start_dir];
 
     while let Some(dir) = stack.pop() {
         let entries = std::fs::read_dir(&dir).map_err(|err| {
             AecrAxpError::Filesystem(format!("cannot read directory `{}`: {err}", dir.display()))
         })?;
-        let mut children: Vec<PathBuf> = Vec::new();
+        let mut children: Vec<(PathBuf, Option<std::fs::FileType>)> = Vec::new();
         for entry_res in entries {
             let entry = match entry_res {
                 Ok(e) => e,
                 Err(_) => continue,
             };
-            children.push(entry.path());
+            children.push((entry.path(), entry.file_type().ok()));
         }
-        children.sort();
+        children.sort_by(|a, b| a.0.cmp(&b.0));
 
-        for path in children {
+        for (path, file_type) in children {
+            let is_symlink = file_type.is_some_and(|ft| ft.is_symlink());
             let canon = match std::fs::canonicalize(&path) {
                 Ok(c) => c,
                 Err(_) => continue,
@@ -877,21 +890,30 @@ pub fn list_workspace_files_in_root(
                 Err(_) => continue,
             };
             if meta.is_dir() {
+                // Skip symlinks pointing to directories and already-visited canonical dirs to prevent cycles.
+                if is_symlink {
+                    continue;
+                }
                 if let Some(name) = canon.file_name().and_then(|s| s.to_str())
                     && (name == ".git" || name == "target" || name == "node_modules")
                 {
                     continue;
                 }
-                stack.push(canon);
-            } else if meta.is_file() {
-                if files.len() >= cap {
-                    truncated = true;
-                    break;
+                if visited_dirs.insert(canon.clone()) {
+                    stack.push(canon);
                 }
+            } else if meta.is_file() {
                 let rel = match canon.strip_prefix(&canon_root) {
                     Ok(r) => r.to_string_lossy().replace('\\', "/"),
                     Err(_) => continue,
                 };
+                if !seen_files.insert(rel.clone()) {
+                    continue;
+                }
+                if files.len() >= cap {
+                    truncated = true;
+                    break;
+                }
                 let extension = canon
                     .extension()
                     .and_then(|s| s.to_str())

@@ -15,8 +15,8 @@ use aecr_civil::{CivilSewerageSummary, CivilSiteSummary, SewerCodePreset};
 use aecr_codes::ComplianceReport;
 use aecr_cost::{BoqDocument, CurrencyCode, RateBook, RegionCode};
 use aecr_pig::{
-    ActorId, Command, CommandBus, ContentHash, ElementGuid, NodeId, NodeKind, NodePayload, PigNode,
-    VerificationPipeline, VerificationState,
+    ActorId, Command, CommandBus, CommandRecord, ContentHash, ElementGuid, NodeId, NodeKind,
+    NodePayload, PigNode, VerificationPipeline, VerificationState,
 };
 use axp_core::HostStateStore;
 use serde::{Deserialize, Serialize};
@@ -817,6 +817,75 @@ impl BimSessionEngine {
         })
     }
 
+    fn record_committed_batch(
+        &self,
+        world: &mut BimWorld,
+        pre_revision: u64,
+        label: String,
+        record: CommandRecord,
+    ) -> CommitOutcome {
+        let post_revision = pre_revision.saturating_add(1);
+        self.revision.store(post_revision, Ordering::Release);
+        let command_count = record.commands.len();
+        let affected_nodes: Vec<u64> = record.affected_nodes.iter().map(|n| n.0).collect();
+        world.history.record(HistoryEntry {
+            label: label.clone(),
+            pre_revision,
+            post_revision,
+            command_count,
+            affected_nodes: affected_nodes.clone(),
+        });
+        let revision_tag = format!("rev-{post_revision}-d{}", world.diff_session.groups().len());
+        CommitOutcome {
+            label,
+            pre_revision,
+            post_revision,
+            revision_tag,
+            command_count,
+            affected_nodes,
+        }
+    }
+
+    /// Builds and commits an atomic batch of PIG [`Command`]s inside a single write lock,
+    /// preventing concurrent callers from colliding on node IDs or revision checks.
+    pub fn apply_atomic_batch_with<T>(
+        &self,
+        actor: &str,
+        label: impl Into<String>,
+        expected_revision: Option<u64>,
+        build: impl FnOnce(&BimWorld) -> Result<(Vec<Command>, T), AecrAxpError>,
+    ) -> Result<(CommitOutcome, T), AecrAxpError> {
+        let label_str = label.into();
+        let (outcome, extra) =
+            self.write_world(|w| -> Result<(CommitOutcome, T), AecrAxpError> {
+                let pre_revision = self.revision.load(Ordering::Acquire);
+                if let Some(exp) = expected_revision
+                    && exp != pre_revision
+                {
+                    return Err(AecrAxpError::RevisionConflict {
+                        expected: exp,
+                        actual: pre_revision,
+                    });
+                }
+                let (commands, extra) = build(w)?;
+                if commands.is_empty() {
+                    return Err(AecrAxpError::InvalidInput(
+                        "atomic batch must contain at least one command".to_owned(),
+                    ));
+                }
+                let record = w
+                    .bus
+                    .apply_batch(ActorId::new(actor), now_unix_ns(), commands)?;
+                let outcome = self.record_committed_batch(w, pre_revision, label_str, record);
+                Ok((outcome, extra))
+            })?;
+        let _ = self.events_tx.send(EngineEvent::RevisionChanged {
+            revision: outcome.post_revision,
+            summary: outcome.label.clone(),
+        });
+        Ok((outcome, extra))
+    }
+
     /// Applies an ordered list of PIG [`Command`]s atomically in a single undo frame.
     pub fn apply_atomic_batch(
         &self,
@@ -830,45 +899,37 @@ impl BimSessionEngine {
                 "atomic batch must contain at least one command".to_owned(),
             ));
         }
-        let label_str = label.into();
-        let outcome = self.write_world(|w| -> Result<CommitOutcome, AecrAxpError> {
+        let (outcome, ()) =
+            self.apply_atomic_batch_with(actor, label, expected_revision, |_| Ok((commands, ())))?;
+        Ok(outcome)
+    }
+
+    /// Atomically commits all accepted Spatial Diff groups onto the live PIG [`CommandBus`],
+    /// increments the authoritative revision, records a [`HistoryEntry`], and broadcasts
+    /// [`EngineEvent::RevisionChanged`]. Returns `Ok(None)` when no groups are accepted.
+    pub fn commit_accepted_spatial_diffs(
+        &self,
+        author: &str,
+        message: impl Into<String>,
+    ) -> Result<Option<CommitOutcome>, AecrAxpError> {
+        let label_str = message.into();
+        let outcome = self.write_world(|w| -> Result<Option<CommitOutcome>, AecrAxpError> {
             let pre_revision = self.revision.load(Ordering::Acquire);
-            if let Some(exp) = expected_revision
-                && exp != pre_revision
-            {
-                return Err(AecrAxpError::RevisionConflict {
-                    expected: exp,
-                    actual: pre_revision,
-                });
-            }
-            let command_count = commands.len();
-            let record = w
-                .bus
-                .apply_batch(ActorId::new(actor), now_unix_ns(), commands)?;
-            let post_revision = pre_revision.saturating_add(1);
-            self.revision.store(post_revision, Ordering::Release);
-            let affected_nodes: Vec<u64> = record.affected_nodes.iter().map(|n| n.0).collect();
-            w.history.record(HistoryEntry {
-                label: label_str.clone(),
-                pre_revision,
-                post_revision,
-                command_count,
-                affected_nodes: affected_nodes.clone(),
-            });
-            let revision_tag = format!("rev-{post_revision}-d{}", w.diff_session.groups().len());
-            Ok(CommitOutcome {
-                label: label_str,
-                pre_revision,
-                post_revision,
-                revision_tag,
-                command_count,
-                affected_nodes,
-            })
+            let Some(record) =
+                w.diff_session
+                    .commit_accepted(&mut w.bus, ActorId::new(author), now_unix_ns())?
+            else {
+                return Ok(None);
+            };
+            let commit = self.record_committed_batch(w, pre_revision, label_str, record);
+            Ok(Some(commit))
         })?;
-        let _ = self.events_tx.send(EngineEvent::RevisionChanged {
-            revision: outcome.post_revision,
-            summary: outcome.label.clone(),
-        });
+        if let Some(ref commit) = outcome {
+            let _ = self.events_tx.send(EngineEvent::RevisionChanged {
+                revision: commit.post_revision,
+                summary: commit.label.clone(),
+            });
+        }
         Ok(outcome)
     }
 
