@@ -32,7 +32,16 @@ pollster = "1.0"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 axum = { version = "0.8", features = ["ws", "json"] }
 redb = "4.4"
-rkyv = "0.8"
+rkyv = { version = "0.8", features = ["bytecheck"] }
+axp-proto = { version = "0.1", features = ["rkyv"] }
+axp-core = { version = "0.1", default-features = false }
+axp-transport = { version = "0.1", default-features = false, features = ["sonic"] }
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+png = "0.18"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
+url = "2.5"
 aecr-pig = { path = "crates/aecr-pig", version = "=0.17.0", default-features = false }
 aecr-cost = { path = "crates/aecr-cost", version = "=0.17.0" }
 aecr-codes = { path = "crates/aecr-codes", version = "=0.17.0" }
@@ -78,7 +87,7 @@ aecr-arch = { workspace = true }
 aecr-civil = { workspace = true }
 aecr-sync = { workspace = true }
 aecr-ai = { workspace = true }
-aecr-view = { workspace = true }
+aecr-view = { workspace = true, optional = true }
 cadr = { workspace = true, default-features = false }
 femr = { workspace = true, default-features = false }
 flate2 = "1"
@@ -106,10 +115,11 @@ harness = false
 test = false
 
 [features]
-default = ["rayon"]
+default = ["rayon", "view"]
+view = ["dep:aecr-view"]
 rayon = ["dep:rayon", "aecr-pig/rayon", "cadr/rayon", "ifcr/rayon"]
 cuda = ["aecr-pig/cuda", "cadr/cuda", "ifcr/cuda"]
-wgpu = ["aecr-pig/wgpu", "cadr/wgpu", "ifcr/wgpu", "aecr-view/wgpu"]
+wgpu = ["aecr-pig/wgpu", "cadr/wgpu", "ifcr/wgpu", "view", "aecr-view/wgpu"]
 store = ["aecr-pig/store"]
 server = ["aecr-sync/server"]
 

@@ -1,0 +1,40 @@
+[package]
+name = "aecr-axp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Headless AXP host runtime, BIM session engine, deterministic workflows, and loopback routers for AECR"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+aecr = { path = "../..", default-features = false, features = ["rayon"] }
+aecr-ai = { workspace = true }
+aecr-arch = { workspace = true }
+aecr-civil = { workspace = true }
+aecr-codes = { workspace = true }
+aecr-cost = { workspace = true }
+aecr-draw = { workspace = true }
+aecr-pig = { workspace = true }
+axp-core = { workspace = true }
+axp-proto = { workspace = true }
+axp-transport = { workspace = true }
+axum = { workspace = true }
+blake3 = { workspace = true }
+bytes = { workspace = true }
+futures-util = { workspace = true }
+matlr = { workspace = true }
+png = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+tower = "0.5"
+
+[lints]
+workspace = true

@@ -22,6 +22,7 @@ pub use aecr_cost::rebar_cage::{
 pub use aecr_draw as draw;
 pub use aecr_pig as pig;
 pub use aecr_sync as sync;
+#[cfg(feature = "view")]
 pub use aecr_view as view;
 pub use coordination::federation;
 pub use ifc::{
