@@ -26,6 +26,8 @@ bytes = { workspace = true }
 futures-util = { workspace = true }
 matlr = { workspace = true }
 png = { workspace = true }
+reqwest = { workspace = true }
+rkyv = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

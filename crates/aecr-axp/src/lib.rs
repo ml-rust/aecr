@@ -7,6 +7,8 @@
 pub mod activity;
 pub mod engine;
 pub mod error;
+pub mod harness;
+pub mod llm;
 pub mod meta_tools;
 pub mod plan_render;
 pub mod provider;
@@ -27,6 +29,23 @@ pub use engine::{
     STATE_URI_VERIFICATION_STATUS, STATE_URI_VIEWPORT_CAMERA, STATE_URI_WORKSPACE_FILES, make_node,
 };
 pub use error::AecrAxpError;
+pub use harness::{
+    AEC_ASSISTANT_SKILL, ANALYST_AND_COORDINATION_CAPABILITIES, AssistantHarness,
+    COMPACTION_TARGET_PERCENT, COMPACTION_TRIGGER_PERCENT, COST_AND_SCHEDULE_CAPABILITIES,
+    CompactionReport, ContextBudgetStatus, MODELER_CAPABILITIES, NarrativeMemory,
+    PERSISTED_SESSION_VERSION, PersistedSession, PersistedTurn, PinnedFacts, SESSION_MAGIC,
+    SHARED_TURN_TOOL_BUDGET, SessionMemory, TurnIntent, WORKER_MAX_ROUNDS, WorkerKind,
+    build_blackboard_context, capability_to_openai_name, classify_turn_intent,
+    compact_session_memory, delegate_worker_tool_schema, estimate_tokens,
+    load_persisted_session_rkyv, openai_to_capability_name, project_capabilities_to_openai_tools,
+    save_persisted_session_rkyv, select_direct_tools_for_prompt,
+};
+pub use llm::{
+    AssistantStreamEvent, ChatTurn, ConnectionTestResult, HTTP_CHAT_TIMEOUT, HTTP_CONNECT_TIMEOUT,
+    HTTP_PROBE_TIMEOUT, LlmChatResponse, LlmConfig, LlmProviderPreset, LlmUsage,
+    MAX_LLM_RESPONSE_BYTES, RedactedSecret, axp_meta_tools_schema, read_bounded_body,
+    send_chat_completion, test_connection, validate_base_url,
+};
 pub use meta_tools::{AecAxpHost, ArtifactSlice, capability_set_for_tools};
 pub use plan_render::{
     PlanRenderOptions, StillRenderOptions, render_plan_png, render_plan_svg, render_still_png,
