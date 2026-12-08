@@ -1429,10 +1429,36 @@ impl AssistantHarness {
         cancel: &AtomicBool,
         tx: Option<&UnboundedSender<AssistantStreamEvent>>,
     ) -> Result<LlmChatResponse, AecrAxpError> {
+        match self
+            .chat_turn_inner(host, session_id, config, user_prompt, activity, cancel, tx)
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(AecrAxpError::Cancelled) => {
+                emit_stream_event(tx, AssistantStreamEvent::Cancelled);
+                publish_activity(activity, ActorKind::Assistant, ActivityPhase::Idle, None);
+                Err(AecrAxpError::Cancelled)
+            }
+            Err(err) => {
+                report_turn_error(activity, tx, &err);
+                Err(err)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn chat_turn_inner(
+        &mut self,
+        host: &AecAxpHost,
+        session_id: &SessionId,
+        config: &LlmConfig,
+        user_prompt: &str,
+        activity: Option<&ActivityBus>,
+        cancel: &AtomicBool,
+        tx: Option<&UnboundedSender<AssistantStreamEvent>>,
+    ) -> Result<LlmChatResponse, AecrAxpError> {
         let turn_started = Instant::now();
         if cancel.load(Ordering::Acquire) {
-            emit_stream_event(tx, AssistantStreamEvent::Cancelled);
-            publish_activity(activity, ActorKind::Assistant, ActivityPhase::Idle, None);
             return Err(AecrAxpError::Cancelled);
         }
 
@@ -1452,20 +1478,8 @@ impl AssistantHarness {
             None,
         );
 
-        let base_url = match validate_base_url(&config.base_url) {
-            Ok(url) => url,
-            Err(err) => {
-                report_turn_error(activity, tx, &err);
-                return Err(err);
-            }
-        };
-        let client = match build_http_client(HTTP_CHAT_TIMEOUT) {
-            Ok(c) => c,
-            Err(err) => {
-                report_turn_error(activity, tx, &err);
-                return Err(err);
-            }
-        };
+        let base_url = validate_base_url(&config.base_url)?;
+        let client = build_http_client(HTTP_CHAT_TIMEOUT)?;
 
         // Sync pinned facts from live blackboard and check auto-compaction trigger (>= 80%).
         self.memory.pinned.refresh_from_blackboard(host, session_id);
@@ -1554,8 +1568,6 @@ impl AssistantHarness {
 
         for round in 0..=config.max_tool_rounds {
             if cancel.load(Ordering::Acquire) {
-                emit_stream_event(tx, AssistantStreamEvent::Cancelled);
-                publish_activity(activity, ActorKind::Assistant, ActivityPhase::Idle, None);
                 return Err(AecrAxpError::Cancelled);
             }
             if round > 0 {
@@ -1576,29 +1588,10 @@ impl AssistantHarness {
                 );
             }
 
-            let parsed = match send_chat_completion_round(
+            let parsed = send_chat_completion_round(
                 &client, &endpoint, auth_key, config, &messages, &tools, cancel, true, tx,
             )
-            .await
-            {
-                Ok(p) => p,
-                Err(AecrAxpError::Cancelled) => {
-                    emit_stream_event(tx, AssistantStreamEvent::Cancelled);
-                    publish_activity(activity, ActorKind::Assistant, ActivityPhase::Idle, None);
-                    return Err(AecrAxpError::Cancelled);
-                }
-                Err(err) => {
-                    publish_activity(
-                        activity,
-                        ActorKind::Assistant,
-                        ActivityPhase::Error {
-                            message: err.to_string(),
-                        },
-                        None,
-                    );
-                    return Err(err);
-                }
-            };
+            .await?;
 
             if let Some(usage) = parsed.usage {
                 last_usage = Some(usage);
@@ -1606,9 +1599,9 @@ impl AssistantHarness {
             }
 
             let Some(choice) = parsed.choices.into_iter().next() else {
-                let err = AecrAxpError::Llm("LLM response contained no choices".to_owned());
-                report_turn_error(activity, tx, &err);
-                return Err(err);
+                return Err(AecrAxpError::Llm(
+                    "LLM response contained no choices".to_owned(),
+                ));
             };
 
             let incoming_calls = choice.message.tool_calls.unwrap_or_default();
@@ -1647,12 +1640,10 @@ impl AssistantHarness {
             }
 
             if round == config.max_tool_rounds {
-                let err = AecrAxpError::Llm(format!(
+                return Err(AecrAxpError::Llm(format!(
                     "exceeded max_tool_rounds ({})",
                     config.max_tool_rounds
-                ));
-                report_turn_error(activity, tx, &err);
-                return Err(err);
+                )));
             }
 
             let (normalized_calls, assistant_msg) =
@@ -1663,8 +1654,6 @@ impl AssistantHarness {
 
             for (call_id, call) in normalized_calls {
                 if cancel.load(Ordering::Acquire) {
-                    emit_stream_event(tx, AssistantStreamEvent::Cancelled);
-                    publish_activity(activity, ActorKind::Assistant, ActivityPhase::Idle, None);
                     return Err(AecrAxpError::Cancelled);
                 }
 
@@ -1793,13 +1782,6 @@ impl AssistantHarness {
                             }
                         }
                         Err(AecrAxpError::Cancelled) => {
-                            emit_stream_event(tx, AssistantStreamEvent::Cancelled);
-                            publish_activity(
-                                activity,
-                                ActorKind::Assistant,
-                                ActivityPhase::Idle,
-                                None,
-                            );
                             return Err(AecrAxpError::Cancelled);
                         }
                         Err(err) => {
@@ -1851,12 +1833,10 @@ impl AssistantHarness {
             }
         }
 
-        let err = AecrAxpError::Llm(format!(
+        Err(AecrAxpError::Llm(format!(
             "exceeded max_tool_rounds ({})",
             config.max_tool_rounds
-        ));
-        report_turn_error(activity, tx, &err);
-        Err(err)
+        )))
     }
 
     #[allow(clippy::too_many_arguments)]

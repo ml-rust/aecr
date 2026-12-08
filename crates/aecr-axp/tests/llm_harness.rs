@@ -1115,3 +1115,79 @@ async fn allow_camera_control_false_strips_and_blocks_set_camera() -> TestResult
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn chat_turn_error_path_resets_activity_bus_cleanly() -> TestResult {
+    let engine = Arc::new(BimSessionEngine::new_seeded_demo());
+    let host = AecAxpHost::new(engine)?;
+    let activity = ActivityBus::new();
+    let cancel = AtomicBool::new(false);
+    let mut cfg = LlmConfig::from_preset(LlmProviderPreset::BlazrLocal);
+    cfg.base_url = "http://127.0.0.1:1/v1".to_owned();
+
+    let mut harness = AssistantHarness::new();
+    let bad_sid = axp_proto::SessionId("s_nonexistent".to_owned());
+
+    // AnalyzeReadOnly path triggers `?` on project_capabilities_to_openai_tools
+    let (tx_ro, mut rx_ro) = tokio::sync::mpsc::unbounded_channel();
+    let err_ro = harness
+        .chat_turn(
+            &host,
+            &bad_sid,
+            &cfg,
+            "Audit the model",
+            Some(&activity),
+            &cancel,
+            Some(&tx_ro),
+        )
+        .await;
+    assert!(err_ro.is_err());
+    assert!(!activity.snapshot().ai_active);
+    assert!(activity.snapshot().current_step.is_none());
+    let seq_after_ro = activity.snapshot().last_seq;
+    assert!(
+        activity
+            .replay_since(0)
+            .iter()
+            .any(|e| e.seq == seq_after_ro && matches!(e.phase, ActivityPhase::Error { .. }))
+    );
+    let mut saw_ro_err = false;
+    while let Ok(ev) = rx_ro.try_recv() {
+        if matches!(ev, AssistantStreamEvent::Error(_)) {
+            saw_ro_err = true;
+        }
+    }
+    assert!(saw_ro_err);
+
+    // ExecuteWrite path also resets ActivityBus on `?` error
+    let (tx_w, mut rx_w) = tokio::sync::mpsc::unbounded_channel();
+    let err_w = harness
+        .chat_turn(
+            &host,
+            &bad_sid,
+            &cfg,
+            "Add a 4.0 m concrete partition wall",
+            Some(&activity),
+            &cancel,
+            Some(&tx_w),
+        )
+        .await;
+    assert!(err_w.is_err());
+    assert!(!activity.snapshot().ai_active);
+    assert!(activity.snapshot().current_step.is_none());
+    let seq_after_w = activity.snapshot().last_seq;
+    assert!(
+        activity
+            .replay_since(seq_after_ro)
+            .iter()
+            .any(|e| e.seq == seq_after_w && matches!(e.phase, ActivityPhase::Error { .. }))
+    );
+    let mut saw_w_err = false;
+    while let Ok(ev) = rx_w.try_recv() {
+        if matches!(ev, AssistantStreamEvent::Error(_)) {
+            saw_w_err = true;
+        }
+    }
+    assert!(saw_w_err);
+    Ok(())
+}
