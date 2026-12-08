@@ -7,6 +7,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-08
+
+### Added
+
+- `aecr-view`: add O(1) `VisibilityMode::AllowList` / `DenyList` isolate with bit-31 GPU hidden culling (`INSTANCE_FLAG_HIDDEN`), two-level SAH `TwoLevelBvh` (`Tlas` + `Blas`) with exact `f64` Möller-Trumbore ray picking and Gribb-Hartmann frustum culling (`100k` instanced bolts `<2 ms` pick), and `OrbitCamera::view_proj_rte` for geodetic tile origins.
+- `aecr-sync`: add pure-Rust Deflate-compressed chunked `blake3` Merkle delta framing (`chunk`), upfront receiver RAM-budget negotiation (`BudgetExceeded` HTTP `413`), WebSocket `FlowControlWindow` backpressure (`protocol`), and `8 MiB` `DefaultBodyLimit` chunked push routes (`/delta/push/{init,chunk,commit}`).
+- `aecr-civil`: add out-of-core 2-pass disk-backed Morton octree builder with `f64` RTE tile origins and `OctreeLodIndex` (`octree`), pure-Rust streaming LAS 1.2/1.4 VLR/chunk reader (`las::LasStreamReader`), ASTM E57 paged binary + Castagnoli CRC-32C + XML `<data3D>` stream reader (`e57`), and LandXML duplicate-surface rejection + disconnected-segment/length-mismatch diagnostics (`landxml`).
+
+### Changed
+
+- `workspace`: upgrade `ifcr` from `0.4` to `0.5` (zero-copy `StepByteIndex`, `IfcMappedItem` instancing, `ImportDiagnosticReport`, IFC 4.3 alignments, rebar curves, steel profiles, and open-shell winding normalization).
+
 ## [0.18.0] - 2026-12-08
 
 ### Added
