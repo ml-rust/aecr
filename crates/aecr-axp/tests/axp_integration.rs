@@ -9,16 +9,22 @@ use std::sync::Arc;
 
 use aecr_axp::{
     AEC_CAPABILITY_NAMES, AEC_STATE_URIS, ActivityBus, ActivityPhase, ActorKind, AecAxpHost,
-    AecrAxpError, BatchMutateRequest, BatchOperation, BimSessionEngine, CameraCommand, FamilyKind,
-    HUMAN_ACTIVE_TTL_MS, NodeRef, PlaceFamilyRequest, PlanRenderOptions, StillRenderOptions,
-    StudioAutomationState, UiTreeSnapshot, batch_mutate, build_automation_router,
-    list_workspace_files_in_root, make_node, place_family, render_plan_png, render_plan_svg,
-    render_still_png, render_still_svg, run_full_model_audit, serve_loopback_axp,
+    AecrAxpError, BatchMutateRequest, BatchOperation, BimSessionEngine, CameraCommand, EngineEvent,
+    FamilyKind, HUMAN_ACTIVE_TTL_MS, NodeRef, PlaceFamilyRequest, PlanRenderOptions,
+    READ_ONLY_AEC_CAPABILITY_NAMES, StillRenderOptions, StudioAutomationState, UiTreeSnapshot,
+    batch_mutate, build_aec_provider_filtered, build_automation_router,
+    check_loopback_host_and_origin, generate_loopback_token, list_workspace_files_in_root,
+    make_node, place_family, render_plan_png, render_plan_svg, render_still_png, render_still_svg,
+    run_full_model_audit, serve_loopback_axp, serve_loopback_axp_filtered,
 };
 use aecr_pig::{Command, NodeKind, NodePayload};
-use axp_proto::JobStatusProto;
+use axp_core::{AxpRuntime, CapabilitySet, ProviderRegistry, RuntimeCapability, SessionOptions};
+use axp_proto::{
+    ApprovalDecision, Capability, EnforcementTier, IndexRequest, JobStatusProto,
+    SessionOpenRequest, SessionOpenResponse,
+};
 use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -541,7 +547,447 @@ async fn serve_loopback_axp_rejects_non_loopback_and_shuts_down_cleanly() -> Tes
 
     let handle = serve_loopback_axp(engine, ws.path(), "127.0.0.1:0").await?;
     assert!(handle.addr().ip().is_loopback());
-    assert_eq!(handle.token().len(), 64);
+    assert!(handle.token().starts_with("ct_"));
+    assert_eq!(handle.token().len(), 67);
+    handle.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn workspace_discovery_terminates_on_internal_symlink_cycle() -> TestResult {
+    let ws = tempfile::tempdir()?;
+    std::fs::create_dir_all(ws.path().join("sub"))?;
+    std::fs::write(ws.path().join("inside.ifc"), b"IFC4")?;
+    std::fs::write(ws.path().join("sub").join("nested.ifc"), b"IFC4-SUB")?;
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(".", ws.path().join("loop"))?;
+        std::os::unix::fs::symlink("..", ws.path().join("sub").join("up"))?;
+    }
+
+    let listing = list_workspace_files_in_root(ws.path(), None, 500)?;
+    let paths: Vec<&str> = listing
+        .files
+        .iter()
+        .map(|entry| entry.relative_path.as_str())
+        .collect();
+    assert_eq!(paths, vec!["inside.ifc", "sub/nested.ifc"]);
+    assert!(!listing.truncated);
+    Ok(())
+}
+
+#[tokio::test]
+async fn loopback_rejects_missing_or_duplicate_host_and_generates_csprng_tokens() -> TestResult {
+    let t1 = generate_loopback_token("aecr-cli")?;
+    let t2 = generate_loopback_token("aecr-cli")?;
+    assert_ne!(t1, t2);
+    assert!(t1.starts_with("ct_") && t1.len() == 67);
+    assert!(t2.starts_with("ct_") && t2.len() == 67);
+
+    // Direct check_loopback_host_and_origin validation
+    assert_eq!(
+        check_loopback_host_and_origin(&HeaderMap::new()),
+        Err(StatusCode::FORBIDDEN)
+    );
+    let mut dup_hosts = HeaderMap::new();
+    dup_hosts.append(header::HOST, HeaderValue::from_static("127.0.0.1:4100"));
+    dup_hosts.append(header::HOST, HeaderValue::from_static("127.0.0.1:4100"));
+    assert_eq!(
+        check_loopback_host_and_origin(&dup_hosts),
+        Err(StatusCode::FORBIDDEN)
+    );
+
+    let mut dup_origins = HeaderMap::new();
+    dup_origins.insert(header::HOST, HeaderValue::from_static("127.0.0.1:4100"));
+    dup_origins.append(
+        header::ORIGIN,
+        HeaderValue::from_static("http://127.0.0.1:4100"),
+    );
+    dup_origins.append(
+        header::ORIGIN,
+        HeaderValue::from_static("http://localhost:4100"),
+    );
+    assert_eq!(
+        check_loopback_host_and_origin(&dup_origins),
+        Err(StatusCode::FORBIDDEN)
+    );
+
+    // Automation router rejects missing Host, duplicate Host, duplicate Origin, and length-mismatched token
+    let bus = Arc::new(ActivityBus::new());
+    let router = build_automation_router(bus, &t1)?;
+
+    let missing_host = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/activity")
+                .header(header::AUTHORIZATION, format!("Bearer {t1}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(missing_host.status(), StatusCode::FORBIDDEN);
+
+    let duplicate_host = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/activity")
+                .header(header::HOST, "127.0.0.1:4100")
+                .header(header::HOST, "localhost:4100")
+                .header(header::AUTHORIZATION, format!("Bearer {t1}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(duplicate_host.status(), StatusCode::FORBIDDEN);
+
+    let short_token = router
+        .oneshot(
+            Request::builder()
+                .uri("/v1/activity")
+                .header(header::HOST, "127.0.0.1:4100")
+                .header(header::AUTHORIZATION, "Bearer short")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(short_token.status(), StatusCode::UNAUTHORIZED);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stage_spatial_diff_commit_increments_engine_revision_and_records_history() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let engine = Arc::new(BimSessionEngine::new_seeded_demo().with_workspace_root(tmp.path()));
+    let host = AecAxpHost::new(Arc::clone(&engine))?;
+    let (sid, _tok) = host.open_session(tmp.path(), None)?;
+    let mut rx = engine.subscribe();
+
+    let stage_resp = host
+        .run_tool(
+            &sid,
+            "aec.propose_add_wall",
+            json!({
+                "name": "Approved Partition W2",
+                "origin_m": [6.0, 2.0, 0.0],
+                "size_m": [0.20, 4.0, 3.0]
+            }),
+            false,
+            None,
+            Some(2_000),
+        )
+        .await?;
+    assert_eq!(stage_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+
+    let rev_before = engine.revision();
+    let undo_before = engine.read_world(|w| w.history.undo_depth());
+    let nodes_before = engine.read_world(|w| w.bus.graph().nodes().len());
+
+    let start = host
+        .run_tool(
+            &sid,
+            "aec.stage_spatial_diff_commit",
+            json!({ "accept_all_pending": true }),
+            false,
+            None,
+            None,
+        )
+        .await?;
+
+    let mut approval_id_opt = None;
+    for _ in 0..200 {
+        let status = host.runtime().job_status(&sid, &start.job_id)?;
+        if let JobStatusProto::AwaitingApproval { approval_id, .. } = status.status {
+            approval_id_opt = Some(approval_id);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let approval_id = approval_id_opt.ok_or("timed out waiting for AwaitingApproval")?;
+    let _ = host.approve_job(
+        &sid,
+        &start.job_id,
+        approval_id,
+        ApprovalDecision::Approve,
+        None,
+    )?;
+
+    let done = host
+        .runtime()
+        .wait_job_response(&sid, &start.job_id, 2_000)
+        .await?;
+    assert_eq!(done.status, Some(JobStatusProto::Exited { code: 0 }));
+    assert_eq!(engine.revision(), rev_before + 1);
+    assert_eq!(
+        engine.read_world(|w| w.history.undo_depth()),
+        undo_before + 1
+    );
+    assert_eq!(
+        engine.read_world(|w| w.bus.graph().nodes().len()),
+        nodes_before + 1
+    );
+
+    let mut saw_rev_event = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(
+            ev,
+            EngineEvent::RevisionChanged { revision, .. } if revision == rev_before + 1
+        ) {
+            saw_rev_event = true;
+        }
+    }
+    assert!(saw_rev_event);
+
+    // Undo reverts the committed Spatial Diff cleanly
+    let _ = engine.undo()?;
+    assert_eq!(
+        engine.read_world(|w| w.bus.graph().nodes().len()),
+        nodes_before
+    );
+    let _ = host.close(&sid)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn analyze_sewerage_dry_run_does_not_mutate_world_state() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let engine = Arc::new(BimSessionEngine::new_seeded_demo().with_workspace_root(tmp.path()));
+    let host = AecAxpHost::new(Arc::clone(&engine))?;
+    let (sid, _tok) = host.open_session(tmp.path(), None)?;
+    let before = engine.state_civil_summary();
+
+    let resp = host
+        .run_tool(
+            &sid,
+            "aec.analyze_sewerage",
+            json!({ "code": "msig_vol3" }),
+            true,
+            None,
+            Some(2_000),
+        )
+        .await?;
+    assert_eq!(resp.status, Some(JobStatusProto::Exited { code: 0 }));
+    let payload = resp
+        .result
+        .ok_or("missing analyze_sewerage dry-run result")?;
+    assert_eq!(
+        payload.get("code_slug").and_then(Value::as_str),
+        Some("msig_vol3")
+    );
+    assert_eq!(engine.state_civil_summary(), before);
+    let _ = host.close(&sid)?;
+    Ok(())
+}
+
+#[test]
+fn concurrent_batch_mutate_allocates_disjoint_node_ids_atomically() -> TestResult {
+    let engine = Arc::new(BimSessionEngine::new_seeded_demo());
+    let initial_rev = engine.revision();
+    let initial_count = engine.read_world(|w| w.bus.graph().nodes().len());
+
+    let results: Vec<Result<Vec<u64>, AecrAxpError>> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for idx in 0..4_usize {
+            let eng = Arc::clone(&engine);
+            handles.push(scope.spawn(move || {
+                let outcome = batch_mutate(
+                    &eng,
+                    &BatchMutateRequest {
+                        label: format!("Concurrent wall {idx}"),
+                        operations: vec![BatchOperation::PlaceFamily {
+                            alias: None,
+                            family: FamilyKind::Wall,
+                            name: format!("Concurrent Wall {idx}"),
+                            origin_m: [idx as f64 * 2.0, 4.0, 0.0],
+                            size_m: None,
+                            host_id: None,
+                            level_id: Some(NodeRef::Id(1)),
+                        }],
+                        expected_revision: None,
+                        dry_run: false,
+                    },
+                )?;
+                Ok(outcome.affected_nodes)
+            }));
+        }
+        let mut collected = Vec::with_capacity(handles.len());
+        for handle in handles {
+            if let Ok(res) = handle.join() {
+                collected.push(res);
+            }
+        }
+        collected
+    });
+
+    assert_eq!(results.len(), 4);
+    let mut ids = std::collections::BTreeSet::new();
+    for res in results {
+        let nodes = res?;
+        assert_eq!(nodes.len(), 1);
+        assert!(
+            ids.insert(nodes[0]),
+            "duplicate NodeId allocated: {}",
+            nodes[0]
+        );
+    }
+    assert_eq!(engine.revision(), initial_rev + 4);
+    assert_eq!(
+        engine.read_world(|w| w.bus.graph().nodes().len()),
+        initial_count + 4
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn serve_loopback_axp_filtered_read_only_restricts_capabilities() -> TestResult {
+    let ws = tempfile::tempdir()?;
+    let engine = Arc::new(BimSessionEngine::new_seeded_demo().with_workspace_root(ws.path()));
+
+    // 1. Direct provider check: only the 14 read-only capabilities are registered and callable.
+    let runtime = Arc::new(AxpRuntime::with_registry(ProviderRegistry::new()));
+    let provider = build_aec_provider_filtered(Arc::clone(&engine), runtime.state().clone(), true)?;
+    runtime.register_provider(provider)?;
+    let (sid, _tok) = runtime.open_session(
+        ws.path(),
+        EnforcementTier::DevNone,
+        CapabilitySet::new(
+            AEC_CAPABILITY_NAMES
+                .iter()
+                .map(|n| RuntimeCapability::Tool((*n).to_owned()))
+                .collect(),
+        ),
+        SessionOptions {
+            allow_in_process_providers: true,
+        },
+    )?;
+    let index = runtime.index_filtered_with_query(&sid, Some("aec"), None, None, Some(50))?;
+    let names: Vec<&str> = index.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names.len(), READ_ONLY_AEC_CAPABILITY_NAMES.len());
+    for mutating in [
+        "aec.propose_add_wall",
+        "aec.propose_resize_member",
+        "aec.propose_add_beam",
+        "aec.stage_spatial_diff_commit",
+        "aec.batch_mutate",
+        "aec.place_family",
+        "aec.set_camera",
+        "aec.undo",
+        "aec.redo",
+    ] {
+        assert!(
+            !names.contains(&mutating),
+            "mutating tool exposed: {mutating}"
+        );
+    }
+
+    let denied_place = runtime
+        .start_job_response(&axp_proto::JobStartRequest {
+            session_id: sid.clone(),
+            cap_token: String::new(),
+            payload: axp_proto::JobPayload::Capability {
+                name: "aec.place_family".to_owned(),
+                params: json!({
+                    "family": "wall",
+                    "name": "Blocked Wall",
+                    "origin_m": [0.0, 0.0, 0.0]
+                }),
+            },
+            cwd: None,
+            capabilities: Vec::new(),
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
+            wait_ms: Some(2_000),
+        })
+        .await;
+    assert!(denied_place.is_err());
+
+    let civil_before = engine.state_civil_summary();
+    let sew_ro = runtime
+        .start_job_response(&axp_proto::JobStartRequest {
+            session_id: sid,
+            cap_token: String::new(),
+            payload: axp_proto::JobPayload::Capability {
+                name: "aec.analyze_sewerage".to_owned(),
+                params: json!({ "code": "msig_vol3" }),
+            },
+            cwd: None,
+            capabilities: Vec::new(),
+            idempotency_key: None,
+            dry_run: false,
+            expected_revision: None,
+            wait_ms: Some(2_000),
+        })
+        .await?;
+    assert_eq!(sew_ro.status, Some(JobStatusProto::Exited { code: 0 }));
+    assert_eq!(engine.state_civil_summary(), civil_before);
+
+    // 2. Over HTTP loopback server with read_only = true, axp.index reports only read-only tools.
+    let handle = serve_loopback_axp_filtered(engine, ws.path(), "127.0.0.1:0", true).await?;
+    let url = format!("http://{}/", handle.addr());
+    let client = reqwest::Client::new();
+    let open_req = SessionOpenRequest {
+        workspace: ws.path().to_string_lossy().into_owned(),
+        sandbox_tier: EnforcementTier::DevNone,
+        capabilities: AEC_CAPABILITY_NAMES
+            .iter()
+            .map(|name| Capability(format!("tool:{name}")))
+            .collect(),
+        protocol_version: None,
+        features: Vec::new(),
+    };
+    let open_resp: Value = client
+        .post(&url)
+        .bearer_auth(handle.token())
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": open_req,
+        }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let opened: SessionOpenResponse = serde_json::from_value(
+        open_resp
+            .get("result")
+            .cloned()
+            .ok_or("missing session.open result")?,
+    )?;
+
+    let idx_req = IndexRequest {
+        session_id: opened.session_id,
+        cap_token: opened.cap_token,
+        namespace: Some("aec".to_owned()),
+        query: None,
+        limit: Some(50),
+        cursor: None,
+    };
+    let idx_resp: Value = client
+        .post(&url)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "axp.index",
+            "params": idx_req,
+        }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let entries = idx_resp
+        .pointer("/result/entries")
+        .and_then(Value::as_array)
+        .ok_or("missing axp.index entries")?;
+    assert_eq!(entries.len(), READ_ONLY_AEC_CAPABILITY_NAMES.len());
+    for entry in entries {
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("missing entry name")?;
+        assert!(READ_ONLY_AEC_CAPABILITY_NAMES.contains(&name));
+    }
+
     handle.shutdown().await?;
     Ok(())
 }

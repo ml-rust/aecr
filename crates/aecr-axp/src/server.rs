@@ -31,19 +31,11 @@ use crate::activity::{
 };
 use crate::engine::BimSessionEngine;
 use crate::error::AecrAxpError;
-use crate::provider::build_aec_provider;
+use crate::provider::build_aec_provider_filtered;
 
-/// Generates a fresh 256-bit hex bearer token using `blake3` over process/timestamp entropy.
-#[must_use]
-pub fn generate_loopback_token(salt: &str) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(salt.as_bytes());
-    hasher.update(&std::process::id().to_le_bytes());
-    let now_ns = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0_u128, |d| d.as_nanos());
-    hasher.update(&now_ns.to_le_bytes());
-    hasher.finalize().to_hex().to_string()
+/// Generates a fresh >=256-bit CSPRNG bearer token using OS randomness (`axp_core::CapToken`).
+pub fn generate_loopback_token(_purpose: &str) -> Result<String, AecrAxpError> {
+    Ok(axp_core::CapToken::generate()?.expose().to_owned())
 }
 
 /// Returns `true` when `host` (with optional `:port`) is a loopback host (`127.0.0.1`,
@@ -85,16 +77,30 @@ pub fn is_loopback_host(host: &str) -> bool {
 
 /// Validates `Host` and `Origin` headers to block DNS-rebinding and cross-origin browser attacks.
 pub fn check_loopback_host_and_origin(headers: &HeaderMap) -> Result<(), StatusCode> {
-    if let Some(host_val) = headers.get(header::HOST) {
-        let host_str = host_val.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
-        if !is_loopback_host(host_str) {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let Some(first_host) = hosts.next() else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    if hosts.next().is_some() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let host_str = first_host.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
+    if !is_loopback_host(host_str) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    if let Some(first_origin) = origins.next() {
+        if origins.next().is_some() {
             return Err(StatusCode::FORBIDDEN);
         }
-    }
-    if let Some(origin_val) = headers.get(header::ORIGIN) {
-        let origin_str = origin_val.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
+        let origin_str = first_origin.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
         let parsed = Url::parse(origin_str).map_err(|_| StatusCode::FORBIDDEN)?;
-        if parsed.scheme() != "http" || !parsed.username().is_empty() || parsed.password().is_some()
+        if parsed.scheme() != "http"
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
         {
             return Err(StatusCode::FORBIDDEN);
         }
@@ -134,7 +140,7 @@ pub fn build_loopback_router(
 pub struct LoopbackServerInfo {
     /// Local bound socket address.
     pub addr: SocketAddr,
-    /// Ephemeral 256-bit hex bearer token required in `Authorization: Bearer <token>`.
+    /// Ephemeral >=256-bit CSPRNG bearer token required in `Authorization: Bearer <token>`.
     pub token: String,
 }
 
@@ -191,6 +197,7 @@ async fn bind_loopback_server(
     engine: Arc<BimSessionEngine>,
     workspace_root: impl AsRef<Path>,
     bind_addr: &str,
+    read_only: bool,
 ) -> Result<(tokio::net::TcpListener, Router, LoopbackServerInfo), AecrAxpError> {
     if !is_loopback_host(bind_addr) {
         return Err(AecrAxpError::InvalidInput(format!(
@@ -199,11 +206,12 @@ async fn bind_loopback_server(
     }
 
     let runtime = AxpRuntime::with_registry(ProviderRegistry::new());
-    let provider = build_aec_provider(Arc::clone(&engine), runtime.state().clone())?;
+    let provider =
+        build_aec_provider_filtered(Arc::clone(&engine), runtime.state().clone(), read_only)?;
     runtime.register_provider(provider)?;
     engine.sync_state_store(runtime.state());
 
-    let token = generate_loopback_token("aecr-cli");
+    let token = generate_loopback_token("aecr-cli")?;
     let router = build_loopback_router(runtime, &token, workspace_root)?;
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
@@ -234,7 +242,33 @@ where
     F: FnOnce(&LoopbackServerInfo),
     S: Future<Output = ()> + Send + 'static,
 {
-    let (listener, router, info) = bind_loopback_server(engine, workspace_root, bind_addr).await?;
+    serve_loopback_until_shutdown_filtered(
+        engine,
+        workspace_root,
+        bind_addr,
+        false,
+        on_bound,
+        shutdown,
+    )
+    .await
+}
+
+/// Binds a security-hardened loopback AXP/MCP server on `bind_addr`, restricting registered
+/// capabilities to read-only tools when `read_only` is `true`, and serves until `shutdown`.
+pub async fn serve_loopback_until_shutdown_filtered<F, S>(
+    engine: Arc<BimSessionEngine>,
+    workspace_root: impl AsRef<Path>,
+    bind_addr: &str,
+    read_only: bool,
+    on_bound: F,
+    shutdown: S,
+) -> Result<(), AecrAxpError>
+where
+    F: FnOnce(&LoopbackServerInfo),
+    S: Future<Output = ()> + Send + 'static,
+{
+    let (listener, router, info) =
+        bind_loopback_server(engine, workspace_root, bind_addr, read_only).await?;
     let bound_addr = info.addr;
     on_bound(&info);
     axum::serve(listener, router)
@@ -254,7 +288,19 @@ pub async fn serve_loopback_axp(
     workspace_root: impl AsRef<Path>,
     bind_addr: &str,
 ) -> Result<LoopbackServerHandle, AecrAxpError> {
-    let (listener, router, info) = bind_loopback_server(engine, workspace_root, bind_addr).await?;
+    serve_loopback_axp_filtered(engine, workspace_root, bind_addr, false).await
+}
+
+/// Spawns a security-hardened loopback AXP/MCP server on `bind_addr`, restricting registered
+/// capabilities to read-only tools when `read_only` is `true`.
+pub async fn serve_loopback_axp_filtered(
+    engine: Arc<BimSessionEngine>,
+    workspace_root: impl AsRef<Path>,
+    bind_addr: &str,
+    read_only: bool,
+) -> Result<LoopbackServerHandle, AecrAxpError> {
+    let (listener, router, info) =
+        bind_loopback_server(engine, workspace_root, bind_addr, read_only).await?;
     let bound_addr = info.addr;
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let join_handle = tokio::spawn(async move {
@@ -287,23 +333,24 @@ struct EventsQuery {
     since: Option<u64>,
 }
 
-/// Constant-time byte slice equality check for bearer token verification.
+/// Constant-time equality check over `blake3` digests to prevent token-length leakage.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+    let digest_a = blake3::hash(a);
+    let digest_b = blake3::hash(b);
     let mut diff = 0_u8;
-    for (&lhs, &rhs) in a.iter().zip(b.iter()) {
+    for (&lhs, &rhs) in digest_a.as_bytes().iter().zip(digest_b.as_bytes().iter()) {
         diff |= lhs ^ rhs;
     }
     diff == 0
 }
 
 fn check_bearer_auth(headers: &HeaderMap, expected_token: &str) -> Result<(), StatusCode> {
-    let raw = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let mut auths = headers.get_all(header::AUTHORIZATION).iter();
+    let first_auth = auths.next().ok_or(StatusCode::UNAUTHORIZED)?;
+    if auths.next().is_some() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let raw = first_auth.to_str().map_err(|_| StatusCode::UNAUTHORIZED)?;
     let supplied = raw
         .strip_prefix("Bearer ")
         .ok_or(StatusCode::UNAUTHORIZED)?;

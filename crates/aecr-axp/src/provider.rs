@@ -9,7 +9,7 @@ use aecr::coordination::ClashStatus;
 use aecr_ai::DiffReviewStatus;
 use aecr_civil::SewerCodePreset;
 use aecr_cost::format_minor_units;
-use aecr_pig::{ActorId, Command, NodeId, NodeKind, NodePayload, PigNode, VerificationState};
+use aecr_pig::{Command, NodeId, NodeKind, NodePayload, PigNode, VerificationState};
 use axp_core::{
     Error as AxpError, HostStateStore, InProcessOutput, InProcessProvider, Provider,
     RuntimeCapability,
@@ -18,7 +18,7 @@ use axp_proto::{ApprovalDecision, CapabilityAnnotations};
 use bytes::Bytes;
 use serde_json::{Value, json};
 
-use crate::engine::{BimSessionEngine, CameraCommand, make_node, now_unix_ns};
+use crate::engine::{BimSessionEngine, CameraCommand, make_node};
 use crate::error::AecrAxpError;
 use crate::plan_render::{
     PlanRenderOptions, StillRenderOptions, render_plan_png, render_plan_svg, render_still_png,
@@ -59,10 +59,37 @@ pub const AEC_CAPABILITY_NAMES: &[&str] = &[
     "aec.list_workspace_files",
 ];
 
+/// Canonical list of all 14 read-only capability names exposed by `"aec"`.
+pub const READ_ONLY_AEC_CAPABILITY_NAMES: &[&str] = &[
+    "aec.query_elements",
+    "aec.get_element_details",
+    "aec.get_failing_verifications",
+    "aec.get_cost_summary",
+    "aec.list_clashes",
+    "aec.get_timeliner_status",
+    "aec.get_thermal_summary",
+    "aec.lookup_material",
+    "aec.analyze_sewerage",
+    "aec.export_boq_csv",
+    "aec.render_plan_view",
+    "aec.render_still",
+    "aec.audit_model",
+    "aec.list_workspace_files",
+];
+
 /// Returns `RuntimeCapability::Tool(...)` grants for every `"aec"` in-process capability.
 #[must_use]
 pub fn all_aec_capabilities() -> Vec<RuntimeCapability> {
     AEC_CAPABILITY_NAMES
+        .iter()
+        .map(|name| RuntimeCapability::Tool((*name).to_owned()))
+        .collect()
+}
+
+/// Returns `RuntimeCapability::Tool(...)` grants for only read-only `"aec"` capabilities.
+#[must_use]
+pub fn read_only_aec_capabilities() -> Vec<RuntimeCapability> {
+    READ_ONLY_AEC_CAPABILITY_NAMES
         .iter()
         .map(|name| RuntimeCapability::Tool((*name).to_owned()))
         .collect()
@@ -205,6 +232,16 @@ fn node_summary_json(node: &PigNode) -> Value {
 pub fn build_aec_provider(
     engine: Arc<BimSessionEngine>,
     state_store: HostStateStore,
+) -> Result<Arc<dyn Provider>, AecrAxpError> {
+    build_aec_provider_filtered(engine, state_store, false)
+}
+
+/// Builds the in-process `"aec"` [`Provider`] wired to `engine` and `state_store`,
+/// registering only read-only capabilities when `read_only` is `true`.
+pub fn build_aec_provider_filtered(
+    engine: Arc<BimSessionEngine>,
+    state_store: HostStateStore,
+    read_only: bool,
 ) -> Result<Arc<dyn Provider>, AecrAxpError> {
     let mut builder = InProcessProvider::builder("aec");
 
@@ -620,11 +657,13 @@ pub fn build_aec_provider(
                     };
                     let (network_report, pumping_station_report, summary) =
                         analyze_sewerage(preset).map_err(|err| err.into_axp_error())?;
-                    eng.write_world(|w| {
-                        w.sewer_code_preset = preset;
-                        w.sewerage_summary = Some(summary.clone());
-                    });
-                    eng.sync_state_store(&store);
+                    if !read_only && !ctx.dry_run {
+                        eng.write_world(|w| {
+                            w.sewer_code_preset = preset;
+                            w.sewerage_summary = Some(summary.clone());
+                        });
+                        eng.sync_state_store(&store);
+                    }
                     InProcessOutput::json(&json!({
                         "code_slug": preset.slug(),
                         "code_name": network_report.code_name,
@@ -670,11 +709,12 @@ pub fn build_aec_provider(
         );
     }
 
-    // 11. aec.propose_add_wall
-    {
-        let eng = Arc::clone(&engine);
-        let store = state_store.clone();
-        builder = builder.capability_with_meta(
+    if !read_only {
+        // 11. aec.propose_add_wall
+        {
+            let eng = Arc::clone(&engine);
+            let store = state_store.clone();
+            builder = builder.capability_with_meta(
             "aec.propose_add_wall",
             "Stage a proposed parametric wall solid into the Spatial Diff review session",
             "aec.propose_add_wall(name: string, origin_m?: number[3], size_m?: number[3]): ProposalOutcome",
@@ -763,13 +803,13 @@ pub fn build_aec_provider(
                 })
             },
         );
-    }
+        }
 
-    // 12. aec.propose_resize_member
-    {
-        let eng = Arc::clone(&engine);
-        let store = state_store.clone();
-        builder = builder.capability_with_meta(
+        // 12. aec.propose_resize_member
+        {
+            let eng = Arc::clone(&engine);
+            let store = state_store.clone();
+            builder = builder.capability_with_meta(
             "aec.propose_resize_member",
             "Stage a cross-section resize for an existing structural box solid element",
             "aec.propose_resize_member(node_id: integer, width_m: number, depth_m: number): ProposalOutcome",
@@ -890,13 +930,13 @@ pub fn build_aec_provider(
                 })
             },
         );
-    }
+        }
 
-    // 13. aec.propose_add_beam
-    {
-        let eng = Arc::clone(&engine);
-        let store = state_store.clone();
-        builder = builder.capability_with_meta(
+        // 13. aec.propose_add_beam
+        {
+            let eng = Arc::clone(&engine);
+            let store = state_store.clone();
+            builder = builder.capability_with_meta(
             "aec.propose_add_beam",
             "Stage a proposed structural beam solid into the Spatial Diff review session",
             "aec.propose_add_beam(name: string, origin_m?: number[3], size_m?: number[3]): ProposalOutcome",
@@ -984,13 +1024,13 @@ pub fn build_aec_provider(
                 })
             },
         );
-    }
+        }
 
-    // 14. aec.stage_spatial_diff_commit (requires explicit approval)
-    {
-        let eng = Arc::clone(&engine);
-        let store = state_store.clone();
-        builder = builder.capability_with_meta(
+        // 14. aec.stage_spatial_diff_commit (requires explicit approval)
+        {
+            let eng = Arc::clone(&engine);
+            let store = state_store.clone();
+            builder = builder.capability_with_meta(
             "aec.stage_spatial_diff_commit",
             "Commit accepted Spatial Diff proposals into the live graph after caller approval",
             "aec.stage_spatial_diff_commit(accept_all_pending?: boolean): CommitDiffOutcome",
@@ -1056,29 +1096,27 @@ pub fn build_aec_provider(
 
                     match approval.decision {
                         ApprovalDecision::Approve => {
-                            let committed_count = eng.write_world(|w| -> Result<usize, AxpError> {
-                                if accept_all_pending {
+                            if accept_all_pending && !pending_ids.is_empty() {
+                                eng.write_world(|w| {
                                     for gid in &pending_ids {
                                         let _ = w.diff_session.accept_group(*gid);
                                     }
-                                }
-                                let rec = w
-                                    .diff_session
-                                    .commit_accepted(
-                                        &mut w.bus,
-                                        ActorId::new("aec-axp-commit"),
-                                        now_unix_ns(),
-                                    )
-                                    .map_err(|err| AxpError::JobSpawn {
-                                        reason: err.to_string(),
-                                    })?;
-                                Ok(rec.map_or(0, |r| r.commands.len()))
-                            })?;
-                            let rev_after = eng.revision_tag();
+                                });
+                            }
+                            let outcome = eng
+                                .commit_accepted_spatial_diffs(
+                                    "aec-axp-commit",
+                                    "Commit Spatial Diff proposals",
+                                )
+                                .map_err(|err| err.into_axp_error())?;
+                            let (committed, committed_count, rev_after) = match outcome {
+                                Some(commit) => (true, commit.command_count, commit.revision_tag),
+                                None => (false, 0, eng.revision_tag()),
+                            };
                             eng.sync_state_store(&store);
                             let payload = json!({
                                 "approved": true,
-                                "committed": true,
+                                "committed": committed,
                                 "committed_commands": committed_count,
                                 "revision": rev_after,
                             });
@@ -1096,6 +1134,7 @@ pub fn build_aec_provider(
                 })
             },
         );
+        }
     }
 
     // 15. aec.render_plan_view (headless CPU 2D floor-plan SVG / PNG renderer)
@@ -1276,11 +1315,12 @@ pub fn build_aec_provider(
         );
     }
 
-    // 17. aec.batch_mutate
-    {
-        let eng = Arc::clone(&engine);
-        let store = state_store.clone();
-        builder = builder.capability_with_meta(
+    if !read_only {
+        // 17. aec.batch_mutate
+        {
+            let eng = Arc::clone(&engine);
+            let store = state_store.clone();
+            builder = builder.capability_with_meta(
             "aec.batch_mutate",
             "Execute N BIM mutations with intra-batch $var/@alias.id/$last references in one atomic undo frame",
             "aec.batch_mutate(label: string, operations: BatchOperation[], expected_revision?: integer): BatchMutateOutcome",
@@ -1322,13 +1362,13 @@ pub fn build_aec_provider(
                 })
             },
         );
-    }
+        }
 
-    // 18. aec.place_family
-    {
-        let eng = Arc::clone(&engine);
-        let store = state_store.clone();
-        builder = builder.capability_with_meta(
+        // 18. aec.place_family
+        {
+            let eng = Arc::clone(&engine);
+            let store = state_store.clone();
+            builder = builder.capability_with_meta(
             "aec.place_family",
             "Place a parametric architectural, structural, or MEP family element with host validation",
             "aec.place_family(family: string, name: string, origin_m: number[3], size_m?: number[3], host_id?: integer): PlaceFamilyOutcome",
@@ -1390,6 +1430,7 @@ pub fn build_aec_provider(
                 })
             },
         );
+        }
     }
 
     // 19. aec.audit_model
@@ -1413,11 +1454,12 @@ pub fn build_aec_provider(
         );
     }
 
-    // 20. aec.set_camera
-    {
-        let eng = Arc::clone(&engine);
-        let store = state_store.clone();
-        builder = builder.capability_with_meta(
+    if !read_only {
+        // 20. aec.set_camera
+        {
+            let eng = Arc::clone(&engine);
+            let store = state_store.clone();
+            builder = builder.capability_with_meta(
             "aec.set_camera",
             "Queue a viewport camera preset, explicit orbit, built-geometry auto-fit, or node focus command",
             "aec.set_camera(preset?: string, eye_m?: number[3], target_m?: number[3], fit_built_geometry?: boolean, focus_node_ids?: integer[]): ActiveViewSnapshot",
@@ -1486,56 +1528,57 @@ pub fn build_aec_provider(
                 })
             },
         );
-    }
+        }
 
-    // 21. aec.undo
-    {
-        let eng = Arc::clone(&engine);
-        let store = state_store.clone();
-        builder = builder.capability_with_meta(
-            "aec.undo",
-            "Undo the most recent atomic BIM mutation frame",
-            "aec.undo(): CommitOutcome",
-            empty_object_schema(),
-            None,
-            mutating_annotations(false),
-            move |_params, ctx| {
-                let eng = Arc::clone(&eng);
-                let store = store.clone();
-                Box::pin(async move {
-                    check_not_cancelled(&ctx.cancel_token)?;
-                    let outcome = eng.undo().map_err(|err| err.into_axp_error())?;
-                    eng.sync_state_store(&store);
-                    let rev = outcome.revision_tag.clone();
-                    Ok(InProcessOutput::json(&outcome)?.with_revision(rev))
-                })
-            },
-        );
-    }
+        // 21. aec.undo
+        {
+            let eng = Arc::clone(&engine);
+            let store = state_store.clone();
+            builder = builder.capability_with_meta(
+                "aec.undo",
+                "Undo the most recent atomic BIM mutation frame",
+                "aec.undo(): CommitOutcome",
+                empty_object_schema(),
+                None,
+                mutating_annotations(false),
+                move |_params, ctx| {
+                    let eng = Arc::clone(&eng);
+                    let store = store.clone();
+                    Box::pin(async move {
+                        check_not_cancelled(&ctx.cancel_token)?;
+                        let outcome = eng.undo().map_err(|err| err.into_axp_error())?;
+                        eng.sync_state_store(&store);
+                        let rev = outcome.revision_tag.clone();
+                        Ok(InProcessOutput::json(&outcome)?.with_revision(rev))
+                    })
+                },
+            );
+        }
 
-    // 22. aec.redo
-    {
-        let eng = Arc::clone(&engine);
-        let store = state_store.clone();
-        builder = builder.capability_with_meta(
-            "aec.redo",
-            "Redo the most recently undone atomic BIM mutation frame",
-            "aec.redo(): CommitOutcome",
-            empty_object_schema(),
-            None,
-            mutating_annotations(false),
-            move |_params, ctx| {
-                let eng = Arc::clone(&eng);
-                let store = store.clone();
-                Box::pin(async move {
-                    check_not_cancelled(&ctx.cancel_token)?;
-                    let outcome = eng.redo().map_err(|err| err.into_axp_error())?;
-                    eng.sync_state_store(&store);
-                    let rev = outcome.revision_tag.clone();
-                    Ok(InProcessOutput::json(&outcome)?.with_revision(rev))
-                })
-            },
-        );
+        // 22. aec.redo
+        {
+            let eng = Arc::clone(&engine);
+            let store = state_store.clone();
+            builder = builder.capability_with_meta(
+                "aec.redo",
+                "Redo the most recently undone atomic BIM mutation frame",
+                "aec.redo(): CommitOutcome",
+                empty_object_schema(),
+                None,
+                mutating_annotations(false),
+                move |_params, ctx| {
+                    let eng = Arc::clone(&eng);
+                    let store = store.clone();
+                    Box::pin(async move {
+                        check_not_cancelled(&ctx.cancel_token)?;
+                        let outcome = eng.redo().map_err(|err| err.into_axp_error())?;
+                        eng.sync_state_store(&store);
+                        let rev = outcome.revision_tag.clone();
+                        Ok(InProcessOutput::json(&outcome)?.with_revision(rev))
+                    })
+                },
+            );
+        }
     }
 
     // 23. aec.list_workspace_files

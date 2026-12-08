@@ -51,7 +51,10 @@ pub use plan_render::{
     PlanRenderOptions, StillRenderOptions, render_plan_png, render_plan_svg, render_still_png,
     render_still_svg, xml_escape,
 };
-pub use provider::{AEC_CAPABILITY_NAMES, all_aec_capabilities, build_aec_provider};
+pub use provider::{
+    AEC_CAPABILITY_NAMES, READ_ONLY_AEC_CAPABILITY_NAMES, all_aec_capabilities, build_aec_provider,
+    build_aec_provider_filtered, read_only_aec_capabilities,
+};
 pub use review::{
     AuditFinding, AuditSeverity, BimHygieneReport, ClashReviewReport, CodeComplianceReport,
     DrawingReviewReport, ModelAuditReport, RepairProposal, VerificationReviewReport,
@@ -61,7 +64,8 @@ pub use review::{
 pub use server::{
     LoopbackServerHandle, LoopbackServerInfo, build_automation_router, build_loopback_router,
     check_loopback_host_and_origin, generate_loopback_token, is_loopback_host, serve_loopback_axp,
-    serve_loopback_until_shutdown,
+    serve_loopback_axp_filtered, serve_loopback_until_shutdown,
+    serve_loopback_until_shutdown_filtered,
 };
 pub use workflows::{
     BatchMutateOutcome, BatchMutateRequest, BatchOperation, FamilyKind, MAX_WORKSPACE_FILES,
