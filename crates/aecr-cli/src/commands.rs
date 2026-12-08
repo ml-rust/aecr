@@ -1829,7 +1829,8 @@ pub(crate) fn resolve_pack_spec_scoped(
     let Some(root) = scope_root else {
         return Ok(trimmed.to_owned());
     };
-    let resolved = resolve_scoped_path(root, Path::new(trimmed))?;
+    let canon_root = canonicalize_workspace_root(root)?;
+    let resolved = resolve_scoped_path(&canon_root, Path::new(trimmed))?;
     Ok(resolved.to_string_lossy().into_owned())
 }
 
