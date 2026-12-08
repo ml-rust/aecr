@@ -12,6 +12,7 @@ pub mod pipe_network;
 pub mod sewerage;
 pub mod shortcut;
 pub mod stormwater;
+pub mod summary;
 pub mod surface_dag;
 pub mod tin;
 
@@ -50,5 +51,6 @@ pub use stormwater::{
     CatchmentSpec, GreenAmptSoilSpec, HydraulicsCheckReport, IdfCurve, OsdEvaluationResult,
     OsdPondSpec, evaluate_detention_pond, run_hydraulics_drainage_check,
 };
+pub use summary::{CivilSewerageSummary, CivilSiteSummary, SewerCodePreset};
 pub use surface_dag::{SurfaceDefinition, SurfaceEditOp};
 pub use tin::{CivilDomain, DemGrid, GradingPad, TinSpatialIndex, TinSurface};
