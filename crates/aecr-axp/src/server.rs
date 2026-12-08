@@ -49,10 +49,17 @@ pub fn is_loopback_host(host: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
+    if trimmed == "::1" {
+        return true;
+    }
     let host_only = if let Some(rest) = trimmed.strip_prefix('[') {
         match rest.split_once(']') {
             Some((ipv6, suffix)) => {
-                if !suffix.is_empty() && !suffix.starts_with(':') {
+                if let Some(port) = suffix.strip_prefix(':') {
+                    if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                        return false;
+                    }
+                } else if !suffix.is_empty() {
                     return false;
                 }
                 ipv6
@@ -60,7 +67,7 @@ pub fn is_loopback_host(host: &str) -> bool {
             None => return false,
         }
     } else if let Some((h, port)) = trimmed.rsplit_once(':') {
-        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+        if h.contains(':') || port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
             return false;
         }
         h
