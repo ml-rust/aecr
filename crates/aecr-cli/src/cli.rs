@@ -9,10 +9,10 @@ use aecr_draw::SheetFormat;
 
 use crate::commands::{
     BbsFormat, BoqFormat, CommandOutput, ExitCode, ExportFormat, RenderFormat,
-    canonicalize_workspace_root, cmd_apply_scoped, cmd_audit_scoped, cmd_bbs, cmd_boq, cmd_check,
-    cmd_clash, cmd_dossier, cmd_draw, cmd_export, cmd_info, cmd_init, cmd_plan_render_scoped,
-    cmd_serve, cmd_still_render_scoped, cmd_validate, resolve_pack_spec_scoped,
-    resolve_scoped_path,
+    canonicalize_workspace_root, cmd_apply_scoped, cmd_audit_scoped, cmd_bbs, cmd_boq_scoped,
+    cmd_check, cmd_clash, cmd_dossier_scoped, cmd_draw, cmd_export, cmd_info, cmd_init,
+    cmd_plan_render_scoped, cmd_serve_scoped, cmd_still_render_scoped, cmd_validate,
+    resolve_pack_spec_scoped, resolve_scoped_path,
 };
 use crate::error::CliError;
 use crate::project::DEFAULT_RATE_PACK;
@@ -503,13 +503,14 @@ pub fn run_invocation(invocation: CliInvocation) -> Result<CommandOutput, CliErr
                 )?),
                 None => None,
             };
-            cmd_boq(
+            cmd_boq_scoped(
                 &input_path,
                 region,
                 rate_pack.as_deref(),
                 format,
                 baseline_path.as_deref(),
                 out_path.as_deref(),
+                root_ref,
             )
         }
         CliCommand::Bbs {
@@ -535,7 +536,7 @@ pub fn run_invocation(invocation: CliInvocation) -> Result<CommandOutput, CliErr
             require_perm(allow.save, "save", "dossier")?;
             let project_path = maybe_resolve_path(root_ref, project_path)?;
             let out_path = maybe_resolve_path(root_ref, out_path)?;
-            cmd_dossier(&project_path, &out_path)
+            cmd_dossier_scoped(&project_path, &out_path, root_ref)
         }
         CliCommand::Export {
             project_path,
@@ -642,7 +643,13 @@ pub fn run_invocation(invocation: CliInvocation) -> Result<CommandOutput, CliErr
                 require_perm(allow.save, "save", "mcp-stdio --auto-commit")?;
             }
             let project_path = maybe_resolve_opt_path(root_ref, project_path)?;
-            crate::mcp::run_mcp_stdio_cmd(project_path.as_deref(), &actor, auto_commit)
+            crate::mcp::run_mcp_stdio_cmd_scoped(
+                project_path.as_deref(),
+                &actor,
+                auto_commit,
+                root_ref,
+                allow,
+            )
         }
         CliCommand::PlanRender {
             project_path,
@@ -703,7 +710,14 @@ pub fn run_invocation(invocation: CliInvocation) -> Result<CommandOutput, CliErr
                 require_perm(allow.read, "read", "serve")?;
             }
             let project_path = maybe_resolve_opt_path(root_ref, project_path)?;
-            cmd_serve(project_path.as_deref(), root_ref, &bind_addr, axp, mcp)
+            cmd_serve_scoped(
+                project_path.as_deref(),
+                root_ref,
+                &bind_addr,
+                axp,
+                mcp,
+                !allow.edit,
+            )
         }
         CliCommand::Help => Ok(CommandOutput {
             exit_code: ExitCode::Success.as_u8(),
@@ -3379,6 +3393,185 @@ mod tests {
                 .iter()
                 .any(|f| f.code == "DRAW_EMPTY_MODEL")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn root_confinement_blocks_non_builtin_rate_pack_escapes_in_boq_and_dossier()
+    -> Result<(), CliError> {
+        let ws = TempTestDir::create("pack_escape_ws")?;
+        let outside = TempTestDir::create("pack_escape_out")?;
+        let ws_str = ws.path().to_string_lossy().into_owned();
+
+        // 1. Non-built-in spec without .json (e.g. a CWD file like Cargo.toml or relative escape)
+        // must resolve inside --root rather than falling back to CWD.
+        let resolved = crate::commands::resolve_pack_spec_scoped(
+            "Cargo.toml",
+            aecr_cost::RateBook::builtin_pack_ids(),
+            Some(ws.path()),
+        )?;
+        assert!(
+            PathBuf::from(&resolved).starts_with(std::fs::canonicalize(ws.path())?),
+            "expected non-built-in spec to resolve inside --root, got {resolved}"
+        );
+
+        let proj_path = ws.path().join("model.aecr");
+        let proj_s = proj_path.to_string_lossy().into_owned();
+        let _ = run_inv(&["init", &proj_s, "--name", "PackScope"])?;
+
+        // Outside rate pack without .json extension
+        let outside_pack = outside.path().join("secret_rates");
+        std::fs::write(&outside_pack, "{}")?;
+
+        assert!(matches!(
+            run_inv(&[
+                "--root",
+                &ws_str,
+                "boq",
+                "model.aecr",
+                "--rate-pack",
+                "../secret_rates",
+            ]),
+            Err(CliError::Usage(_))
+        ));
+
+        // Project file containing an escaping non-.json rate_pack must be blocked in boq and dossier
+        let mut proj_json: Value = serde_json::from_str(&std::fs::read_to_string(&proj_path)?)?;
+        proj_json["rate_pack"] = Value::String(outside_pack.to_string_lossy().into_owned());
+        std::fs::write(&proj_path, serde_json::to_string_pretty(&proj_json)?)?;
+
+        assert!(matches!(
+            run_inv(&["--root", &ws_str, "boq", "model.aecr"]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            run_inv(&[
+                "--root",
+                &ws_str,
+                "dossier",
+                "model.aecr",
+                "--out",
+                "dossier.pdf",
+            ]),
+            Err(CliError::Usage(_))
+        ));
+
+        // Non-built-in CWD-name spec inside --root without .json must fail instead of reading CWD
+        proj_json["rate_pack"] = Value::String("Cargo.toml".to_owned());
+        std::fs::write(&proj_path, serde_json::to_string_pretty(&proj_json)?)?;
+        assert!(run_inv(&["--root", &ws_str, "boq", "model.aecr"]).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn allow_read_serve_restricts_registered_capabilities_to_read_only() -> Result<(), CliError> {
+        let ws = TempTestDir::create("serve_ro")?;
+        let inv = parse_inv(&["--allow", "read", "serve", "--demo"])?;
+        assert!(!inv.scope.allow.edit);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let engine = std::sync::Arc::new(
+                aecr_axp::BimSessionEngine::new_seeded_demo().with_workspace_root(ws.path()),
+            );
+            let handle = aecr_axp::serve_loopback_axp_filtered(
+                engine,
+                ws.path(),
+                "127.0.0.1:0",
+                !inv.scope.allow.edit,
+            )
+            .await
+            .map_err(CliError::Axp)?;
+
+            let addr = handle.addr();
+            let token = handle.token().to_owned();
+            let send_rpc = |body: String| {
+                let token = token.clone();
+                async move {
+                    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                    let mut stream = tokio::net::TcpStream::connect(addr).await?;
+                    let req = format!(
+                        "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(req.as_bytes()).await?;
+                    let mut resp_bytes = Vec::new();
+                    stream.read_to_end(&mut resp_bytes).await?;
+                    let resp_text = String::from_utf8_lossy(&resp_bytes);
+                    let body_part = resp_text
+                        .split("\r\n\r\n")
+                        .nth(1)
+                        .ok_or_else(|| CliError::Usage("missing HTTP response body".to_owned()))?;
+                    let start = body_part
+                        .find('{')
+                        .ok_or_else(|| CliError::Usage("missing JSON object start".to_owned()))?;
+                    let end = body_part
+                        .rfind('}')
+                        .ok_or_else(|| CliError::Usage("missing JSON object end".to_owned()))?;
+                    let parsed: Value = serde_json::from_str(&body_part[start..=end])?;
+                    Ok::<Value, CliError>(parsed)
+                }
+            };
+
+            let requested_caps: Vec<String> = aecr_axp::AEC_CAPABILITY_NAMES
+                .iter()
+                .map(|name| format!("tool:{name}"))
+                .collect();
+            let open_body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "session.open",
+                "params": {
+                    "workspace": ws.path().to_string_lossy(),
+                    "sandbox_tier": "dev-none",
+                    "capabilities": requested_caps
+                }
+            })
+            .to_string();
+            let opened = send_rpc(open_body).await?;
+            let sid = opened
+                .pointer("/result/session_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CliError::Usage("missing session_id".to_owned()))?
+                .to_owned();
+            let cap_token = opened
+                .pointer("/result/cap_token")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CliError::Usage("missing cap_token".to_owned()))?
+                .to_owned();
+
+            let idx_body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "axp.index",
+                "params": {
+                    "session_id": sid,
+                    "cap_token": cap_token,
+                    "namespace": "aec"
+                }
+            })
+            .to_string();
+            let indexed = send_rpc(idx_body).await?;
+            let entries = indexed
+                .pointer("/result/entries")
+                .and_then(Value::as_array)
+                .ok_or_else(|| CliError::Usage("missing entries".to_owned()))?;
+            assert_eq!(entries.len(), aecr_axp::READ_ONLY_AEC_CAPABILITY_NAMES.len());
+            for entry in entries {
+                let name = entry
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| CliError::Usage("missing entry name".to_owned()))?;
+                assert!(aecr_axp::READ_ONLY_AEC_CAPABILITY_NAMES.contains(&name));
+            }
+
+            handle.shutdown().await.map_err(CliError::Axp)?;
+            Ok::<(), CliError>(())
+        })?;
         Ok(())
     }
 }
