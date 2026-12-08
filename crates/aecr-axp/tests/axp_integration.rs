@@ -13,7 +13,7 @@ use aecr_axp::{
     HUMAN_ACTIVE_TTL_MS, NodeRef, PlaceFamilyRequest, PlanRenderOptions, StillRenderOptions,
     StudioAutomationState, UiTreeSnapshot, batch_mutate, build_automation_router,
     list_workspace_files_in_root, make_node, place_family, render_plan_png, render_plan_svg,
-    render_still_png, render_still_svg, run_full_model_audit,
+    render_still_png, render_still_svg, run_full_model_audit, serve_loopback_axp,
 };
 use aecr_pig::{Command, NodeKind, NodePayload};
 use axp_proto::JobStatusProto;
@@ -528,5 +528,20 @@ fn workspace_discovery_rejects_traversal_and_symlink_escape() -> TestResult {
 
     let traversal = list_workspace_files_in_root(ws.path(), Some(".."), 500);
     assert!(matches!(traversal, Err(AecrAxpError::Filesystem(_))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn serve_loopback_axp_rejects_non_loopback_and_shuts_down_cleanly() -> TestResult {
+    let ws = tempfile::tempdir()?;
+    let engine = Arc::new(BimSessionEngine::new_seeded_demo().with_workspace_root(ws.path()));
+
+    let rejected = serve_loopback_axp(Arc::clone(&engine), ws.path(), "0.0.0.0:4100").await;
+    assert!(matches!(rejected, Err(AecrAxpError::InvalidInput(_))));
+
+    let handle = serve_loopback_axp(engine, ws.path(), "127.0.0.1:0").await?;
+    assert!(handle.addr().ip().is_loopback());
+    assert_eq!(handle.token().len(), 64);
+    handle.shutdown().await?;
     Ok(())
 }

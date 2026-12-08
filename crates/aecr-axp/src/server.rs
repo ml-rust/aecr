@@ -4,11 +4,13 @@
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::future::Future;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axp_core::AxpRuntime;
+use axp_core::{AxpRuntime, ProviderRegistry};
 use axp_transport::{AppState, ServerPolicy};
 use axum::Json;
 use axum::Router;
@@ -21,12 +23,15 @@ use axum::routing::get;
 use futures_util::stream;
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::oneshot;
 use url::Url;
 
 use crate::activity::{
     ActivityBus, ActivityEvent, ActivitySnapshot, StudioAutomationState, UiTreeSnapshot,
 };
+use crate::engine::BimSessionEngine;
 use crate::error::AecrAxpError;
+use crate::provider::build_aec_provider;
 
 /// Generates a fresh 256-bit hex bearer token using `blake3` over process/timestamp entropy.
 #[must_use]
@@ -122,6 +127,153 @@ pub fn build_loopback_router(
     let router = axp_transport::build_router(AppState::with_runtime(runtime).with_policy(policy))
         .layer(middleware::from_fn(dns_rebinding_guard));
     Ok(router)
+}
+
+/// Endpoint address and ephemeral bearer token for a bound loopback AXP/MCP server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopbackServerInfo {
+    /// Local bound socket address.
+    pub addr: SocketAddr,
+    /// Ephemeral 256-bit hex bearer token required in `Authorization: Bearer <token>`.
+    pub token: String,
+}
+
+/// Handle to a running background loopback AXP/MCP server with cooperative shutdown.
+#[derive(Debug)]
+pub struct LoopbackServerHandle {
+    info: LoopbackServerInfo,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join_handle: Option<tokio::task::JoinHandle<Result<(), AecrAxpError>>>,
+}
+
+impl LoopbackServerHandle {
+    /// Returns the bound address and bearer token metadata.
+    #[must_use]
+    pub const fn info(&self) -> &LoopbackServerInfo {
+        &self.info
+    }
+
+    /// Returns the bound local socket address.
+    #[must_use]
+    pub const fn addr(&self) -> SocketAddr {
+        self.info.addr
+    }
+
+    /// Returns the ephemeral bearer token required for requests.
+    #[must_use]
+    pub fn token(&self) -> &str {
+        &self.info.token
+    }
+
+    /// Signals graceful shutdown and awaits server completion.
+    pub async fn shutdown(mut self) -> Result<(), AecrAxpError> {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.join_handle.take() {
+            handle.await.map_err(|err| {
+                AecrAxpError::InvalidInput(format!("loopback server task failed: {err}"))
+            })??;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LoopbackServerHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+async fn bind_loopback_server(
+    engine: Arc<BimSessionEngine>,
+    workspace_root: impl AsRef<Path>,
+    bind_addr: &str,
+) -> Result<(tokio::net::TcpListener, Router, LoopbackServerInfo), AecrAxpError> {
+    if !is_loopback_host(bind_addr) {
+        return Err(AecrAxpError::InvalidInput(format!(
+            "refusing non-loopback bind address `{bind_addr}` (expected 127.0.0.1, localhost, or [::1])"
+        )));
+    }
+
+    let runtime = AxpRuntime::with_registry(ProviderRegistry::new());
+    let provider = build_aec_provider(Arc::clone(&engine), runtime.state().clone())?;
+    runtime.register_provider(provider)?;
+    engine.sync_state_store(runtime.state());
+
+    let token = generate_loopback_token("aecr-cli");
+    let router = build_loopback_router(runtime, &token, workspace_root)?;
+    let listener = tokio::net::TcpListener::bind(bind_addr)
+        .await
+        .map_err(|err| {
+            AecrAxpError::Filesystem(format!(
+                "failed to bind loopback AXP/MCP listener on `{bind_addr}`: {err}"
+            ))
+        })?;
+    let addr = listener.local_addr().map_err(|err| {
+        AecrAxpError::Filesystem(format!(
+            "failed to read local address for `{bind_addr}`: {err}"
+        ))
+    })?;
+
+    Ok((listener, router, LoopbackServerInfo { addr, token }))
+}
+
+/// Binds a security-hardened loopback AXP/MCP server on `bind_addr`, invokes `on_bound`
+/// with the bound address and ephemeral bearer token, and serves until `shutdown` resolves.
+pub async fn serve_loopback_until_shutdown<F, S>(
+    engine: Arc<BimSessionEngine>,
+    workspace_root: impl AsRef<Path>,
+    bind_addr: &str,
+    on_bound: F,
+    shutdown: S,
+) -> Result<(), AecrAxpError>
+where
+    F: FnOnce(&LoopbackServerInfo),
+    S: Future<Output = ()> + Send + 'static,
+{
+    let (listener, router, info) = bind_loopback_server(engine, workspace_root, bind_addr).await?;
+    let bound_addr = info.addr;
+    on_bound(&info);
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown)
+        .await
+        .map_err(|err| {
+            AecrAxpError::Filesystem(format!(
+                "loopback AXP/MCP server error on `{bound_addr}`: {err}"
+            ))
+        })
+}
+
+/// Spawns a security-hardened loopback AXP/MCP server on `bind_addr` and returns a
+/// [`LoopbackServerHandle`] with its bound address, bearer token, and shutdown trigger.
+pub async fn serve_loopback_axp(
+    engine: Arc<BimSessionEngine>,
+    workspace_root: impl AsRef<Path>,
+    bind_addr: &str,
+) -> Result<LoopbackServerHandle, AecrAxpError> {
+    let (listener, router, info) = bind_loopback_server(engine, workspace_root, bind_addr).await?;
+    let bound_addr = info.addr;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let join_handle = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .map_err(|err| {
+                AecrAxpError::Filesystem(format!(
+                    "loopback AXP/MCP server error on `{bound_addr}`: {err}"
+                ))
+            })
+    });
+    Ok(LoopbackServerHandle {
+        info,
+        shutdown_tx: Some(shutdown_tx),
+        join_handle: Some(join_handle),
+    })
 }
 
 #[derive(Clone)]

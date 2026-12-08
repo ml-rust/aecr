@@ -115,6 +115,7 @@ version = "0.17.0"
 dependencies = [
  "aecr",
  "aecr-ai",
+ "aecr-axp",
  "aecr-codes",
  "aecr-cost",
  "aecr-draw",
@@ -126,6 +127,7 @@ dependencies = [
  "serde_json",
  "sonic-rs",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

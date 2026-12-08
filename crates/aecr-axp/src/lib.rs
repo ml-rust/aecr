@@ -59,8 +59,9 @@ pub use review::{
     audit_verification, run_full_model_audit,
 };
 pub use server::{
-    build_automation_router, build_loopback_router, check_loopback_host_and_origin,
-    generate_loopback_token, is_loopback_host,
+    LoopbackServerHandle, LoopbackServerInfo, build_automation_router, build_loopback_router,
+    check_loopback_host_and_origin, generate_loopback_token, is_loopback_host, serve_loopback_axp,
+    serve_loopback_until_shutdown,
 };
 pub use workflows::{
     BatchMutateOutcome, BatchMutateRequest, BatchOperation, FamilyKind, MAX_WORKSPACE_FILES,

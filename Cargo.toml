@@ -29,7 +29,7 @@ zerompk = { version = "0.8", features = ["derive"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 wgpu = "30.0"
 pollster = "1.0"
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 axum = { version = "0.8", features = ["ws", "json"] }
 redb = "4.4"
 rkyv = { version = "0.8", features = ["bytecheck"] }
@@ -50,6 +50,7 @@ aecr-arch = { path = "crates/aecr-arch", version = "=0.17.0" }
 aecr-civil = { path = "crates/aecr-civil", version = "=0.17.0" }
 aecr-sync = { path = "crates/aecr-sync", version = "=0.17.0" }
 aecr-ai = { path = "crates/aecr-ai", version = "=0.17.0" }
+aecr-axp = { path = "crates/aecr-axp", version = "=0.17.0" }
 aecr-view = { path = "crates/aecr-view", version = "=0.17.0" }
 
 [workspace.lints.rust]

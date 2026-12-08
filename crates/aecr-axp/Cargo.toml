@@ -6,10 +6,13 @@ rust-version.workspace = true
 description = "Headless AXP host runtime, BIM session engine, deterministic workflows, and loopback routers for AECR"
 license.workspace = true
 repository.workspace = true
-publish = false
+readme = "../../README.md"
+keywords = ["aec", "bim", "cad", "ifc", "axp"]
+categories = ["science", "simulation", "graphics"]
+publish.workspace = true
 
 [dependencies]
-aecr = { path = "../..", default-features = false, features = ["rayon"] }
+aecr = { path = "../..", version = "=0.17.0", default-features = false, features = ["rayon"] }
 aecr-ai = { workspace = true }
 aecr-arch = { workspace = true }
 aecr-civil = { workspace = true }
