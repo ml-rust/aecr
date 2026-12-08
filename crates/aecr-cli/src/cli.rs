@@ -1,20 +1,94 @@
 //! Zero-dependency CLI argument parser and subcommand dispatcher for `aecr`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use aecr_codes::JurisdictionId;
-use aecr_cost::RegionCode;
+use aecr_axp::{PlanRenderOptions, StillRenderOptions, is_loopback_host};
+use aecr_codes::{JurisdictionId, StatutoryRulePack};
+use aecr_cost::{RateBook, RegionCode};
 use aecr_draw::SheetFormat;
 
 use crate::commands::{
-    BbsFormat, BoqFormat, CommandOutput, ExitCode, ExportFormat, cmd_apply, cmd_bbs, cmd_boq,
-    cmd_check, cmd_clash, cmd_dossier, cmd_draw, cmd_export, cmd_info, cmd_init, cmd_validate,
+    BbsFormat, BoqFormat, CommandOutput, ExitCode, ExportFormat, RenderFormat,
+    canonicalize_workspace_root, cmd_apply_scoped, cmd_audit_scoped, cmd_bbs, cmd_boq, cmd_check,
+    cmd_clash, cmd_dossier, cmd_draw, cmd_export, cmd_info, cmd_init, cmd_plan_render_scoped,
+    cmd_serve, cmd_still_render_scoped, cmd_validate, resolve_pack_spec_scoped,
+    resolve_scoped_path,
 };
 use crate::error::CliError;
 use crate::project::DEFAULT_RATE_PACK;
 
 const DEFAULT_CONTAINER_CODE: &str = "PRJ1-ARC-ZZ-01-M3-A-0001";
 const DEFAULT_ACTOR: &str = "aecr-cli";
+const DEFAULT_SERVE_BIND: &str = "127.0.0.1:4100";
+
+/// Operation permissions enforced when `--allow` is specified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PermissionSet {
+    /// Allows reading input files from disk.
+    pub read: bool,
+    /// Allows mutating project or model state.
+    pub edit: bool,
+    /// Allows writing or persisting output files to disk.
+    pub save: bool,
+}
+
+impl Default for PermissionSet {
+    fn default() -> Self {
+        Self {
+            read: true,
+            edit: true,
+            save: true,
+        }
+    }
+}
+
+impl PermissionSet {
+    /// Parses a comma-separated list of `read`, `edit`, and `save` permissions.
+    pub fn parse(raw: &str) -> Result<Self, CliError> {
+        let mut perms = Self {
+            read: false,
+            edit: false,
+            save: false,
+        };
+        for item in raw.split(',') {
+            let token = item.trim().to_ascii_lowercase();
+            if token.is_empty() {
+                return Err(CliError::Usage(format!(
+                    "invalid --allow list '{raw}' (expected comma-separated read, edit, save)"
+                )));
+            }
+            match token.as_str() {
+                "read" => perms.read = true,
+                "edit" => perms.edit = true,
+                "save" => perms.save = true,
+                _ => {
+                    return Err(CliError::Usage(format!(
+                        "unknown --allow permission '{token}' (expected read, edit, or save)"
+                    )));
+                }
+            }
+        }
+        Ok(perms)
+    }
+}
+
+/// Optional leading workspace root and permission scope applied to a CLI invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CliScope {
+    /// Optional workspace directory confining all file reads and writes.
+    pub root: Option<PathBuf>,
+    /// Allowed operation classes (`read`, `edit`, `save`).
+    pub allow: PermissionSet,
+}
+
+/// Full CLI invocation combining leading global scope flags and the parsed subcommand.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CliInvocation {
+    /// Global workspace confinement and permission scope.
+    pub scope: CliScope,
+    /// Parsed subcommand and arguments.
+    pub command: CliCommand,
+}
 
 /// Parsed CLI subcommand and validated arguments.
 #[derive(Debug, Clone, PartialEq)]
@@ -147,6 +221,46 @@ pub enum CliCommand {
         /// Automatically accept and commit staged proposals when `true`.
         auto_commit: bool,
     },
+    /// Render a headless 2D floor plan (SVG or PNG) from an `.aecr` project or demo model.
+    PlanRender {
+        /// Optional `.aecr` project file path (`None` renders the seeded demo model).
+        project_path: Option<PathBuf>,
+        /// Output image format (`svg` or `png`).
+        format: RenderFormat,
+        /// Optional output file path (required for `png`; writes SVG to stdout when omitted).
+        out_path: Option<PathBuf>,
+        /// Headless 2D floor-plan render configuration.
+        options: PlanRenderOptions,
+    },
+    /// Render a headless 3D isometric still preview (SVG or PNG) from an `.aecr` project or demo model.
+    StillRender {
+        /// Optional `.aecr` project file path (`None` renders the seeded demo model).
+        project_path: Option<PathBuf>,
+        /// Output image format (`svg` or `png`).
+        format: RenderFormat,
+        /// Optional output file path (required for `png`; writes SVG to stdout when omitted).
+        out_path: Option<PathBuf>,
+        /// Headless 3D isometric still render configuration.
+        options: StillRenderOptions,
+    },
+    /// Run all 5 deterministic BIM review auditors on an `.aecr` project or demo model.
+    Audit {
+        /// Optional `.aecr` project file path (`None` audits the seeded demo model).
+        project_path: Option<PathBuf>,
+        /// Emit machine-readable JSON `ModelAuditReport` when `true`.
+        json: bool,
+    },
+    /// Run a security-hardened loopback HTTP AXP/MCP server.
+    Serve {
+        /// Optional `.aecr` project file path (`None` serves the seeded demo model).
+        project_path: Option<PathBuf>,
+        /// Enable AXP routes (`--axp`).
+        axp: bool,
+        /// Enable MCP routes (`--mcp`).
+        mcp: bool,
+        /// Loopback socket bind address (`127.0.0.1:<PORT>`, `localhost:<PORT>`, or `[::1]:<PORT>`).
+        bind_addr: String,
+    },
     /// Print CLI help usage summary.
     Help,
     /// Print CLI binary version string.
@@ -160,7 +274,7 @@ pub const fn help_text() -> &'static str {
 aecr - Pure-Rust AEC/BIM CLI
 
 Usage:
-  aecr <COMMAND> [OPTIONS]
+  aecr [--root <DIR>] [--allow <read,edit,save>] <COMMAND> [OPTIONS]
 
 Commands:
   init <OUT.aecr> [--name <NAME>] [--container <CODE>] [--region <CODE>] [--rate-pack <ID>] [--jurisdiction <ID>]
@@ -175,19 +289,75 @@ Commands:
   apply <PROJECT.aecr> (--commands <CMDS.json> | --ai-tool <CALL.json>) [--commit] [--actor <ID>]
   clash --arch <ARCH.ifc> --struct <STRUCT.ifc> [--mep <MEP.ifc>] [--clearance <M>] [--bcf-out <OUT.bcfzip>] [--json]
   mcp-stdio [--project <PROJECT.aecr>] [--actor <ID>] [--auto-commit]
+  plan-render [<PROJECT.aecr> | --demo] [--format svg|png] [--out <FILE>] [--width <PX>] [--height <PX>] [--cut-z <M>] [--level <NAME>] [--dark] [--no-grid] [--no-labels]
+  still-render [<PROJECT.aecr> | --demo] [--format svg|png] [--out <FILE>] [--width <PX>] [--height <PX>] [--azimuth <DEG>] [--elevation <DEG>] [--dark] [--no-wireframe]
+  audit [<PROJECT.aecr> | --demo] [--json]
+  serve [--project <PROJECT.aecr> | --demo] [--axp] [--mcp] [--bind 127.0.0.1:4100]
 
-Options:
-  -h, --help       Show help text
-  -V, --version    Show version
+Global Options:
+  --root <DIR>              Confine all CLI file reads and writes to DIR
+  --allow <read,edit,save>  Comma-separated permission gate (default: all allowed)
+  -h, --help                Show help text
+  -V, --version             Show version
 
 Defaults:
   init --region DEFAULT --rate-pack iso/generic --jurisdiction iso-baseline
 "
 }
 
+/// Deterministically parses CLI arguments (excluding `argv[0]`) into a [`CliInvocation`]
+/// including optional leading `--root` and `--allow` global scope flags.
+pub fn parse_invocation<I: IntoIterator<Item = String>>(
+    args: I,
+) -> Result<CliInvocation, CliError> {
+    let mut iter = args.into_iter().peekable();
+    let mut root: Option<PathBuf> = None;
+    let mut allow: Option<PermissionSet> = None;
+
+    while let Some(peeked) = iter.peek() {
+        let (flag, _) = split_flag(peeked);
+        match flag {
+            "--root" => {
+                let Some(raw_arg) = iter.next() else {
+                    break;
+                };
+                let (flag_name, inline) = split_flag(&raw_arg);
+                let val = take_value(flag_name, inline, &mut iter)?;
+                if val.trim().is_empty() {
+                    return Err(CliError::Usage(
+                        "--root directory must not be empty".to_owned(),
+                    ));
+                }
+                set_once(&mut root, PathBuf::from(val), flag_name)?;
+            }
+            "--allow" => {
+                let Some(raw_arg) = iter.next() else {
+                    break;
+                };
+                let (flag_name, inline) = split_flag(&raw_arg);
+                let val = take_value(flag_name, inline, &mut iter)?;
+                set_once(&mut allow, PermissionSet::parse(&val)?, flag_name)?;
+            }
+            _ => break,
+        }
+    }
+
+    let command = parse_subcommand(iter)?;
+    Ok(CliInvocation {
+        scope: CliScope {
+            root,
+            allow: allow.unwrap_or_default(),
+        },
+        command,
+    })
+}
+
 /// Deterministically parses CLI arguments (excluding `argv[0]`) into a [`CliCommand`].
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, CliError> {
-    let mut iter = args.into_iter();
+    Ok(parse_invocation(args)?.command)
+}
+
+fn parse_subcommand(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
     let Some(first) = iter.next() else {
         return Err(CliError::Usage(format!(
             "missing subcommand\n\n{}",
@@ -224,6 +394,10 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand,
         "apply" => parse_apply(iter),
         "clash" => parse_clash(iter),
         "mcp-stdio" => parse_mcp_stdio(iter),
+        "plan-render" => parse_plan_render(iter),
+        "still-render" => parse_still_render(iter),
+        "audit" => parse_audit(iter),
+        "serve" => parse_serve(iter),
         other => Err(CliError::Usage(format!(
             "unknown subcommand '{other}'\n\n{}",
             help_text()
@@ -231,9 +405,42 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand,
     }
 }
 
-/// Dispatches a parsed [`CliCommand`] to its pure subcommand handler.
-pub fn run_command(cmd: CliCommand) -> Result<CommandOutput, CliError> {
-    match cmd {
+fn require_perm(allowed: bool, op: &str, cmd: &str) -> Result<(), CliError> {
+    if !allowed {
+        return Err(CliError::Usage(format!(
+            "{cmd} requires '{op}' permission (--allow)"
+        )));
+    }
+    Ok(())
+}
+
+fn maybe_resolve_path(scope_root: Option<&Path>, path: PathBuf) -> Result<PathBuf, CliError> {
+    match scope_root {
+        Some(root) => resolve_scoped_path(root, &path),
+        None => Ok(path),
+    }
+}
+
+fn maybe_resolve_opt_path(
+    scope_root: Option<&Path>,
+    path: Option<PathBuf>,
+) -> Result<Option<PathBuf>, CliError> {
+    match path {
+        Some(p) => Ok(Some(maybe_resolve_path(scope_root, p)?)),
+        None => Ok(None),
+    }
+}
+
+/// Dispatches a parsed [`CliInvocation`] while enforcing `--root` and `--allow` scope rules.
+pub fn run_invocation(invocation: CliInvocation) -> Result<CommandOutput, CliError> {
+    let scope_root = match invocation.scope.root.as_deref() {
+        Some(root) => Some(canonicalize_workspace_root(root)?),
+        None => None,
+    };
+    let allow = invocation.scope.allow;
+    let root_ref = scope_root.as_deref();
+
+    match invocation.command {
         CliCommand::Init {
             out_path,
             name,
@@ -241,20 +448,38 @@ pub fn run_command(cmd: CliCommand) -> Result<CommandOutput, CliError> {
             region,
             rate_pack,
             jurisdiction,
-        } => cmd_init(
-            &out_path,
-            &name,
-            &container_code,
-            region,
-            &rate_pack,
-            jurisdiction,
-        ),
-        CliCommand::Info { path, json } => cmd_info(&path, json),
+        } => {
+            require_perm(allow.save, "save", "init")?;
+            let resolved_pack =
+                resolve_pack_spec_scoped(&rate_pack, RateBook::builtin_pack_ids(), root_ref)?;
+            if !RateBook::builtin_pack_ids().contains(&resolved_pack.as_str()) {
+                require_perm(allow.read, "read", "init --rate-pack")?;
+            }
+            let out_path = maybe_resolve_path(root_ref, out_path)?;
+            cmd_init(
+                &out_path,
+                &name,
+                &container_code,
+                region,
+                &resolved_pack,
+                jurisdiction,
+            )
+        }
+        CliCommand::Info { path, json } => {
+            require_perm(allow.read, "read", "info")?;
+            let path = maybe_resolve_path(root_ref, path)?;
+            cmd_info(&path, json)
+        }
         CliCommand::Validate {
             ifc_path,
             ids_path,
             json,
-        } => cmd_validate(&ifc_path, &ids_path, json),
+        } => {
+            require_perm(allow.read, "read", "validate")?;
+            let ifc_path = maybe_resolve_path(root_ref, ifc_path)?;
+            let ids_path = maybe_resolve_path(root_ref, ids_path)?;
+            cmd_validate(&ifc_path, &ids_path, json)
+        }
         CliCommand::Boq {
             input_path,
             region,
@@ -262,57 +487,123 @@ pub fn run_command(cmd: CliCommand) -> Result<CommandOutput, CliError> {
             format,
             baseline_path,
             out_path,
-        } => cmd_boq(
-            &input_path,
-            region,
-            rate_pack.as_deref(),
-            format,
-            baseline_path.as_deref(),
-            out_path.as_deref(),
-        ),
+        } => {
+            require_perm(allow.read, "read", "boq")?;
+            if out_path.is_some() {
+                require_perm(allow.save, "save", "boq --out")?;
+            }
+            let input_path = maybe_resolve_path(root_ref, input_path)?;
+            let baseline_path = maybe_resolve_opt_path(root_ref, baseline_path)?;
+            let out_path = maybe_resolve_opt_path(root_ref, out_path)?;
+            let rate_pack = match rate_pack {
+                Some(spec) => Some(resolve_pack_spec_scoped(
+                    &spec,
+                    RateBook::builtin_pack_ids(),
+                    root_ref,
+                )?),
+                None => None,
+            };
+            cmd_boq(
+                &input_path,
+                region,
+                rate_pack.as_deref(),
+                format,
+                baseline_path.as_deref(),
+                out_path.as_deref(),
+            )
+        }
         CliCommand::Bbs {
             project_path,
             format,
             out_path,
-        } => cmd_bbs(project_path.as_deref(), format, out_path.as_deref()),
+        } => {
+            if project_path.is_some() {
+                require_perm(allow.read, "read", "bbs")?;
+            }
+            if out_path.is_some() {
+                require_perm(allow.save, "save", "bbs --out")?;
+            }
+            let project_path = maybe_resolve_opt_path(root_ref, project_path)?;
+            let out_path = maybe_resolve_opt_path(root_ref, out_path)?;
+            cmd_bbs(project_path.as_deref(), format, out_path.as_deref())
+        }
         CliCommand::Dossier {
             project_path,
             out_path,
-        } => cmd_dossier(&project_path, &out_path),
+        } => {
+            require_perm(allow.read, "read", "dossier")?;
+            require_perm(allow.save, "save", "dossier")?;
+            let project_path = maybe_resolve_path(root_ref, project_path)?;
+            let out_path = maybe_resolve_path(root_ref, out_path)?;
+            cmd_dossier(&project_path, &out_path)
+        }
         CliCommand::Export {
             project_path,
             format,
             out_path,
-        } => cmd_export(&project_path, format, &out_path),
+        } => {
+            require_perm(allow.read, "read", "export")?;
+            require_perm(allow.save, "save", "export")?;
+            let project_path = maybe_resolve_path(root_ref, project_path)?;
+            let out_path = maybe_resolve_path(root_ref, out_path)?;
+            cmd_export(&project_path, format, &out_path)
+        }
         CliCommand::Check {
             input_path,
             jurisdiction_override,
             rule_pack,
             promote_shared,
-        } => cmd_check(
-            &input_path,
-            jurisdiction_override,
-            rule_pack.as_deref(),
-            promote_shared,
-        ),
+        } => {
+            require_perm(allow.read, "read", "check")?;
+            let input_path = maybe_resolve_path(root_ref, input_path)?;
+            let rule_pack = match rule_pack {
+                Some(spec) => Some(resolve_pack_spec_scoped(
+                    &spec,
+                    StatutoryRulePack::builtin_ids(),
+                    root_ref,
+                )?),
+                None => None,
+            };
+            cmd_check(
+                &input_path,
+                jurisdiction_override,
+                rule_pack.as_deref(),
+                promote_shared,
+            )
+        }
         CliCommand::Draw {
             project_path,
             format,
             out_path,
-        } => cmd_draw(&project_path, format, &out_path),
+        } => {
+            require_perm(allow.read, "read", "draw")?;
+            require_perm(allow.save, "save", "draw")?;
+            let project_path = maybe_resolve_path(root_ref, project_path)?;
+            let out_path = maybe_resolve_path(root_ref, out_path)?;
+            cmd_draw(&project_path, format, &out_path)
+        }
         CliCommand::Apply {
             project_path,
             commands_json_path,
             ai_tool_json_path,
             commit,
             actor,
-        } => cmd_apply(
-            &project_path,
-            commands_json_path.as_deref(),
-            ai_tool_json_path.as_deref(),
-            commit,
-            &actor,
-        ),
+        } => {
+            require_perm(allow.read, "read", "apply")?;
+            let project_path = maybe_resolve_path(root_ref, project_path)?;
+            let commands_json_path = maybe_resolve_opt_path(root_ref, commands_json_path)?;
+            let ai_tool_json_path = maybe_resolve_opt_path(root_ref, ai_tool_json_path)?;
+            cmd_apply_scoped(
+                &project_path,
+                commands_json_path.as_deref(),
+                ai_tool_json_path.as_deref(),
+                commit,
+                &actor,
+                allow.edit,
+                allow.save,
+                root_ref,
+            )
+        }
         CliCommand::Clash {
             arch_path,
             struct_path,
@@ -320,19 +611,100 @@ pub fn run_command(cmd: CliCommand) -> Result<CommandOutput, CliError> {
             clearance_m,
             bcf_out,
             json,
-        } => cmd_clash(
-            &arch_path,
-            &struct_path,
-            mep_path.as_deref(),
-            clearance_m,
-            bcf_out.as_deref(),
-            json,
-        ),
+        } => {
+            require_perm(allow.read, "read", "clash")?;
+            if bcf_out.is_some() {
+                require_perm(allow.save, "save", "clash --bcf-out")?;
+            }
+            let arch_path = maybe_resolve_path(root_ref, arch_path)?;
+            let struct_path = maybe_resolve_path(root_ref, struct_path)?;
+            let mep_path = maybe_resolve_opt_path(root_ref, mep_path)?;
+            let bcf_out = maybe_resolve_opt_path(root_ref, bcf_out)?;
+            cmd_clash(
+                &arch_path,
+                &struct_path,
+                mep_path.as_deref(),
+                clearance_m,
+                bcf_out.as_deref(),
+                json,
+            )
+        }
         CliCommand::McpStdio {
             project_path,
             actor,
             auto_commit,
-        } => crate::mcp::run_mcp_stdio_cmd(project_path.as_deref(), &actor, auto_commit),
+        } => {
+            if project_path.is_some() {
+                require_perm(allow.read, "read", "mcp-stdio")?;
+            }
+            if auto_commit {
+                require_perm(allow.edit, "edit", "mcp-stdio --auto-commit")?;
+                require_perm(allow.save, "save", "mcp-stdio --auto-commit")?;
+            }
+            let project_path = maybe_resolve_opt_path(root_ref, project_path)?;
+            crate::mcp::run_mcp_stdio_cmd(project_path.as_deref(), &actor, auto_commit)
+        }
+        CliCommand::PlanRender {
+            project_path,
+            format,
+            out_path,
+            options,
+        } => {
+            if project_path.is_some() {
+                require_perm(allow.read, "read", "plan-render")?;
+            }
+            if out_path.is_some() {
+                require_perm(allow.save, "save", "plan-render --out")?;
+            }
+            let project_path = maybe_resolve_opt_path(root_ref, project_path)?;
+            let out_path = maybe_resolve_opt_path(root_ref, out_path)?;
+            cmd_plan_render_scoped(
+                project_path.as_deref(),
+                format,
+                out_path.as_deref(),
+                &options,
+                root_ref,
+            )
+        }
+        CliCommand::StillRender {
+            project_path,
+            format,
+            out_path,
+            options,
+        } => {
+            if project_path.is_some() {
+                require_perm(allow.read, "read", "still-render")?;
+            }
+            if out_path.is_some() {
+                require_perm(allow.save, "save", "still-render --out")?;
+            }
+            let project_path = maybe_resolve_opt_path(root_ref, project_path)?;
+            let out_path = maybe_resolve_opt_path(root_ref, out_path)?;
+            cmd_still_render_scoped(
+                project_path.as_deref(),
+                format,
+                out_path.as_deref(),
+                &options,
+                root_ref,
+            )
+        }
+        CliCommand::Audit { project_path, json } => {
+            require_perm(allow.read, "read", "audit")?;
+            let project_path = maybe_resolve_opt_path(root_ref, project_path)?;
+            cmd_audit_scoped(project_path.as_deref(), json, root_ref)
+        }
+        CliCommand::Serve {
+            project_path,
+            axp,
+            mcp,
+            bind_addr,
+        } => {
+            if project_path.is_some() {
+                require_perm(allow.read, "read", "serve")?;
+            }
+            let project_path = maybe_resolve_opt_path(root_ref, project_path)?;
+            cmd_serve(project_path.as_deref(), root_ref, &bind_addr, axp, mcp)
+        }
         CliCommand::Help => Ok(CommandOutput {
             exit_code: ExitCode::Success.as_u8(),
             stdout: help_text().to_owned(),
@@ -342,6 +714,14 @@ pub fn run_command(cmd: CliCommand) -> Result<CommandOutput, CliError> {
             stdout: format!("aecr {}\n", env!("CARGO_PKG_VERSION")),
         }),
     }
+}
+
+/// Dispatches a parsed [`CliCommand`] to its pure subcommand handler.
+pub fn run_command(cmd: CliCommand) -> Result<CommandOutput, CliError> {
+    run_invocation(CliInvocation {
+        scope: CliScope::default(),
+        command: cmd,
+    })
 }
 
 fn parse_init(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
@@ -1004,6 +1384,332 @@ fn parse_mcp_stdio(mut iter: impl Iterator<Item = String>) -> Result<CliCommand,
     })
 }
 
+fn parse_plan_render(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
+    let mut project_path: Option<PathBuf> = None;
+    let mut demo = false;
+    let mut format = RenderFormat::Svg;
+    let mut out_path: Option<PathBuf> = None;
+    let mut options = PlanRenderOptions::default();
+    let mut positional_only = false;
+
+    while let Some(arg) = iter.next() {
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            continue;
+        }
+        if !positional_only && (arg == "-h" || arg == "--help") {
+            return Ok(CliCommand::Help);
+        }
+        if !positional_only && arg.starts_with('-') && arg != "-" {
+            let (flag, inline) = split_flag(&arg);
+            match flag {
+                "--demo" => {
+                    reject_inline_value(flag, inline)?;
+                    demo = true;
+                }
+                "--format" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    format = parse_render_format(&val)?;
+                }
+                "--out" | "-o" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    set_once(&mut out_path, PathBuf::from(val), flag)?;
+                }
+                "--width" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    options.width = parse_render_dim(flag, &val)?;
+                }
+                "--height" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    options.height = parse_render_dim(flag, &val)?;
+                }
+                "--cut-z" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    options.cut_elevation_m = Some(parse_finite_f64(flag, &val)?);
+                }
+                "--level" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    if val.trim().is_empty() {
+                        return Err(CliError::Usage("--level must not be empty".to_owned()));
+                    }
+                    options.level_label = Some(val);
+                }
+                "--dark" => {
+                    reject_inline_value(flag, inline)?;
+                    options.dark_mode = true;
+                }
+                "--no-grid" => {
+                    reject_inline_value(flag, inline)?;
+                    options.show_grid = false;
+                }
+                "--no-labels" => {
+                    reject_inline_value(flag, inline)?;
+                    options.show_labels = false;
+                }
+                _ => {
+                    return Err(CliError::Usage(format!(
+                        "unknown flag '{arg}' for plan-render"
+                    )));
+                }
+            }
+        } else {
+            push_positional(&mut project_path, PathBuf::from(arg), "plan-render")?;
+        }
+    }
+
+    if demo && project_path.is_some() {
+        return Err(CliError::Usage(
+            "plan-render accepts either <PROJECT.aecr> or --demo, not both".to_owned(),
+        ));
+    }
+    if format == RenderFormat::Png && out_path.is_none() {
+        return Err(CliError::Usage(
+            "plan-render --format png requires --out <FILE>".to_owned(),
+        ));
+    }
+
+    Ok(CliCommand::PlanRender {
+        project_path,
+        format,
+        out_path,
+        options,
+    })
+}
+
+fn parse_still_render(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
+    let mut project_path: Option<PathBuf> = None;
+    let mut demo = false;
+    let mut format = RenderFormat::Svg;
+    let mut out_path: Option<PathBuf> = None;
+    let mut options = StillRenderOptions::default();
+    let mut positional_only = false;
+
+    while let Some(arg) = iter.next() {
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            continue;
+        }
+        if !positional_only && (arg == "-h" || arg == "--help") {
+            return Ok(CliCommand::Help);
+        }
+        if !positional_only && arg.starts_with('-') && arg != "-" {
+            let (flag, inline) = split_flag(&arg);
+            match flag {
+                "--demo" => {
+                    reject_inline_value(flag, inline)?;
+                    demo = true;
+                }
+                "--format" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    format = parse_render_format(&val)?;
+                }
+                "--out" | "-o" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    set_once(&mut out_path, PathBuf::from(val), flag)?;
+                }
+                "--width" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    options.width = parse_render_dim(flag, &val)?;
+                }
+                "--height" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    options.height = parse_render_dim(flag, &val)?;
+                }
+                "--azimuth" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    options.azimuth_deg = parse_finite_f64(flag, &val)?;
+                }
+                "--elevation" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    options.elevation_deg = parse_finite_f64(flag, &val)?;
+                }
+                "--dark" => {
+                    reject_inline_value(flag, inline)?;
+                    options.dark_mode = true;
+                }
+                "--no-wireframe" => {
+                    reject_inline_value(flag, inline)?;
+                    options.wireframe = false;
+                }
+                _ => {
+                    return Err(CliError::Usage(format!(
+                        "unknown flag '{arg}' for still-render"
+                    )));
+                }
+            }
+        } else {
+            push_positional(&mut project_path, PathBuf::from(arg), "still-render")?;
+        }
+    }
+
+    if demo && project_path.is_some() {
+        return Err(CliError::Usage(
+            "still-render accepts either <PROJECT.aecr> or --demo, not both".to_owned(),
+        ));
+    }
+    if format == RenderFormat::Png && out_path.is_none() {
+        return Err(CliError::Usage(
+            "still-render --format png requires --out <FILE>".to_owned(),
+        ));
+    }
+
+    Ok(CliCommand::StillRender {
+        project_path,
+        format,
+        out_path,
+        options,
+    })
+}
+
+fn parse_audit(iter: impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
+    let mut project_path: Option<PathBuf> = None;
+    let mut demo = false;
+    let mut json = false;
+    let mut positional_only = false;
+
+    for arg in iter {
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            continue;
+        }
+        if !positional_only && (arg == "-h" || arg == "--help") {
+            return Ok(CliCommand::Help);
+        }
+        if !positional_only && arg.starts_with('-') && arg != "-" {
+            let (flag, inline) = split_flag(&arg);
+            match flag {
+                "--demo" => {
+                    reject_inline_value(flag, inline)?;
+                    demo = true;
+                }
+                "--json" => {
+                    reject_inline_value(flag, inline)?;
+                    json = true;
+                }
+                _ => return Err(CliError::Usage(format!("unknown flag '{arg}' for audit"))),
+            }
+        } else {
+            push_positional(&mut project_path, PathBuf::from(arg), "audit")?;
+        }
+    }
+
+    if demo && project_path.is_some() {
+        return Err(CliError::Usage(
+            "audit accepts either <PROJECT.aecr> or --demo, not both".to_owned(),
+        ));
+    }
+
+    Ok(CliCommand::Audit { project_path, json })
+}
+
+fn parse_serve(mut iter: impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
+    let mut project_path: Option<PathBuf> = None;
+    let mut demo = false;
+    let mut axp_flag = false;
+    let mut mcp_flag = false;
+    let mut bind_addr: Option<String> = None;
+    let mut positional_only = false;
+
+    while let Some(arg) = iter.next() {
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            continue;
+        }
+        if !positional_only && (arg == "-h" || arg == "--help") {
+            return Ok(CliCommand::Help);
+        }
+        if !positional_only && arg.starts_with('-') && arg != "-" {
+            let (flag, inline) = split_flag(&arg);
+            match flag {
+                "--project" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    set_once(&mut project_path, PathBuf::from(val), flag)?;
+                }
+                "--demo" => {
+                    reject_inline_value(flag, inline)?;
+                    demo = true;
+                }
+                "--axp" => {
+                    reject_inline_value(flag, inline)?;
+                    axp_flag = true;
+                }
+                "--mcp" => {
+                    reject_inline_value(flag, inline)?;
+                    mcp_flag = true;
+                }
+                "--bind" => {
+                    let val = take_value(flag, inline, &mut iter)?;
+                    set_once(&mut bind_addr, val, flag)?;
+                }
+                _ => return Err(CliError::Usage(format!("unknown flag '{arg}' for serve"))),
+            }
+        } else {
+            push_positional(&mut project_path, PathBuf::from(arg), "serve")?;
+        }
+    }
+
+    if demo && project_path.is_some() {
+        return Err(CliError::Usage(
+            "serve accepts either --project <PROJECT.aecr> or --demo, not both".to_owned(),
+        ));
+    }
+    let bind_addr = bind_addr.unwrap_or_else(|| DEFAULT_SERVE_BIND.to_owned());
+    if !is_loopback_host(&bind_addr) {
+        return Err(CliError::Usage(format!(
+            "refusing non-loopback --bind address '{bind_addr}' (expected 127.0.0.1, localhost, or [::1])"
+        )));
+    }
+
+    let (axp, mcp) = if !axp_flag && !mcp_flag {
+        (true, true)
+    } else {
+        (axp_flag, mcp_flag)
+    };
+
+    Ok(CliCommand::Serve {
+        project_path,
+        axp,
+        mcp,
+        bind_addr,
+    })
+}
+
+fn parse_render_format(raw: &str) -> Result<RenderFormat, CliError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "svg" => Ok(RenderFormat::Svg),
+        "png" => Ok(RenderFormat::Png),
+        _ => Err(CliError::Usage(format!(
+            "unknown render format '{raw}' (expected svg or png)"
+        ))),
+    }
+}
+
+fn parse_render_dim(flag: &str, raw: &str) -> Result<u32, CliError> {
+    let val: u32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| CliError::Usage(format!("invalid integer '{raw}' for {flag}")))?;
+    if !(128..=4096).contains(&val) {
+        return Err(CliError::Usage(format!(
+            "{flag} must be within 128..=4096 pixels, got {val}"
+        )));
+    }
+    Ok(val)
+}
+
+fn parse_finite_f64(flag: &str, raw: &str) -> Result<f64, CliError> {
+    let val: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| CliError::Usage(format!("invalid numeric value '{raw}' for {flag}")))?;
+    if !val.is_finite() {
+        return Err(CliError::Usage(format!(
+            "{flag} must be finite, got '{raw}'"
+        )));
+    }
+    Ok(val)
+}
+
 fn split_flag(arg: &str) -> (&str, Option<&str>) {
     match arg.split_once('=') {
         Some((flag, val)) => (flag, Some(val)),
@@ -1119,6 +1825,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use aecr_ai::AiToolCall;
+    use aecr_axp::{ModelAuditReport, PlanRenderOptions, StillRenderOptions};
     use aecr_codes::{
         AuthorityId, BuildingComplianceInput, ClauseCitation, JurisdictionId, LocalOverlayRule,
         ManualReviewClause, PurposeGroup, StaircaseInput, StatutoryRulePack,
@@ -1128,8 +1835,13 @@ mod tests {
     use aecr_pig::{Command, ContentHash, ElementGuid, NodeId, NodeKind, NodePayload, PigNode};
     use serde_json::Value;
 
-    use super::{CliCommand, help_text, parse_args, run_command};
-    use crate::commands::{BbsFormat, BoqFormat, ExitCode, ExportFormat};
+    use super::{
+        CliCommand, CliInvocation, help_text, parse_args, parse_invocation, run_command,
+        run_invocation,
+    };
+    use crate::commands::{
+        BbsFormat, BoqFormat, CommandOutput, ExitCode, ExportFormat, RenderFormat,
+    };
     use crate::error::CliError;
     use crate::project::DEFAULT_RATE_PACK;
 
@@ -1166,6 +1878,14 @@ mod tests {
 
     fn parse(items: &[&str]) -> Result<CliCommand, CliError> {
         parse_args(items.iter().map(|s| (*s).to_owned()))
+    }
+
+    fn parse_inv(items: &[&str]) -> Result<CliInvocation, CliError> {
+        parse_invocation(items.iter().map(|s| (*s).to_owned()))
+    }
+
+    fn run_inv(items: &[&str]) -> Result<CommandOutput, CliError> {
+        run_invocation(parse_inv(items)?)
     }
 
     fn base_compliance_input(
@@ -2232,6 +2952,433 @@ mod tests {
         assert_eq!(human_out.exit_code, ExitCode::Success.as_u8());
         assert!(human_out.stdout.contains("Clash Coordination Summary"));
         assert!(human_out.stdout.contains("CLASH-0001"));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_new_axp_subcommands_and_global_scope_flags() -> Result<(), CliError> {
+        let help = help_text();
+        assert!(help.contains("--root"));
+        assert!(help.contains("--allow"));
+        assert!(help.contains("plan-render"));
+        assert!(help.contains("still-render"));
+        assert!(help.contains("audit"));
+        assert!(help.contains("serve"));
+
+        assert_eq!(
+            parse(&[
+                "plan-render",
+                "--demo",
+                "--format",
+                "png",
+                "--out",
+                "plan.png",
+                "--width",
+                "800",
+                "--height",
+                "600",
+                "--cut-z",
+                "1.2",
+                "--level",
+                "Level 01",
+                "--dark",
+                "--no-grid",
+                "--no-labels",
+            ])?,
+            CliCommand::PlanRender {
+                project_path: None,
+                format: RenderFormat::Png,
+                out_path: Some(PathBuf::from("plan.png")),
+                options: PlanRenderOptions {
+                    width: 800,
+                    height: 600,
+                    cut_elevation_m: Some(1.2),
+                    level_label: Some("Level 01".to_owned()),
+                    show_grid: false,
+                    show_labels: false,
+                    dark_mode: true,
+                },
+            }
+        );
+
+        assert_eq!(
+            parse(&[
+                "still-render",
+                "tower.aecr",
+                "--format",
+                "svg",
+                "--azimuth",
+                "30.0",
+                "--elevation",
+                "25.0",
+                "--dark",
+                "--no-wireframe",
+            ])?,
+            CliCommand::StillRender {
+                project_path: Some(PathBuf::from("tower.aecr")),
+                format: RenderFormat::Svg,
+                out_path: None,
+                options: StillRenderOptions {
+                    width: 960,
+                    height: 640,
+                    azimuth_deg: 30.0,
+                    elevation_deg: 25.0,
+                    wireframe: false,
+                    dark_mode: true,
+                },
+            }
+        );
+
+        assert_eq!(
+            parse(&["audit", "--demo", "--json"])?,
+            CliCommand::Audit {
+                project_path: None,
+                json: true,
+            }
+        );
+
+        assert_eq!(
+            parse(&["serve", "--demo", "--axp", "--bind", "127.0.0.1:4200"])?,
+            CliCommand::Serve {
+                project_path: None,
+                axp: true,
+                mcp: false,
+                bind_addr: "127.0.0.1:4200".to_owned(),
+            }
+        );
+
+        // Reject invalid combinations and bounds
+        assert!(matches!(
+            parse(&["plan-render", "a.aecr", "--demo"]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            parse(&["plan-render", "--demo", "--format", "png"]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            parse(&["plan-render", "--demo", "--width", "64"]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            parse(&["still-render", "--demo", "--format", "png"]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            parse(&["still-render", "--demo", "--azimuth", "nan"]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            parse(&["audit", "a.aecr", "--demo"]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            parse(&["serve", "--bind", "0.0.0.0:4100"]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            run_command(CliCommand::Serve {
+                project_path: None,
+                axp: true,
+                mcp: true,
+                bind_addr: "0.0.0.0:4100".to_owned(),
+            }),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            parse_inv(&["--allow", "exec", "audit", "--demo"]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            parse_inv(&["--root", "", "audit", "--demo"]),
+            Err(CliError::Usage(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn root_confinement_allows_inside_and_rejects_escapes() -> Result<(), CliError> {
+        let ws = TempTestDir::create("root_ws")?;
+        let outside = TempTestDir::create("root_outside")?;
+        let ws_str = ws.path().to_string_lossy().into_owned();
+        let outside_proj = outside.path().join("secret.aecr");
+        let outside_proj_str = outside_proj.to_string_lossy().into_owned();
+
+        // Initialize project inside workspace using relative path
+        let init_out = run_inv(&[
+            "--root",
+            &ws_str,
+            "init",
+            "sub/model.aecr",
+            "--name",
+            "Scoped",
+        ])?;
+        assert_eq!(init_out.exit_code, ExitCode::Success.as_u8());
+        assert!(ws.path().join("sub/model.aecr").exists());
+
+        // Read project inside workspace
+        let info_out = run_inv(&["--root", &ws_str, "info", "sub/model.aecr", "--json"])?;
+        assert_eq!(info_out.exit_code, ExitCode::Success.as_u8());
+
+        // Reject relative traversal escape for input and new output
+        assert!(matches!(
+            run_inv(&["--root", &ws_str, "info", "../escape.aecr", "--json"]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            run_inv(&[
+                "--root",
+                &ws_str,
+                "plan-render",
+                "--demo",
+                "--format",
+                "svg",
+                "--out",
+                "../escape.svg",
+            ]),
+            Err(CliError::Usage(_))
+        ));
+
+        // Reject absolute outside path
+        assert!(matches!(
+            run_inv(&["--root", &ws_str, "init", &outside_proj_str]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(!outside_proj.exists());
+
+        // Reject symlink escape on Unix
+        #[cfg(unix)]
+        {
+            let secret_file = outside.path().join("outside.aecr");
+            let _ = run_command(parse(&["init", &secret_file.to_string_lossy()])?)?;
+            let link_path = ws.path().join("link.aecr");
+            std::os::unix::fs::symlink(&secret_file, &link_path)?;
+            assert!(matches!(
+                run_inv(&["--root", &ws_str, "info", "link.aecr", "--json"]),
+                Err(CliError::Usage(_))
+            ));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn allow_permission_gate_enforces_read_edit_save() -> Result<(), CliError> {
+        let dir = TempTestDir::create("allow_perms")?;
+        let proj = dir.path().join("model.aecr");
+        let cmds = dir.path().join("cmds.json");
+        let query_tool = dir.path().join("query.json");
+        let propose_tool = dir.path().join("propose.json");
+        let out_svg = dir.path().join("plan.svg");
+
+        let proj_s = proj.to_string_lossy().into_owned();
+        let cmds_s = cmds.to_string_lossy().into_owned();
+        let query_s = query_tool.to_string_lossy().into_owned();
+        let propose_s = propose_tool.to_string_lossy().into_owned();
+        let out_svg_s = out_svg.to_string_lossy().into_owned();
+
+        // Create fixtures with default full permissions
+        let _ = run_inv(&["init", &proj_s, "--name", "Perm Tower"])?;
+        let commands = vec![Command::UpsertNode {
+            node: PigNode {
+                id: NodeId(1),
+                guid: ElementGuid::from_seed(b"perm-slab-1"),
+                name: "Slab 1".to_owned(),
+                kind: NodeKind::SolidFeature,
+                inputs: Vec::new(),
+                anchors: Vec::new(),
+                payload: NodePayload::BoxSolid {
+                    origin: [0.0, 0.0, 0.0],
+                    size: [4.0, 3.0, 0.25],
+                },
+                content_hash: ContentHash::ZERO,
+            },
+        }];
+        std::fs::write(&cmds, serde_json::to_string_pretty(&commands)?)?;
+
+        let read_call = AiToolCall::QueryCostRate {
+            rate_code: "ISO-CONC-C25".to_owned(),
+            region: RegionCode::default_region(),
+        };
+        std::fs::write(&query_tool, serde_json::to_string_pretty(&read_call)?)?;
+
+        let write_call = AiToolCall::ProposeCommands {
+            group_label: "add-wall".to_owned(),
+            commands: commands.clone(),
+        };
+        std::fs::write(&propose_tool, serde_json::to_string_pretty(&write_call)?)?;
+
+        // --allow read permits audit --demo --json, info, stdout plan-render, and read-only AI tool
+        let audit_out = run_inv(&["--allow", "read", "audit", "--demo", "--json"])?;
+        assert_eq!(audit_out.exit_code, ExitCode::Success.as_u8());
+
+        let info_out = run_inv(&["--allow", "read", "info", &proj_s, "--json"])?;
+        assert_eq!(info_out.exit_code, ExitCode::Success.as_u8());
+
+        let stdout_render = run_inv(&[
+            "--allow",
+            "read",
+            "plan-render",
+            "--demo",
+            "--format",
+            "svg",
+        ])?;
+        assert!(stdout_render.stdout.contains("<svg"));
+
+        let query_out = run_inv(&["--allow", "read", "apply", &proj_s, "--ai-tool", &query_s])?;
+        assert_eq!(query_out.exit_code, ExitCode::Success.as_u8());
+
+        // --allow read rejects init, --out file writes, mutating apply
+        let init_denied = dir.path().join("denied.aecr");
+        assert!(matches!(
+            run_inv(&["--allow", "read", "init", &init_denied.to_string_lossy()]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(!init_denied.exists());
+
+        assert!(matches!(
+            run_inv(&[
+                "--allow",
+                "read",
+                "plan-render",
+                "--demo",
+                "--format",
+                "svg",
+                "--out",
+                &out_svg_s,
+            ]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(!out_svg.exists());
+
+        assert!(matches!(
+            run_inv(&["--allow", "read", "apply", &proj_s, "--commands", &cmds_s]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            run_inv(&["--allow", "read", "apply", &proj_s, "--ai-tool", &propose_s]),
+            Err(CliError::Usage(_))
+        ));
+
+        // --allow read,edit allows dry-run propose but rejects --commit
+        let dry_propose = run_inv(&[
+            "--allow",
+            "read,edit",
+            "apply",
+            &proj_s,
+            "--ai-tool",
+            &propose_s,
+        ])?;
+        assert_eq!(dry_propose.exit_code, ExitCode::Success.as_u8());
+        assert!(matches!(
+            run_inv(&[
+                "--allow",
+                "read,edit",
+                "apply",
+                &proj_s,
+                "--ai-tool",
+                &propose_s,
+                "--commit",
+            ]),
+            Err(CliError::Usage(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn plan_render_still_render_and_audit_produce_valid_artifacts() -> Result<(), CliError> {
+        let dir = TempTestDir::create("axp_outputs")?;
+        let plan_svg = dir.path().join("plan.svg");
+        let plan_png = dir.path().join("plan.png");
+        let still_svg = dir.path().join("still.svg");
+        let still_png = dir.path().join("still.png");
+        let empty_proj = dir.path().join("empty.aecr");
+
+        let plan_svg_s = plan_svg.to_string_lossy().into_owned();
+        let plan_png_s = plan_png.to_string_lossy().into_owned();
+        let still_svg_s = still_svg.to_string_lossy().into_owned();
+        let still_png_s = still_png.to_string_lossy().into_owned();
+        let empty_proj_s = empty_proj.to_string_lossy().into_owned();
+
+        let p_svg_out = run_command(parse(&[
+            "plan-render",
+            "--demo",
+            "--format",
+            "svg",
+            "--out",
+            &plan_svg_s,
+            "--level",
+            "Level 01",
+            "--dark",
+        ])?)?;
+        assert_eq!(p_svg_out.exit_code, ExitCode::Success.as_u8());
+        let p_svg_text = std::fs::read_to_string(&plan_svg)?;
+        assert!(p_svg_text.starts_with("<svg "));
+        assert!(p_svg_text.contains("Level 01"));
+
+        let p_png_out = run_command(parse(&[
+            "plan-render",
+            "--demo",
+            "--format",
+            "png",
+            "--out",
+            &plan_png_s,
+            "--width",
+            "320",
+            "--height",
+            "240",
+        ])?)?;
+        assert_eq!(p_png_out.exit_code, ExitCode::Success.as_u8());
+        let p_png_bytes = std::fs::read(&plan_png)?;
+        assert!(p_png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+
+        let s_svg_out = run_command(parse(&[
+            "still-render",
+            "--demo",
+            "--format",
+            "svg",
+            "--out",
+            &still_svg_s,
+        ])?)?;
+        assert_eq!(s_svg_out.exit_code, ExitCode::Success.as_u8());
+        let s_svg_text = std::fs::read_to_string(&still_svg)?;
+        assert!(s_svg_text.starts_with("<svg "));
+        assert!(s_svg_text.contains("<polygon "));
+
+        let s_png_out = run_command(parse(&[
+            "still-render",
+            "--demo",
+            "--format",
+            "png",
+            "--out",
+            &still_png_s,
+            "--width",
+            "320",
+            "--height",
+            "240",
+        ])?)?;
+        assert_eq!(s_png_out.exit_code, ExitCode::Success.as_u8());
+        let s_png_bytes = std::fs::read(&still_png)?;
+        assert!(s_png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+
+        let audit_demo = run_command(parse(&["audit", "--demo", "--json"])?)?;
+        assert_eq!(audit_demo.exit_code, ExitCode::Success.as_u8());
+        let report: ModelAuditReport = serde_json::from_str(&audit_demo.stdout)?;
+        assert!(report.drawing.drawable_count > 0);
+        assert_eq!(report.hygiene.findings.len(), 0);
+
+        // Auditing an empty project emits DRAW_EMPTY_MODEL Error -> ExitCode::CheckFailed (2)
+        let _ = run_command(parse(&["init", &empty_proj_s, "--name", "Empty"])?)?;
+        let audit_empty = run_command(parse(&["audit", &empty_proj_s, "--json"])?)?;
+        assert_eq!(audit_empty.exit_code, ExitCode::CheckFailed.as_u8());
+        let empty_report: ModelAuditReport = serde_json::from_str(&audit_empty.stdout)?;
+        assert!(
+            empty_report
+                .drawing
+                .findings
+                .iter()
+                .any(|f| f.code == "DRAW_EMPTY_MODEL")
+        );
         Ok(())
     }
 }

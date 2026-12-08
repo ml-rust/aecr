@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufReader, Read as _, Seek as _};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aecr::analytical::{SwmmModel, export_pig_to_epanet_inp, export_saf_json, export_swmm_inp};
@@ -13,6 +14,11 @@ use aecr::coordination::{
 };
 use aecr::ifc::{IfcExportConfig, IfcImportConfig, export_pig_to_ifc};
 use aecr_ai::{McpContext, McpRouter, SpatialDiffSession, parse_tool_call_json};
+use aecr_axp::{
+    AuditSeverity, BimSessionEngine, BimWorld, PlanRenderOptions, StillRenderOptions,
+    is_loopback_host, render_plan_png, render_plan_svg, render_still_png, render_still_svg,
+    run_full_model_audit, serve_loopback_until_shutdown,
+};
 use aecr_codes::{
     BuildingComplianceInput, CodeError, ComplianceEngine, JurisdictionId, Severity,
     StatutoryRulePack,
@@ -98,6 +104,15 @@ pub enum ExportFormat {
     Epanet,
     /// EPA SWMM 5.x stormwater drainage network (`.inp`).
     Swmm,
+}
+
+/// Output image format for `plan-render` and `still-render`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RenderFormat {
+    /// Scalable Vector Graphics (`.svg`).
+    Svg,
+    /// Portable Network Graphics (`.png`).
+    Png,
 }
 
 /// Pure subcommand execution outcome returned to the CLI entrypoint.
@@ -1240,12 +1255,50 @@ pub fn cmd_apply(
     commit: bool,
     actor: &str,
 ) -> Result<CommandOutput, CliError> {
+    cmd_apply_scoped(
+        project_path,
+        commands_json_path,
+        ai_tool_json_path,
+        commit,
+        actor,
+        true,
+        true,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cmd_apply_scoped(
+    project_path: &Path,
+    commands_json_path: Option<&Path>,
+    ai_tool_json_path: Option<&Path>,
+    commit: bool,
+    actor: &str,
+    allow_edit: bool,
+    allow_save: bool,
+    scope_root: Option<&Path>,
+) -> Result<CommandOutput, CliError> {
     if actor.trim().is_empty() {
         return Err(CliError::Usage("actor must not be empty".to_owned()));
     }
     match (commands_json_path, ai_tool_json_path) {
-        (Some(cmds_path), None) => apply_command_batch(project_path, cmds_path, actor),
-        (None, Some(tool_path)) => apply_ai_tool(project_path, tool_path, commit, actor),
+        (Some(cmds_path), None) => {
+            if !allow_edit || !allow_save {
+                return Err(CliError::Usage(
+                    "apply --commands requires 'edit' and 'save' permissions (--allow)".to_owned(),
+                ));
+            }
+            apply_command_batch(project_path, cmds_path, actor)
+        }
+        (None, Some(tool_path)) => apply_ai_tool(
+            project_path,
+            tool_path,
+            commit,
+            actor,
+            allow_edit,
+            allow_save,
+            scope_root,
+        ),
         _ => Err(CliError::Usage(
             "specify exactly one of --commands or --ai-tool".to_owned(),
         )),
@@ -1295,13 +1348,16 @@ fn apply_ai_tool(
     ai_tool_json_path: &Path,
     commit: bool,
     actor: &str,
+    allow_edit: bool,
+    allow_save: bool,
+    scope_root: Option<&Path>,
 ) -> Result<CommandOutput, CliError> {
     let mut project = ProjectFile::load(project_path)?;
     let mut bus = project.to_command_bus()?;
 
     let raw = std::fs::read_to_string(ai_tool_json_path)?;
     let call = parse_tool_call_json(&raw)?;
-    let rate_book = load_rate_book(&project.rate_pack)?;
+    let rate_book = load_rate_book_scoped(&project.rate_pack, scope_root)?;
     let pipeline = pipeline_from_project(&project, bus.graph().revision())?;
 
     let router = McpRouter::new();
@@ -1317,6 +1373,17 @@ fn apply_ai_tool(
             exit_code: ExitCode::Success.as_u8(),
             stdout: json_pretty_line(&result)?,
         });
+    }
+
+    if !allow_edit {
+        return Err(CliError::Usage(
+            "mutating apply --ai-tool requires 'edit' permission (--allow)".to_owned(),
+        ));
+    }
+    if commit && !allow_save {
+        return Err(CliError::Usage(
+            "apply --ai-tool --commit requires 'save' permission (--allow)".to_owned(),
+        ));
     }
 
     let mut session = SpatialDiffSession::new();
@@ -1602,4 +1669,416 @@ pub(crate) fn current_utc_ns() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+pub(crate) fn canonicalize_workspace_root(root: &Path) -> Result<PathBuf, CliError> {
+    if root.as_os_str().is_empty() {
+        return Err(CliError::Usage(
+            "--root directory must not be empty".to_owned(),
+        ));
+    }
+    let canon = std::fs::canonicalize(root).map_err(|err| {
+        CliError::Usage(format!(
+            "cannot access --root directory '{}': {err}",
+            root.display()
+        ))
+    })?;
+    if !canon.is_dir() {
+        return Err(CliError::Usage(format!(
+            "--root '{}' is not a directory",
+            root.display()
+        )));
+    }
+    Ok(canon)
+}
+
+pub(crate) fn resolve_scoped_path(canon_root: &Path, raw: &Path) -> Result<PathBuf, CliError> {
+    if raw.as_os_str().is_empty() {
+        return Err(CliError::Usage("file path must not be empty".to_owned()));
+    }
+    let escape_err = || {
+        CliError::Usage(format!(
+            "path '{}' escapes --root '{}'",
+            raw.display(),
+            canon_root.display()
+        ))
+    };
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        canon_root.join(raw)
+    };
+
+    if let Ok(canon) = std::fs::canonicalize(&candidate) {
+        if !canon.starts_with(canon_root) {
+            return Err(escape_err());
+        }
+        return Ok(canon);
+    }
+
+    let mut existing = candidate.as_path();
+    let mut tail: Vec<Component<'_>> = Vec::new();
+    loop {
+        if existing.exists() || std::fs::symlink_metadata(existing).is_ok() {
+            break;
+        }
+        let Some(comp) = existing.components().next_back() else {
+            return Err(escape_err());
+        };
+        if matches!(comp, Component::RootDir | Component::Prefix(_)) {
+            return Err(escape_err());
+        }
+        tail.push(comp);
+        let Some(parent) = existing.parent() else {
+            return Err(escape_err());
+        };
+        existing = parent;
+    }
+
+    let mut resolved = std::fs::canonicalize(existing).map_err(|err| {
+        CliError::Usage(format!(
+            "cannot resolve path '{}' under --root '{}': {err}",
+            raw.display(),
+            canon_root.display()
+        ))
+    })?;
+    if !resolved.starts_with(canon_root) {
+        return Err(escape_err());
+    }
+
+    for comp in tail.into_iter().rev() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !resolved.pop() || !resolved.starts_with(canon_root) {
+                    return Err(escape_err());
+                }
+            }
+            Component::Normal(seg) => resolved.push(seg),
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(escape_err());
+            }
+        }
+    }
+
+    if !resolved.starts_with(canon_root) {
+        return Err(escape_err());
+    }
+    Ok(resolved)
+}
+
+pub(crate) fn resolve_pack_spec_scoped(
+    spec: &str,
+    builtin_ids: &[&str],
+    scope_root: Option<&Path>,
+) -> Result<String, CliError> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::Usage(
+            "pack identifier or path must not be empty".to_owned(),
+        ));
+    }
+    if builtin_ids.contains(&trimmed) {
+        return Ok(trimmed.to_owned());
+    }
+    let Some(root) = scope_root else {
+        return Ok(trimmed.to_owned());
+    };
+    let looks_like_path = trimmed.ends_with(".json")
+        || trimmed.starts_with('.')
+        || trimmed.starts_with('/')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || root.join(trimmed).exists();
+    if looks_like_path {
+        let resolved = resolve_scoped_path(root, Path::new(trimmed))?;
+        return Ok(resolved.to_string_lossy().into_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn load_rate_book_scoped(spec: &str, scope_root: Option<&Path>) -> Result<RateBook, CliError> {
+    let resolved = resolve_pack_spec_scoped(spec, RateBook::builtin_pack_ids(), scope_root)?;
+    load_rate_book(&resolved)
+}
+
+fn load_engine_for_cli(
+    project_path: Option<&Path>,
+    workspace_root: Option<&Path>,
+    scope_root: Option<&Path>,
+) -> Result<BimSessionEngine, CliError> {
+    match project_path {
+        Some(path) => {
+            let project = ProjectFile::load(path)?;
+            let bus = project.to_command_bus()?;
+            let verification = pipeline_from_project(&project, bus.graph().revision())?;
+            let rate_book = load_rate_book_scoped(&project.rate_pack, scope_root)?;
+            let mut world = BimWorld::blank(&project.name);
+            world.bus = bus;
+            world.verification = verification;
+            world.rate_book = rate_book;
+            world.region = project.region;
+            world.workspace_root = workspace_root.map(Path::to_path_buf);
+            Ok(BimSessionEngine::from_world(world))
+        }
+        None => {
+            let engine = BimSessionEngine::new_seeded_demo();
+            if let Some(root) = workspace_root {
+                engine.set_workspace_root(root);
+            }
+            Ok(engine)
+        }
+    }
+}
+
+enum RenderedPayload {
+    Svg(String),
+    Png(Vec<u8>),
+}
+
+fn write_rendered_output(
+    label: &str,
+    format: RenderFormat,
+    out_path: Option<&Path>,
+    payload: RenderedPayload,
+) -> Result<CommandOutput, CliError> {
+    match (format, payload, out_path) {
+        (RenderFormat::Svg, RenderedPayload::Svg(svg), None) => Ok(CommandOutput {
+            exit_code: ExitCode::Success.as_u8(),
+            stdout: svg,
+        }),
+        (RenderFormat::Svg, RenderedPayload::Svg(svg), Some(target)) => {
+            ensure_parent_dir(target)?;
+            std::fs::write(target, svg.as_bytes())?;
+            Ok(CommandOutput {
+                exit_code: ExitCode::Success.as_u8(),
+                stdout: format!(
+                    "Rendered {label} SVG ({} bytes) to {}\n",
+                    svg.len(),
+                    target.display()
+                ),
+            })
+        }
+        (RenderFormat::Png, RenderedPayload::Png(bytes), Some(target)) => {
+            ensure_parent_dir(target)?;
+            std::fs::write(target, &bytes)?;
+            Ok(CommandOutput {
+                exit_code: ExitCode::Success.as_u8(),
+                stdout: format!(
+                    "Rendered {label} PNG ({} bytes) to {}\n",
+                    bytes.len(),
+                    target.display()
+                ),
+            })
+        }
+        (RenderFormat::Png, _, None) => Err(CliError::Usage(format!(
+            "{label} --format png requires --out <FILE>"
+        ))),
+        _ => Err(CliError::Usage(format!(
+            "mismatched render format and payload for {label}"
+        ))),
+    }
+}
+
+/// Renders a headless 2D floor-plan SVG or PNG from an `.aecr` project or demo model.
+pub fn cmd_plan_render(
+    project_path: Option<&Path>,
+    format: RenderFormat,
+    out_path: Option<&Path>,
+    options: &PlanRenderOptions,
+) -> Result<CommandOutput, CliError> {
+    cmd_plan_render_scoped(project_path, format, out_path, options, None)
+}
+
+pub(crate) fn cmd_plan_render_scoped(
+    project_path: Option<&Path>,
+    format: RenderFormat,
+    out_path: Option<&Path>,
+    options: &PlanRenderOptions,
+    scope_root: Option<&Path>,
+) -> Result<CommandOutput, CliError> {
+    let engine = load_engine_for_cli(project_path, scope_root, scope_root)?;
+    let rendered = engine.read_world(|w| match format {
+        RenderFormat::Svg => render_plan_svg(w.bus.graph(), options).map(RenderedPayload::Svg),
+        RenderFormat::Png => render_plan_png(w.bus.graph(), options).map(RenderedPayload::Png),
+    })?;
+    write_rendered_output("plan-render", format, out_path, rendered)
+}
+
+/// Renders a headless 3D isometric still preview SVG or PNG from an `.aecr` project or demo model.
+pub fn cmd_still_render(
+    project_path: Option<&Path>,
+    format: RenderFormat,
+    out_path: Option<&Path>,
+    options: &StillRenderOptions,
+) -> Result<CommandOutput, CliError> {
+    cmd_still_render_scoped(project_path, format, out_path, options, None)
+}
+
+pub(crate) fn cmd_still_render_scoped(
+    project_path: Option<&Path>,
+    format: RenderFormat,
+    out_path: Option<&Path>,
+    options: &StillRenderOptions,
+    scope_root: Option<&Path>,
+) -> Result<CommandOutput, CliError> {
+    let engine = load_engine_for_cli(project_path, scope_root, scope_root)?;
+    let rendered = engine.read_world(|w| match format {
+        RenderFormat::Svg => render_still_svg(w.bus.graph(), options).map(RenderedPayload::Svg),
+        RenderFormat::Png => render_still_png(w.bus.graph(), options).map(RenderedPayload::Png),
+    })?;
+    write_rendered_output("still-render", format, out_path, rendered)
+}
+
+/// Runs all 5 deterministic BIM review auditors on an `.aecr` project or demo model.
+pub fn cmd_audit(project_path: Option<&Path>, json: bool) -> Result<CommandOutput, CliError> {
+    cmd_audit_scoped(project_path, json, None)
+}
+
+pub(crate) fn cmd_audit_scoped(
+    project_path: Option<&Path>,
+    json: bool,
+    scope_root: Option<&Path>,
+) -> Result<CommandOutput, CliError> {
+    let engine = load_engine_for_cli(project_path, scope_root, scope_root)?;
+    let report = run_full_model_audit(&engine);
+
+    let finding_groups = [
+        &report.verification.findings,
+        &report.clashes.findings,
+        &report.code_compliance.findings,
+        &report.drawing.findings,
+        &report.hygiene.findings,
+    ];
+    let has_blocking = finding_groups
+        .into_iter()
+        .flatten()
+        .any(|f| matches!(f.severity, AuditSeverity::Error | AuditSeverity::Critical));
+
+    let exit_code = if has_blocking {
+        ExitCode::CheckFailed.as_u8()
+    } else {
+        ExitCode::Success.as_u8()
+    };
+
+    let stdout = if json {
+        json_pretty_line(&report)?
+    } else {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "Model Audit Summary (rev {}, {} finding(s))",
+            report.revision, report.total_findings
+        );
+        let _ = writeln!(
+            out,
+            "  verification: {} check(s), {} failed, {} finding(s)",
+            report.verification.total_checks,
+            report.verification.failed_checks,
+            report.verification.findings.len()
+        );
+        let _ = writeln!(
+            out,
+            "  clashes: {} total, {} open, {} finding(s)",
+            report.clashes.total_clashes,
+            report.clashes.open_clashes,
+            report.clashes.findings.len()
+        );
+        let _ = writeln!(
+            out,
+            "  code_compliance: evaluated={}, {} violation(s), {} finding(s)",
+            report.code_compliance.evaluated,
+            report.code_compliance.violation_count,
+            report.code_compliance.findings.len()
+        );
+        let _ = writeln!(
+            out,
+            "  drawing: {} level(s), {} grid(s), {} drawable(s), {} finding(s)",
+            report.drawing.level_count,
+            report.drawing.grid_count,
+            report.drawing.drawable_count,
+            report.drawing.findings.len()
+        );
+        let _ = writeln!(
+            out,
+            "  hygiene: {} node(s) inspected, {} finding(s)",
+            report.hygiene.inspected_nodes,
+            report.hygiene.findings.len()
+        );
+        for finding in finding_groups.into_iter().flatten() {
+            let _ = writeln!(
+                out,
+                "  [{:?}] ({}/{}) {}",
+                finding.severity, finding.category, finding.code, finding.message
+            );
+        }
+        out
+    };
+
+    Ok(CommandOutput { exit_code, stdout })
+}
+
+/// Runs a security-hardened loopback HTTP AXP/MCP server until Ctrl+C.
+pub fn cmd_serve(
+    project_path: Option<&Path>,
+    workspace_root: Option<&Path>,
+    bind_addr: &str,
+    axp: bool,
+    mcp: bool,
+) -> Result<CommandOutput, CliError> {
+    if !is_loopback_host(bind_addr) {
+        return Err(CliError::Usage(format!(
+            "refusing non-loopback --bind address '{bind_addr}' (expected 127.0.0.1, localhost, or [::1])"
+        )));
+    }
+
+    let resolved_root = match workspace_root {
+        Some(root) => root.to_path_buf(),
+        None => match project_path
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            Some(parent) => parent.to_path_buf(),
+            None => std::env::current_dir()?,
+        },
+    };
+
+    let engine = Arc::new(load_engine_for_cli(
+        project_path,
+        Some(&resolved_root),
+        workspace_root,
+    )?);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let proto = match (axp, mcp) {
+        (true, false) => "AXP",
+        (false, true) => "MCP",
+        _ => "AXP+MCP",
+    };
+
+    rt.block_on(serve_loopback_until_shutdown(
+        engine,
+        &resolved_root,
+        bind_addr,
+        |info| {
+            use std::io::Write as _;
+            let mut stdout = std::io::stdout().lock();
+            let _ = writeln!(
+                stdout,
+                "Serving {proto} on http://{}\nBearer token: {}",
+                info.addr, info.token
+            );
+            let _ = stdout.flush();
+        },
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+        },
+    ))?;
+
+    Ok(CommandOutput {
+        exit_code: ExitCode::Success.as_u8(),
+        stdout: String::new(),
+    })
 }

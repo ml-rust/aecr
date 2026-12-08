@@ -76,4 +76,8 @@ pub enum CliError {
     /// Multi-discipline linked-model coordination, clash detection, or BCF 3.0 error.
     #[error("coordination error: {0}")]
     Coordination(#[from] aecr::coordination::CoordinationError),
+
+    /// Headless AXP host, rendering, audit, or loopback server error.
+    #[error("AXP error: {0}")]
+    Axp(#[from] aecr_axp::AecrAxpError),
 }

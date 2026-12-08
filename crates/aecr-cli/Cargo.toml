@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 aecr = { path = "../..", version = "=0.17.0", default-features = false }
 aecr-ai = { workspace = true }
+aecr-axp = { workspace = true }
 aecr-codes = { workspace = true }
 aecr-cost = { workspace = true }
 aecr-draw = { workspace = true }
@@ -22,6 +23,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sonic-rs = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

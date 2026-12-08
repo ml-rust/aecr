@@ -1,12 +1,14 @@
 //! Headless CLI entrypoint for `aecr`.
 
+#![forbid(unsafe_code)]
+
 use std::io::Write as _;
 
 use aecr_cli::cli;
 use aecr_cli::commands::ExitCode;
 
 fn main() -> std::process::ExitCode {
-    let result = cli::parse_args(std::env::args().skip(1)).and_then(cli::run_command);
+    let result = cli::parse_invocation(std::env::args().skip(1)).and_then(cli::run_invocation);
 
     match result {
         Ok(output) => {
