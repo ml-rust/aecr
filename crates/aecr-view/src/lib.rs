@@ -17,13 +17,19 @@ pub use lighting::{
     evaluate_architectural_shading, evaluate_architectural_shading_with_passes,
     evaluate_pcf3x3_shadow, evaluate_ssao_factor,
 };
-pub use picking::{PickHit, SceneBvh, SceneTriangle};
+pub use picking::{
+    Blas, LocalTriangle, MeshProto, MeshProtoId, PickHit, SceneBvh, SceneTriangle, Tlas,
+    TlasInstance, TwoLevelBvh,
+};
 #[cfg(feature = "wgpu")]
 pub use renderer::{
     FrameUniforms, RenderMode, RenderTarget, RendererConfig, ViewSurface, WgpuScenePipeline,
     create_depth_texture,
 };
-pub use scene::{OverlayState, SceneBuilder, SceneBuilderWithMesh, SceneMesh};
+pub use scene::{
+    INSTANCE_FLAG_HIDDEN, OverlayState, SceneBuilder, SceneBuilderWithMesh, SceneMesh,
+    VisibilityMode, is_hidden_flag,
+};
 pub use section::{
     FACE_MAX_X, FACE_MAX_Y, FACE_MAX_Z, FACE_MIN_X, FACE_MIN_Y, FACE_MIN_Z, SectionBox,
 };

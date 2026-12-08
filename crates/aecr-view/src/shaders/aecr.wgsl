@@ -52,8 +52,18 @@ fn vs_main(@builtin(vertex_index) vidx: u32) -> VertexOut {
     );
 
     let inst_idx = u32(vertex_instance[vert_idx]);
+    let raw_state = bitcast<u32>(instance_states[inst_idx]);
+    let state = raw_state & 0x7FFFFFFFu;
+    if ((raw_state & 0x80000000u) != 0u) {
+        var hidden_out: VertexOut;
+        hidden_out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        hidden_out.world_pos = vec3<f32>(0.0, 0.0, 0.0);
+        hidden_out.world_nrm = vec3<f32>(0.0, 0.0, 1.0);
+        hidden_out.bary = vec3<f32>(1.0, 0.0, 0.0);
+        hidden_out.state = state;
+        return hidden_out;
+    }
     let model_mat = instance_transforms[inst_idx];
-    let state = u32(instance_states[inst_idx]);
 
     let world_pos4 = model_mat * vec4<f32>(local_pos, 1.0);
     let clip_pos = frame.view_proj * world_pos4;

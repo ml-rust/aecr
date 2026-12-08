@@ -323,11 +323,10 @@ impl OrbitCamera {
         let r = self.right();
         let u = self.up();
         let f = self.forward();
-        let eye = self.eye();
         let eye_s = [
-            eye[0] - origin_shift_m[0],
-            eye[1] - origin_shift_m[1],
-            eye[2] - origin_shift_m[2],
+            (self.target[0] - origin_shift_m[0]) - f[0] * self.distance,
+            (self.target[1] - origin_shift_m[1]) - f[1] * self.distance,
+            (self.target[2] - origin_shift_m[2]) - f[2] * self.distance,
         ];
         [
             [r[0], u[0], -f[0], 0.0],
@@ -381,9 +380,28 @@ impl OrbitCamera {
         aspect: f64,
         origin_shift_m: [f64; 3],
     ) -> Result<[[f32; 4]; 4], ViewError> {
-        check_finite3(origin_shift_m, "origin_shift_m")?;
+        self.view_proj_shifted_f32(aspect, origin_shift_m, "origin_shift_m")
+    }
+
+    /// Returns a Relative-To-Tile-Origin (`RTE`) `proj * view_shifted` matrix in `f32` after
+    /// subtracting `tile_origin_m` in `f64` to preserve sub-millimeter precision at geodetic coordinates.
+    pub fn view_proj_rte(
+        &self,
+        aspect: f64,
+        tile_origin_m: [f64; 3],
+    ) -> Result<[[f32; 4]; 4], ViewError> {
+        self.view_proj_shifted_f32(aspect, tile_origin_m, "tile_origin_m")
+    }
+
+    fn view_proj_shifted_f32(
+        &self,
+        aspect: f64,
+        shift_m: [f64; 3],
+        label: &str,
+    ) -> Result<[[f32; 4]; 4], ViewError> {
+        check_finite3(shift_m, label)?;
         let proj = self.proj_matrix_f64(aspect)?;
-        let view = self.view_matrix_shifted_f64(origin_shift_m);
+        let view = self.view_matrix_shifted_f64(shift_m);
         let vp = mul_mat4(proj, view);
         Ok([
             vp[0].map(|v| v as f32),
@@ -391,6 +409,30 @@ impl OrbitCamera {
             vp[2].map(|v| v as f32),
             vp[3].map(|v| v as f32),
         ])
+    }
+
+    /// Extracts the 6 normalized inward-facing Gribb-Hartmann frustum planes `[nx, ny, nz, d]`
+    /// in world `f64` meters for WebGPU `[0, 1]` clip depth (`[Left, Right, Bottom, Top, Near, Far]`).
+    ///
+    /// Points inside the frustum satisfy `nx * x + ny * y + nz * z + d >= 0.0` for all 6 planes.
+    pub fn frustum_planes_f64(&self, aspect: f64) -> Result<[[f64; 4]; 6], ViewError> {
+        let vp = self.view_proj_f64(aspect)?;
+        let row = |r: usize| [vp[0][r], vp[1][r], vp[2][r], vp[3][r]];
+        let r0 = row(0);
+        let r1 = row(1);
+        let r2 = row(2);
+        let r3 = row(3);
+
+        let raw = [
+            [r3[0] + r0[0], r3[1] + r0[1], r3[2] + r0[2], r3[3] + r0[3]],
+            [r3[0] - r0[0], r3[1] - r0[1], r3[2] - r0[2], r3[3] - r0[3]],
+            [r3[0] + r1[0], r3[1] + r1[1], r3[2] + r1[2], r3[3] + r1[3]],
+            [r3[0] - r1[0], r3[1] - r1[1], r3[2] - r1[2], r3[3] - r1[3]],
+            [r2[0], r2[1], r2[2], r2[3]],
+            [r3[0] - r2[0], r3[1] - r2[1], r3[2] - r2[2], r3[3] - r2[3]],
+        ];
+
+        Ok(raw.map(normalize_plane4))
     }
 
     /// Casts a world-space [`Ray3`] through pixel `(screen_x, screen_y)` in a `viewport_w x viewport_h` viewport.
@@ -552,6 +594,16 @@ fn normalize3(v: [f64; 3], label: &str) -> Result<[f64; 3], ViewError> {
     Ok([v[0] / len, v[1] / len, v[2] / len])
 }
 
+#[inline]
+fn normalize_plane4(p: [f64; 4]) -> [f64; 4] {
+    let n_len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+    if n_len.is_finite() && n_len > 1e-18 {
+        [p[0] / n_len, p[1] / n_len, p[2] / n_len, p[3] / n_len]
+    } else {
+        p
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_4};
@@ -560,13 +612,33 @@ mod tests {
 
     use super::{OrbitCamera, ProjectionMode};
     use crate::error::ViewError;
-    use crate::math::dot3;
+    use crate::math::{dot3, invert_mat4_f64};
 
     fn project_ndc(vp: [[f64; 4]; 4], p: [f64; 3]) -> [f64; 3] {
         let x = vp[0][0] * p[0] + vp[1][0] * p[1] + vp[2][0] * p[2] + vp[3][0];
         let y = vp[0][1] * p[0] + vp[1][1] * p[1] + vp[2][1] * p[2] + vp[3][1];
         let z = vp[0][2] * p[0] + vp[1][2] * p[1] + vp[2][2] * p[2] + vp[3][2];
         let w = vp[0][3] * p[0] + vp[1][3] * p[1] + vp[2][3] * p[2] + vp[3][3];
+        [x / w, y / w, z / w]
+    }
+
+    fn project_ndc_f32(vp: [[f32; 4]; 4], p: [f32; 3]) -> [f64; 3] {
+        let x = vp[0][0] * p[0] + vp[1][0] * p[1] + vp[2][0] * p[2] + vp[3][0];
+        let y = vp[0][1] * p[0] + vp[1][1] * p[1] + vp[2][1] * p[2] + vp[3][1];
+        let z = vp[0][2] * p[0] + vp[1][2] * p[1] + vp[2][2] * p[2] + vp[3][2];
+        let w = vp[0][3] * p[0] + vp[1][3] * p[1] + vp[2][3] * p[2] + vp[3][3];
+        [f64::from(x / w), f64::from(y / w), f64::from(z / w)]
+    }
+
+    fn unproject_ndc_f64(inv_vp: [[f64; 4]; 4], ndc: [f64; 3]) -> [f64; 3] {
+        let x =
+            inv_vp[0][0] * ndc[0] + inv_vp[1][0] * ndc[1] + inv_vp[2][0] * ndc[2] + inv_vp[3][0];
+        let y =
+            inv_vp[0][1] * ndc[0] + inv_vp[1][1] * ndc[1] + inv_vp[2][1] * ndc[2] + inv_vp[3][1];
+        let z =
+            inv_vp[0][2] * ndc[0] + inv_vp[1][2] * ndc[1] + inv_vp[2][2] * ndc[2] + inv_vp[3][2];
+        let w =
+            inv_vp[0][3] * ndc[0] + inv_vp[1][3] * ndc[1] + inv_vp[2][3] * ndc[2] + inv_vp[3][3];
         [x / w, y / w, z / w]
     }
 
@@ -728,6 +800,119 @@ mod tests {
             sec.projection,
             ProjectionMode::Orthographic { half_height: 3.0 }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn view_proj_rte_maintains_sub_decimillimeter_precision_at_5000km() -> Result<(), ViewError> {
+        let tile_origin = [5_000_000.0_f64, 5_000_000.0, 100.0];
+        let target = [
+            tile_origin[0] + 12.37,
+            tile_origin[1] + 8.64,
+            tile_origin[2] + 4.15,
+        ];
+        let p_world = [
+            tile_origin[0] + 14.125,
+            tile_origin[1] + 9.875,
+            tile_origin[2] + 5.625,
+        ];
+        let p_rel = [
+            (p_world[0] - tile_origin[0]) as f32,
+            (p_world[1] - tile_origin[1]) as f32,
+            (p_world[2] - tile_origin[2]) as f32,
+        ];
+        let aspect = 16.0 / 9.0;
+
+        let persp = OrbitCamera::new(
+            target,
+            0.45,
+            0.35,
+            10.0,
+            ProjectionMode::Perspective {
+                fov_y_rad: FRAC_PI_3,
+            },
+        )?
+        .with_clip_planes(1.0, 200.0)?;
+        let vp_ref = persp.view_proj_f64(aspect)?;
+        let inv_vp_ref = invert_mat4_f64(vp_ref)
+            .ok_or_else(|| ViewError::InvalidCamera("singular view_proj_f64".to_owned()))?;
+        let vp_rte = persp.view_proj_rte(aspect, tile_origin)?;
+        let ndc_rte = project_ndc_f32(vp_rte, p_rel);
+        let p_unproj = unproject_ndc_f64(inv_vp_ref, ndc_rte);
+        let err_m = ((p_unproj[0] - p_world[0]).powi(2)
+            + (p_unproj[1] - p_world[1]).powi(2)
+            + (p_unproj[2] - p_world[2]).powi(2))
+        .sqrt();
+        assert!(
+            err_m < 1e-4,
+            "perspective RTE error at 5,000 km was {err_m:.6} m (limit 1e-4 m)"
+        );
+
+        let ortho = OrbitCamera::new(
+            target,
+            -0.3,
+            0.5,
+            20.0,
+            ProjectionMode::Orthographic { half_height: 15.0 },
+        )?
+        .with_clip_planes(0.5, 200.0)?;
+        let vp_ortho_ref = ortho.view_proj_f64(aspect)?;
+        let inv_ortho_ref = invert_mat4_f64(vp_ortho_ref)
+            .ok_or_else(|| ViewError::InvalidCamera("singular ortho view_proj_f64".to_owned()))?;
+        let vp_ortho_rte = ortho.view_proj_rte(aspect, tile_origin)?;
+        let ndc_ortho_rte = project_ndc_f32(vp_ortho_rte, p_rel);
+        let p_ortho_unproj = unproject_ndc_f64(inv_ortho_ref, ndc_ortho_rte);
+        let err_ortho_m = ((p_ortho_unproj[0] - p_world[0]).powi(2)
+            + (p_ortho_unproj[1] - p_world[1]).powi(2)
+            + (p_ortho_unproj[2] - p_world[2]).powi(2))
+        .sqrt();
+        assert!(
+            err_ortho_m < 1e-4,
+            "orthographic RTE error at 5,000 km was {err_ortho_m:.6} m (limit 1e-4 m)"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn frustum_planes_f64_classify_inside_and_behind_points() -> Result<(), ViewError> {
+        let cam = OrbitCamera::new(
+            [10.0, 20.0, 5.0],
+            0.25,
+            0.3,
+            15.0,
+            ProjectionMode::Perspective {
+                fov_y_rad: FRAC_PI_4,
+            },
+        )?
+        .with_clip_planes(1.0, 100.0)?;
+        let planes = cam.frustum_planes_f64(16.0 / 9.0)?;
+        let signed_dist =
+            |p: [f64; 4], pt: [f64; 3]| p[0] * pt[0] + p[1] * pt[1] + p[2] * pt[2] + p[3];
+
+        // Target is strictly inside all 6 frustum planes.
+        for plane in &planes {
+            let norm = (plane[0] * plane[0] + plane[1] * plane[1] + plane[2] * plane[2]).sqrt();
+            assert!((norm - 1.0).abs() < 1e-12);
+            assert!(signed_dist(*plane, cam.target) > 0.0);
+        }
+
+        // Point behind the camera fails the near plane (index 4).
+        let eye = cam.eye();
+        let fwd = cam.forward();
+        let behind = [
+            eye[0] - fwd[0] * 5.0,
+            eye[1] - fwd[1] * 5.0,
+            eye[2] - fwd[2] * 5.0,
+        ];
+        assert!(signed_dist(planes[4], behind) < 0.0);
+
+        // Point beyond far plane fails the far plane (index 5).
+        let beyond = [
+            eye[0] + fwd[0] * 120.0,
+            eye[1] + fwd[1] * 120.0,
+            eye[2] + fwd[2] * 120.0,
+        ];
+        assert!(signed_dist(planes[5], beyond) < 0.0);
         Ok(())
     }
 }

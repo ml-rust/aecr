@@ -175,14 +175,26 @@ impl SectionBox {
 
     /// Clips `ray` over `[t_min, t_max]` against all active planes, returning surviving `[t_lo, t_hi]`.
     pub fn clip_ray(&self, ray: &Ray3, t_min: f64, t_max: f64) -> Option<(f64, f64)> {
-        if !t_min.is_finite() && !t_max.is_finite() {
+        self.clip_ray_raw(ray.origin, ray.direction, t_min, t_max)
+    }
+
+    pub(crate) fn clip_ray_raw(
+        &self,
+        origin: [f64; 3],
+        dir: [f64; 3],
+        t_min: f64,
+        t_max: f64,
+    ) -> Option<(f64, f64)> {
+        if (!t_min.is_finite() && !t_max.is_finite()) || t_min > t_max {
             return None;
         }
+        let dir_len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+        if !dir_len.is_finite() || dir_len == 0.0 {
+            return None;
+        }
+        let dir_eps = 1e-15 * dir_len;
         let mut lo = t_min;
         let mut hi = t_max;
-        if lo > hi {
-            return None;
-        }
 
         for axis in 0..3 {
             let has_min = self.active[2 * axis];
@@ -191,9 +203,9 @@ impl SectionBox {
                 continue;
             }
 
-            let o = ray.origin[axis];
-            let d = ray.direction[axis];
-            if d.abs() <= 1e-15 {
+            let o = origin[axis];
+            let d = dir[axis];
+            if d.abs() <= dir_eps {
                 if has_min && o < self.min[axis] {
                     return None;
                 }

@@ -19,7 +19,7 @@ use numr::tensor::Tensor;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ViewError;
-use crate::math::{cross3, dot3, is_finite3, mul_mat4, sub3};
+use crate::math::{cross3, dot3, is_finite3, mul_mat4, sub3, transform_point3_f64};
 use crate::picking::{SceneBvh, SceneTriangle};
 
 const DEFAULT_CHORD_TOL_M: f64 = 0.01;
@@ -35,6 +35,65 @@ const IDENTITY_FLAT_F32: [f32; 16] = [
     0.0, 0.0, 1.0, 0.0, //
     0.0, 0.0, 0.0, 1.0,
 ];
+
+/// Bit 31 flag packed into [`SceneMesh::instance_states`] so hidden instances skip rasterization.
+pub const INSTANCE_FLAG_HIDDEN: u32 = 1 << 31;
+
+/// O(1) per-instance visibility filter applied during scene extraction, picking, and culling.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VisibilityMode {
+    /// All instances are visible.
+    #[default]
+    All,
+    /// Only instances whose [`NodeId`] appears in the allow-list are visible (O(1) isolate).
+    AllowList(HashSet<NodeId>),
+    /// All instances except those whose [`NodeId`] appears in the deny-list are visible.
+    DenyList(HashSet<NodeId>),
+}
+
+impl VisibilityMode {
+    /// Returns `true` when `id` is visible under this filter in O(1) expected time.
+    #[inline]
+    pub fn is_visible(&self, id: NodeId) -> bool {
+        match self {
+            Self::All => true,
+            Self::AllowList(allowed) => allowed.contains(&id),
+            Self::DenyList(denied) => !denied.contains(&id),
+        }
+    }
+
+    /// Returns `true` when `id` is hidden under this filter in O(1) expected time.
+    #[inline]
+    pub fn is_hidden(&self, id: NodeId) -> bool {
+        !self.is_visible(id)
+    }
+
+    /// Returns [`INSTANCE_FLAG_HIDDEN`] when `id` is hidden, or `0` when visible.
+    #[inline]
+    pub fn hidden_flag(&self, id: NodeId) -> u32 {
+        if self.is_visible(id) {
+            0
+        } else {
+            INSTANCE_FLAG_HIDDEN
+        }
+    }
+}
+
+/// Returns `true` when `packed_state` (from [`SceneMesh::instance_states`]) carries [`INSTANCE_FLAG_HIDDEN`].
+#[inline]
+pub const fn is_hidden_flag(packed_state: i32) -> bool {
+    ((packed_state as u32) & INSTANCE_FLAG_HIDDEN) != 0
+}
+
+#[inline]
+fn pack_instance_state(
+    overlay: OverlayState,
+    node_id: NodeId,
+    visibility: Option<&VisibilityMode>,
+) -> i32 {
+    let flag = visibility.map_or(0, |mode| mode.hidden_flag(node_id));
+    ((overlay as u32) | flag) as i32
+}
 
 /// Visual overlay state assigned per element instance in [`SceneMesh`].
 ///
@@ -109,7 +168,7 @@ pub struct SceneMesh<R: Runtime> {
     pub vertex_instance: Tensor<R>,
     /// Column-major 4x4 model-to-shifted-world matrices `[K, 4, 4]` (`DType::F32`).
     pub instance_transforms: Tensor<R>,
-    /// Per-instance [`OverlayState`] discriminants `[K]` (`DType::I32`).
+    /// Per-instance [`OverlayState`] discriminants `[K]` (`DType::I32`), with bit 31 ([`INSTANCE_FLAG_HIDDEN`]) set when hidden.
     pub instance_states: Tensor<R>,
     /// PIG node or IFC element identifier per instance (`K`).
     pub instance_nodes: Vec<NodeId>,
@@ -154,6 +213,7 @@ pub struct SceneBuilder<'a> {
     diff_session: Option<&'a SpatialDiffSession>,
     verification: Option<&'a VerificationPipeline>,
     selected: Option<&'a BTreeSet<NodeId>>,
+    visibility: Option<&'a VisibilityMode>,
     ifcr_node_map: Option<&'a BTreeMap<u64, NodeId>>,
     origin_shift_m: [f64; 3],
     chord_tol_m: f64,
@@ -168,6 +228,7 @@ impl<'a> SceneBuilder<'a> {
             diff_session: None,
             verification: None,
             selected: None,
+            visibility: None,
             ifcr_node_map: None,
             origin_shift_m: [0.0; 3],
             chord_tol_m: DEFAULT_CHORD_TOL_M,
@@ -192,6 +253,13 @@ impl<'a> SceneBuilder<'a> {
     #[must_use]
     pub const fn with_selected(mut self, selected: &'a BTreeSet<NodeId>) -> Self {
         self.selected = Some(selected);
+        self
+    }
+
+    /// Attaches an O(1) [`VisibilityMode`] filter setting [`INSTANCE_FLAG_HIDDEN`] on hidden instances.
+    #[must_use]
+    pub const fn with_visibility(mut self, mode: &'a VisibilityMode) -> Self {
+        self.visibility = Some(mode);
         self
     }
 
@@ -442,6 +510,7 @@ fn build_internal<R: Runtime<DType = DType>>(
                 builder.ifcr_node_map,
                 &overlays,
                 builder.selected,
+                builder.visibility,
                 device,
             )?;
             return Ok((mesh, None));
@@ -652,7 +721,8 @@ fn append_pig_solids(
         host.instance_nodes.push(node_id);
 
         let state = overlays.classify(node_id, selected);
-        host.instance_states.push(state as u32 as i32);
+        host.instance_states
+            .push(pack_instance_state(state, node_id, builder.visibility));
 
         if has_placement {
             let shifted_mat = shift_mat4_f64(world_mat, origin_shift_m);
@@ -759,6 +829,7 @@ fn build_zero_copy_ifcr_scene<R: Runtime<DType = DType>>(
     node_map: Option<&BTreeMap<u64, NodeId>>,
     overlays: &OverlaySets,
     selected: Option<&BTreeSet<NodeId>>,
+    visibility: Option<&VisibilityMode>,
     device: &R::Device,
 ) -> Result<SceneMesh<R>, ViewError> {
     let k = mb.element_count();
@@ -772,7 +843,7 @@ fn build_zero_copy_ifcr_scene<R: Runtime<DType = DType>>(
             .unwrap_or(NodeId(elem_id));
         let state = overlays.classify(node_id, selected);
         instance_nodes.push(node_id);
-        instance_states.push(state as u32 as i32);
+        instance_states.push(pack_instance_state(state, node_id, visibility));
         instance_transforms.extend_from_slice(&IDENTITY_FLAT_F32);
     }
 
@@ -835,7 +906,8 @@ fn append_ifcr_mesh<R: Runtime<DType = DType>>(
         elem_nodes.push(node_id);
         host.instance_nodes.push(node_id);
         let state = overlays.classify(node_id, selected);
-        host.instance_states.push(state as u32 as i32);
+        host.instance_states
+            .push(pack_instance_state(state, node_id, builder.visibility));
         host.instance_transforms
             .extend_from_slice(&IDENTITY_FLAT_F32);
     }
@@ -1013,18 +1085,9 @@ fn flatten_mat4_f32(m: Mat4) -> [f32; 16] {
     ]
 }
 
-#[inline]
-fn transform_point3_f64(m: Mat4, p: [f64; 3]) -> [f64; 3] {
-    [
-        m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
-        m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1],
-        m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2],
-    ]
-}
-
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
 
     use aecr_ai::SpatialDiffSession;
     use aecr_pig::{
@@ -1036,7 +1099,7 @@ mod tests {
     use numr::dtype::DType;
     use numr::runtime::cpu::{CpuDevice, CpuRuntime};
 
-    use super::{OverlayState, SceneBuilder};
+    use super::{INSTANCE_FLAG_HIDDEN, OverlayState, SceneBuilder, VisibilityMode, is_hidden_flag};
     use crate::error::ViewError;
     use crate::section::SectionBox;
 
@@ -1237,6 +1300,94 @@ mod tests {
         assert_eq!(ifcr_only.instance_nodes, vec![NodeId(77)]);
         assert!(ifcr_only.positions.shares_storage_with(&mb.positions));
         assert!(SectionBox::from_aabb(scene.world_bounds).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn visibility_mode_allow_deny_and_scene_builder_hidden_flag() -> Result<(), ViewError> {
+        let mut bus = CommandBus::new();
+        for id in 1_u64..=3 {
+            let x0 = (id - 1) as f64 * 2.0;
+            let _ = bus.apply(
+                ActorId::new("eng"),
+                id,
+                Command::UpsertNode {
+                    node: box_node(id, [x0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+                },
+            )?;
+        }
+        let snapshot = bus.snapshot();
+        let mut cache = CadrGeometryCache::new();
+        let _ = cache.eval_dirty(bus.graph())?;
+
+        let mut selected = BTreeSet::new();
+        selected.insert(NodeId(1));
+
+        let allow = VisibilityMode::AllowList(HashSet::from([NodeId(2)]));
+        assert!(!allow.is_visible(NodeId(1)));
+        assert!(allow.is_visible(NodeId(2)));
+        assert!(!allow.is_visible(NodeId(3)));
+        assert_eq!(allow.hidden_flag(NodeId(1)), INSTANCE_FLAG_HIDDEN);
+        assert_eq!(allow.hidden_flag(NodeId(2)), 0);
+
+        let deny = VisibilityMode::DenyList(HashSet::from([NodeId(2)]));
+        assert!(deny.is_visible(NodeId(1)));
+        assert!(!deny.is_visible(NodeId(2)));
+        assert!(VisibilityMode::All.is_visible(NodeId(2)));
+
+        let device = CpuDevice::new();
+        let scene = SceneBuilder::new(&snapshot, &cache)
+            .with_selected(&selected)
+            .with_visibility(&allow)
+            .build::<CpuRuntime>(&device)?;
+
+        let states: Vec<i32> = scene.instance_states.try_to_vec()?;
+        assert_eq!(states.len(), 3);
+        assert!(is_hidden_flag(states[0]));
+        assert!(!is_hidden_flag(states[1]));
+        assert!(is_hidden_flag(states[2]));
+
+        // Overlay bits remain intact underneath bit 31 hidden flag.
+        assert_eq!(
+            (states[0] as u32) & !INSTANCE_FLAG_HIDDEN,
+            OverlayState::Selected as u32
+        );
+        assert_eq!(
+            (states[1] as u32) & !INSTANCE_FLAG_HIDDEN,
+            OverlayState::Unchanged as u32
+        );
+
+        // Zero-copy IFCR path also respects with_visibility.
+        let chunk = HostMeshChunk {
+            positions_f32: vec![
+                0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, //
+                5.0, 0.0, 0.0, 6.0, 0.0, 0.0, 5.0, 1.0, 0.0,
+            ],
+            normals_f32: [0.0_f32, 0.0, 1.0].repeat(6),
+            indices_i32: vec![0, 1, 2, 3, 4, 5],
+            aabbs_f32: vec![
+                0.0, 0.0, 0.0, 1.0, 1.0, 0.0, //
+                5.0, 0.0, 0.0, 6.0, 1.0, 0.0,
+            ],
+            element_ids: vec![2, 99],
+            vertex_element: vec![0, 0, 0, 1, 1, 1],
+            placement_slots: vec![u32::MAX, u32::MAX],
+        };
+        let mb = chunk.upload::<CpuRuntime>(&device)?;
+        let empty_bus = CommandBus::new();
+        let empty_snap = empty_bus.snapshot();
+        let empty_cache = CadrGeometryCache::new();
+        let ifcr_scene = SceneBuilder::new(&empty_snap, &empty_cache)
+            .with_visibility(&allow)
+            .with_ifcr_mesh(&mb)
+            .build(&device)?;
+        let ifcr_states: Vec<i32> = ifcr_scene.instance_states.try_to_vec()?;
+        assert!(!is_hidden_flag(ifcr_states[0]));
+        assert!(is_hidden_flag(ifcr_states[1]));
+
+        let wgsl = include_str!("shaders/aecr.wgsl");
+        assert!(wgsl.contains("0x80000000u"));
+        assert!(wgsl.contains("vec4<f32>(2.0, 2.0, 2.0, 1.0)"));
         Ok(())
     }
 }
