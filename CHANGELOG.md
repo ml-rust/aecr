@@ -7,6 +7,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-09
+
+### Added
+
+- `aecr-sync`: add split-channel `PresenceFrame` broadcast (20 Hz throttle, 0 `redb` writes) and authoritative `SyncEvent::ResyncRequired` on lag (`protocol`, `server`), `redb` offline delta outbox and named branch tips (`store`), referential-integrity-safe 3-way Merkle merge (`ConflictKind::ReferentialIntegrity`, `verify_referential_integrity`, `merge_three_way` in `delta`), `feature = "client"` WebSocket reconnect/backpressure client (`client`), and `feature = "quic"` chunked BLAKE3 delta transport over `nexar 0.2` (`quic`).
+- `aecr`: add optional `bcf-rest` feature implementing a hardened pure-Rust BCF 3.0 Foundations/Topics REST client (`coordination::bcf_rest`: `BcfRestClient`, `BcfRestConfig`, `RedactedToken`, SSRF loopback/HTTPS guards, redirect-free, 8 MiB bounded reads).
+- `aecr-view`: add `OverlayState::BorrowedBySelf` (`6`) and `OverlayState::BorrowedByPeer` (`7`) 3D borrow ownership tinting in `scene` and `aecr.wgsl`.
+
 ## [0.24.0] - 2026-12-09
 
 ### Added
