@@ -12,6 +12,7 @@ publish.workspace = true
 aecr-cost = { workspace = true }
 aecr-pig = { workspace = true }
 hydr = { workspace = true }
+laz = { workspace = true }
 numr = { workspace = true }
 rayon = "1.12"
 serde = { workspace = true }

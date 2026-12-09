@@ -64,6 +64,9 @@ pub struct OctreeTile {
     pub intensity: Vec<u16>,
     /// ASPRS classification code for each point in the tile.
     pub classification: Vec<u8>,
+    /// 8-bit sRGB color `[r, g, b]` for each point in the tile.
+    #[serde(default)]
+    pub rgb: Vec<[u8; 3]>,
 }
 
 impl OctreeTile {
@@ -434,6 +437,12 @@ impl OctreeLodIndex {
         }
     }
 
+    /// Returns all indexed [`OctreeLodEntry`] descriptors.
+    #[must_use]
+    pub fn entries(&self) -> &[OctreeLodEntry] {
+        &self.entries
+    }
+
     /// Returns the number of indexed tiles.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -564,6 +573,596 @@ impl OctreeLodIndex {
             }
         }
     }
+}
+
+/// Four-byte magic header for the compact AECR binary octree tile format (`AEOT`).
+pub const OCTREE_TILE_BIN_MAGIC: &[u8; 4] = b"AEOT";
+
+/// Current binary schema version for [`write_tile_bin`] and [`read_tile_bin`].
+pub const OCTREE_TILE_BIN_VERSION: u32 = 1;
+
+const TILE_BIN_HEADER_BYTES: usize = 128;
+
+/// Serializes an [`OctreeTile`] into the compact `AEOT` v1 binary tile format.
+///
+/// Layout: 128-byte little-endian header (`magic`, `version`, `tile_id`, `morton_prefix`, `depth`,
+/// `point_count`, `tile_origin_m`, `aabb_min_m`, `aabb_max_m`, `tile_scale_m`) followed by
+/// contiguous `local_xyz_f32`, `rgb`, `intensity`, and `classification` arrays.
+pub fn write_tile_bin<W: Write>(tile: &OctreeTile, writer: &mut W) -> Result<(), CivilError> {
+    let n = tile.local_xyz_f32.len();
+    if tile.intensity.len() != n || tile.classification.len() != n {
+        return Err(CivilError::InvalidTerrain(format!(
+            "octree tile {} channel length mismatch: xyz={}, intensity={}, classification={}",
+            tile.tile_id,
+            n,
+            tile.intensity.len(),
+            tile.classification.len()
+        )));
+    }
+    if !tile.rgb.is_empty() && tile.rgb.len() != n {
+        return Err(CivilError::InvalidTerrain(format!(
+            "octree tile {} rgb length ({}) does not match point count ({n})",
+            tile.tile_id,
+            tile.rgb.len()
+        )));
+    }
+    let count_u32 = u32::try_from(n).map_err(|_| {
+        CivilError::InvalidTerrain(format!(
+            "octree tile {} point count ({n}) exceeds u32::MAX",
+            tile.tile_id
+        ))
+    })?;
+    validate_finite_xyz(tile.tile_origin_m)?;
+    validate_finite_xyz(tile.aabb_min_m)?;
+    validate_finite_xyz(tile.aabb_max_m)?;
+    validate_finite_xyz(tile.tile_scale_m)?;
+
+    let mut hdr = [0u8; TILE_BIN_HEADER_BYTES];
+    hdr[0..4].copy_from_slice(OCTREE_TILE_BIN_MAGIC);
+    hdr[4..8].copy_from_slice(&OCTREE_TILE_BIN_VERSION.to_le_bytes());
+    hdr[8..16].copy_from_slice(&tile.tile_id.to_le_bytes());
+    hdr[16..24].copy_from_slice(&tile.morton_prefix.to_le_bytes());
+    hdr[24] = tile.depth;
+    hdr[28..32].copy_from_slice(&count_u32.to_le_bytes());
+    write_f64x3_le(&mut hdr[32..56], tile.tile_origin_m);
+    write_f64x3_le(&mut hdr[56..80], tile.aabb_min_m);
+    write_f64x3_le(&mut hdr[80..104], tile.aabb_max_m);
+    write_f64x3_le(&mut hdr[104..128], tile.tile_scale_m);
+
+    writer.write_all(&hdr).map_err(|err| {
+        CivilError::InvalidTerrain(format!("failed writing AEOT tile header: {err}"))
+    })?;
+
+    let mut xyz_bytes = Vec::with_capacity(n * 12);
+    for p in &tile.local_xyz_f32 {
+        xyz_bytes.extend_from_slice(&p[0].to_le_bytes());
+        xyz_bytes.extend_from_slice(&p[1].to_le_bytes());
+        xyz_bytes.extend_from_slice(&p[2].to_le_bytes());
+    }
+    writer.write_all(&xyz_bytes).map_err(|err| {
+        CivilError::InvalidTerrain(format!("failed writing AEOT tile xyz payload: {err}"))
+    })?;
+
+    let mut rgb_bytes = Vec::with_capacity(n * 3);
+    if tile.rgb.is_empty() {
+        rgb_bytes.resize(n * 3, 0);
+    } else {
+        for c in &tile.rgb {
+            rgb_bytes.extend_from_slice(c);
+        }
+    }
+    writer.write_all(&rgb_bytes).map_err(|err| {
+        CivilError::InvalidTerrain(format!("failed writing AEOT tile rgb payload: {err}"))
+    })?;
+
+    let mut intensity_bytes = Vec::with_capacity(n * 2);
+    for &v in &tile.intensity {
+        intensity_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    writer.write_all(&intensity_bytes).map_err(|err| {
+        CivilError::InvalidTerrain(format!("failed writing AEOT tile intensity payload: {err}"))
+    })?;
+
+    writer.write_all(&tile.classification).map_err(|err| {
+        CivilError::InvalidTerrain(format!(
+            "failed writing AEOT tile classification payload: {err}"
+        ))
+    })?;
+
+    Ok(())
+}
+
+/// Deserializes an [`OctreeTile`] from the compact `AEOT` v1 binary tile format.
+pub fn read_tile_bin<R: Read>(reader: &mut R) -> Result<OctreeTile, CivilError> {
+    let mut hdr = [0u8; TILE_BIN_HEADER_BYTES];
+    reader.read_exact(&mut hdr).map_err(|err| {
+        CivilError::InvalidTerrain(format!("failed reading AEOT tile header: {err}"))
+    })?;
+    if &hdr[0..4] != OCTREE_TILE_BIN_MAGIC {
+        return Err(CivilError::InvalidTerrain(
+            "invalid AEOT tile magic (expected 'AEOT')".to_owned(),
+        ));
+    }
+    let version = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    if version != OCTREE_TILE_BIN_VERSION {
+        return Err(CivilError::InvalidTerrain(format!(
+            "unsupported AEOT tile version {version} (expected {OCTREE_TILE_BIN_VERSION})"
+        )));
+    }
+    let tile_id = u64::from_le_bytes([
+        hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+    ]);
+    let morton_prefix = u64::from_le_bytes([
+        hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
+    ]);
+    let depth = hdr[24];
+    let n = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
+    let tile_origin_m = read_f64x3_le(&hdr[32..56])?;
+    let aabb_min_m = read_f64x3_le(&hdr[56..80])?;
+    let aabb_max_m = read_f64x3_le(&hdr[80..104])?;
+    let tile_scale_m = read_f64x3_le(&hdr[104..128])?;
+    validate_finite_xyz(tile_origin_m)?;
+    validate_finite_xyz(aabb_min_m)?;
+    validate_finite_xyz(aabb_max_m)?;
+    validate_finite_xyz(tile_scale_m)?;
+
+    let xyz_len = n.checked_mul(12).ok_or_else(|| {
+        CivilError::InvalidTerrain("AEOT tile xyz byte length overflow".to_owned())
+    })?;
+    let mut xyz_raw = vec![0u8; xyz_len];
+    reader.read_exact(&mut xyz_raw).map_err(|err| {
+        CivilError::InvalidTerrain(format!("failed reading AEOT tile xyz payload: {err}"))
+    })?;
+    let mut local_xyz_f32 = Vec::with_capacity(n);
+    let mut local_xyz_u16 = Vec::with_capacity(n);
+    for chunk in xyz_raw.as_chunks::<12>().0 {
+        let lx = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let ly = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let lz = f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+        local_xyz_f32.push([lx, ly, lz]);
+        local_xyz_u16.push([
+            quantize_u16(
+                tile_origin_m[0] + f64::from(lx),
+                aabb_min_m[0],
+                tile_scale_m[0],
+            ),
+            quantize_u16(
+                tile_origin_m[1] + f64::from(ly),
+                aabb_min_m[1],
+                tile_scale_m[1],
+            ),
+            quantize_u16(
+                tile_origin_m[2] + f64::from(lz),
+                aabb_min_m[2],
+                tile_scale_m[2],
+            ),
+        ]);
+    }
+
+    let rgb_len = n.checked_mul(3).ok_or_else(|| {
+        CivilError::InvalidTerrain("AEOT tile rgb byte length overflow".to_owned())
+    })?;
+    let mut rgb_raw = vec![0u8; rgb_len];
+    reader.read_exact(&mut rgb_raw).map_err(|err| {
+        CivilError::InvalidTerrain(format!("failed reading AEOT tile rgb payload: {err}"))
+    })?;
+    let mut rgb = Vec::with_capacity(n);
+    for chunk in rgb_raw.as_chunks::<3>().0 {
+        rgb.push([chunk[0], chunk[1], chunk[2]]);
+    }
+
+    let int_len = n.checked_mul(2).ok_or_else(|| {
+        CivilError::InvalidTerrain("AEOT tile intensity byte length overflow".to_owned())
+    })?;
+    let mut int_raw = vec![0u8; int_len];
+    reader.read_exact(&mut int_raw).map_err(|err| {
+        CivilError::InvalidTerrain(format!("failed reading AEOT tile intensity payload: {err}"))
+    })?;
+    let mut intensity = Vec::with_capacity(n);
+    for chunk in int_raw.as_chunks::<2>().0 {
+        intensity.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+
+    let mut classification = vec![0u8; n];
+    reader.read_exact(&mut classification).map_err(|err| {
+        CivilError::InvalidTerrain(format!(
+            "failed reading AEOT tile classification payload: {err}"
+        ))
+    })?;
+
+    Ok(OctreeTile {
+        tile_id,
+        morton_prefix,
+        depth,
+        tile_origin_m,
+        aabb_min_m,
+        aabb_max_m,
+        local_xyz_f32,
+        local_xyz_u16,
+        tile_scale_m,
+        intensity,
+        classification,
+        rgb,
+    })
+}
+
+/// Abstract backing store for loading [`OctreeTile`] payloads on demand by `tile_id`.
+pub trait OctreeTileSource {
+    /// Loads and returns the [`OctreeTile`] identified by `tile_id`.
+    fn load_tile(&self, tile_id: u64) -> Result<OctreeTile, CivilError>;
+}
+
+/// In-memory [`OctreeTileSource`] backed by a map from `tile_id` to [`OctreeTile`].
+#[derive(Debug, Clone, Default)]
+pub struct MemoryTileSource {
+    tiles: HashMap<u64, OctreeTile>,
+}
+
+impl MemoryTileSource {
+    /// Creates an empty in-memory tile source.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Builds an in-memory tile source from an iterator of [`OctreeTile`] values.
+    #[must_use]
+    pub fn from_tiles(tiles: impl IntoIterator<Item = OctreeTile>) -> Self {
+        let mut source = Self::new();
+        for tile in tiles {
+            source.insert(tile);
+        }
+        source
+    }
+
+    /// Inserts or replaces an [`OctreeTile`] keyed by `tile.tile_id`.
+    pub fn insert(&mut self, tile: OctreeTile) {
+        self.tiles.insert(tile.tile_id, tile);
+    }
+
+    /// Returns the number of stored tiles.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.tiles.len()
+    }
+
+    /// Returns `true` when zero tiles are stored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tiles.is_empty()
+    }
+
+    /// Returns `true` when `tile_id` is present in this source.
+    #[must_use]
+    pub fn contains(&self, tile_id: u64) -> bool {
+        self.tiles.contains_key(&tile_id)
+    }
+}
+
+impl OctreeTileSource for MemoryTileSource {
+    fn load_tile(&self, tile_id: u64) -> Result<OctreeTile, CivilError> {
+        self.tiles.get(&tile_id).cloned().ok_or_else(|| {
+            CivilError::InvalidTerrain(format!("octree tile {tile_id} not found in memory source"))
+        })
+    }
+}
+
+/// Disk-backed [`OctreeTileSource`] storing each tile as `<dir>/tile_<id:016x>.aeot`.
+#[derive(Debug, Clone)]
+pub struct DiskTileSource {
+    dir: PathBuf,
+}
+
+impl DiskTileSource {
+    /// Creates or opens a disk tile store at `dir`, creating missing directories.
+    pub fn new(dir: impl Into<PathBuf>) -> Result<Self, CivilError> {
+        let dir = dir.into();
+        fs::create_dir_all(&dir).map_err(|err| {
+            CivilError::InvalidTerrain(format!(
+                "failed to create octree tile directory '{}': {err}",
+                dir.display()
+            ))
+        })?;
+        Ok(Self { dir })
+    }
+
+    /// Returns the root directory storing `.aeot` tile files.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Returns the canonical file path for `tile_id`.
+    #[must_use]
+    pub fn tile_path(&self, tile_id: u64) -> PathBuf {
+        self.dir.join(format!("tile_{tile_id:016x}.aeot"))
+    }
+
+    /// Serializes `tile` to disk using the compact `AEOT` v1 binary format.
+    pub fn write_tile(&self, tile: &OctreeTile) -> Result<PathBuf, CivilError> {
+        let path = self.tile_path(tile.tile_id);
+        let file = File::create(&path).map_err(|err| {
+            CivilError::InvalidTerrain(format!(
+                "failed to create octree tile file '{}': {err}",
+                path.display()
+            ))
+        })?;
+        let mut writer = BufWriter::new(file);
+        write_tile_bin(tile, &mut writer)?;
+        writer.flush().map_err(|err| {
+            CivilError::InvalidTerrain(format!(
+                "failed to flush octree tile file '{}': {err}",
+                path.display()
+            ))
+        })?;
+        Ok(path)
+    }
+
+    /// Serializes all `tiles` to disk in `self.dir()`.
+    pub fn write_tiles(&self, tiles: &[OctreeTile]) -> Result<(), CivilError> {
+        for tile in tiles {
+            let _ = self.write_tile(tile)?;
+        }
+        Ok(())
+    }
+}
+
+impl OctreeTileSource for DiskTileSource {
+    fn load_tile(&self, tile_id: u64) -> Result<OctreeTile, CivilError> {
+        let path = self.tile_path(tile_id);
+        let file = File::open(&path).map_err(|err| {
+            CivilError::InvalidTerrain(format!(
+                "failed to open octree tile file '{}': {err}",
+                path.display()
+            ))
+        })?;
+        let mut reader = BufReader::new(file);
+        read_tile_bin(&mut reader)
+    }
+}
+
+/// GPU-ready RTE point tile payload with `f64` origin and compact `f32` / `rgba8` vertex arrays.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TileGpuPayload {
+    /// Unique octree tile identifier.
+    pub tile_id: u64,
+    /// Double-precision RTE origin `[x, y, z]` in world meters (`m`).
+    pub rte_origin_m: [f64; 3],
+    /// Point positions relative to `rte_origin_m` in single-precision meters (`f32`).
+    pub positions_rel_f32: Vec<[f32; 3]>,
+    /// Per-point packed 8-bit RGBA color `[r, g, b, a]`.
+    pub colors_rgba8: Vec<[u8; 4]>,
+}
+
+impl TileGpuPayload {
+    /// Converts an [`OctreeTile`] into a GPU-ready [`TileGpuPayload`].
+    #[must_use]
+    pub fn from_tile(tile: &OctreeTile) -> Self {
+        let n = tile.local_xyz_f32.len();
+        let mut colors_rgba8 = Vec::with_capacity(n);
+        for idx in 0..n {
+            if let Some(&[r, g, b]) = tile.rgb.get(idx) {
+                colors_rgba8.push([r, g, b, 255]);
+            } else {
+                let gray = (tile.intensity.get(idx).copied().unwrap_or(0) >> 8) as u8;
+                colors_rgba8.push([gray, gray, gray, 255]);
+            }
+        }
+        Self {
+            tile_id: tile.tile_id,
+            rte_origin_m: tile.tile_origin_m,
+            positions_rel_f32: tile.local_xyz_f32.clone(),
+            colors_rgba8,
+        }
+    }
+
+    /// Returns the GPU vertex buffer footprint in bytes (`positions_rel_f32 + colors_rgba8`).
+    #[must_use]
+    pub fn byte_size(&self) -> usize {
+        self.positions_rel_f32.len() * std::mem::size_of::<[f32; 3]>()
+            + self.colors_rgba8.len() * std::mem::size_of::<[u8; 4]>()
+    }
+}
+
+/// Runtime residency and hit/miss/eviction counters for [`OctreeTileCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TileCacheStats {
+    /// Configured maximum byte budget for resident GPU tile payloads.
+    pub max_bytes: usize,
+    /// Total bytes currently resident in the cache (`<= max_bytes`).
+    pub resident_bytes: usize,
+    /// Number of tiles currently resident in the cache.
+    pub resident_tiles: usize,
+    /// Cumulative cache hits across frustum requests.
+    pub hits: u64,
+    /// Cumulative cache misses (loads from [`OctreeTileSource`]) across frustum requests.
+    pub misses: u64,
+    /// Cumulative LRU evictions triggered to respect `max_bytes`.
+    pub evictions: u64,
+}
+
+/// Byte-budgeted LRU cache streaming visible [`TileGpuPayload`] tiles via `f64` frustum culling.
+#[derive(Debug, Clone)]
+pub struct OctreeTileCache {
+    max_bytes: usize,
+    resident_bytes: usize,
+    entries: HashMap<u64, TileGpuPayload>,
+    lru_order: VecDeque<u64>,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+impl OctreeTileCache {
+    /// Creates an empty tile cache enforcing a strict resident budget of `max_bytes`.
+    #[must_use]
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            resident_bytes: 0,
+            entries: HashMap::new(),
+            lru_order: VecDeque::new(),
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    /// Returns current residency, hit/miss, and eviction statistics.
+    #[must_use]
+    pub fn stats(&self) -> TileCacheStats {
+        TileCacheStats {
+            max_bytes: self.max_bytes,
+            resident_bytes: self.resident_bytes,
+            resident_tiles: self.entries.len(),
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+        }
+    }
+
+    /// Evicts all resident tiles and resets resident byte usage to zero.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.lru_order.clear();
+        self.resident_bytes = 0;
+    }
+
+    /// Culls `index` tiles against 6 `f64` inward-facing frustum planes (`a*x + b*y + c*z + d >= 0`),
+    /// prioritizes up to `max_tiles` by projected geometric error from `eye_m`, loads misses from
+    /// `source`, and enforces strict `max_bytes` LRU eviction.
+    pub fn request_tiles_for_frustum<S: OctreeTileSource + ?Sized>(
+        &mut self,
+        index: &OctreeLodIndex,
+        frustum_planes: &[[f64; 4]; 6],
+        eye_m: [f64; 3],
+        max_tiles: usize,
+        source: &S,
+    ) -> Result<Vec<TileGpuPayload>, CivilError> {
+        validate_finite_xyz(eye_m)?;
+        for plane in frustum_planes {
+            if !plane.iter().all(|v| v.is_finite()) {
+                return Err(CivilError::InvalidTerrain(
+                    "frustum plane coefficients must be finite".to_owned(),
+                ));
+            }
+        }
+        if max_tiles == 0 || index.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        struct Candidate {
+            tile_id: u64,
+            projected_error: f64,
+            dist_m: f64,
+            depth: u8,
+        }
+
+        let mut candidates = Vec::new();
+        for entry in index.entries() {
+            if !aabb_intersects_frustum(entry.aabb_min_m, entry.aabb_max_m, frustum_planes) {
+                continue;
+            }
+            let dist_m = aabb_distance_m(eye_m, entry.aabb_min_m, entry.aabb_max_m);
+            let geom = entry.diagonal_m.max(1e-3);
+            let projected_error = geom / dist_m.max(1e-3);
+            candidates.push(Candidate {
+                tile_id: entry.tile_id,
+                projected_error,
+                dist_m,
+                depth: entry.depth,
+            });
+        }
+
+        candidates.sort_unstable_by(|a, b| {
+            b.projected_error
+                .total_cmp(&a.projected_error)
+                .then_with(|| a.dist_m.total_cmp(&b.dist_m))
+                .then_with(|| b.depth.cmp(&a.depth))
+                .then_with(|| a.tile_id.cmp(&b.tile_id))
+        });
+
+        let mut out = Vec::with_capacity(candidates.len().min(max_tiles));
+        for cand in candidates.into_iter().take(max_tiles) {
+            let tile_id = cand.tile_id;
+            if let Some(cached) = self.entries.get(&tile_id).cloned() {
+                self.hits += 1;
+                self.touch_lru(tile_id);
+                out.push(cached);
+                continue;
+            }
+
+            self.misses += 1;
+            let tile = source.load_tile(tile_id)?;
+            let payload = TileGpuPayload::from_tile(&tile);
+            let size = payload.byte_size();
+
+            if size <= self.max_bytes {
+                while self.resident_bytes.saturating_add(size) > self.max_bytes {
+                    let Some(evict_id) = self.lru_order.pop_front() else {
+                        break;
+                    };
+                    if let Some(evicted) = self.entries.remove(&evict_id) {
+                        self.resident_bytes =
+                            self.resident_bytes.saturating_sub(evicted.byte_size());
+                        self.evictions += 1;
+                    }
+                }
+                self.entries.insert(tile_id, payload.clone());
+                self.lru_order.push_back(tile_id);
+                self.resident_bytes = self.resident_bytes.saturating_add(size);
+                out.push(payload);
+            }
+        }
+        Ok(out)
+    }
+
+    fn touch_lru(&mut self, tile_id: u64) {
+        if let Some(pos) = self.lru_order.iter().position(|&id| id == tile_id) {
+            self.lru_order.remove(pos);
+        }
+        self.lru_order.push_back(tile_id);
+    }
+}
+
+#[inline]
+fn aabb_intersects_frustum(min_m: [f64; 3], max_m: [f64; 3], planes: &[[f64; 4]; 6]) -> bool {
+    for &[a, b, c, d] in planes {
+        let px = if a >= 0.0 { max_m[0] } else { min_m[0] };
+        let py = if b >= 0.0 { max_m[1] } else { min_m[1] };
+        let pz = if c >= 0.0 { max_m[2] } else { min_m[2] };
+        if a * px + b * py + c * pz + d < 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn write_f64x3_le(dst: &mut [u8], vals: [f64; 3]) {
+    dst[0..8].copy_from_slice(&vals[0].to_le_bytes());
+    dst[8..16].copy_from_slice(&vals[1].to_le_bytes());
+    dst[16..24].copy_from_slice(&vals[2].to_le_bytes());
+}
+
+#[inline]
+fn read_f64x3_le(src: &[u8]) -> Result<[f64; 3], CivilError> {
+    if src.len() < 24 {
+        return Err(CivilError::InvalidTerrain(
+            "truncated f64x3 field in AEOT header".to_owned(),
+        ));
+    }
+    Ok([
+        f64::from_le_bytes([
+            src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+        ]),
+        f64::from_le_bytes([
+            src[8], src[9], src[10], src[11], src[12], src[13], src[14], src[15],
+        ]),
+        f64::from_le_bytes([
+            src[16], src[17], src[18], src[19], src[20], src[21], src[22], src[23],
+        ]),
+    ])
 }
 
 struct ScratchRunGuard {
@@ -831,6 +1430,7 @@ fn build_tile(tile_id: u64, morton_prefix: u64, depth: u8, entries: &[MortonEntr
     let mut local_xyz_u16 = Vec::with_capacity(n);
     let mut intensity = Vec::with_capacity(n);
     let mut classification = Vec::with_capacity(n);
+    let mut rgb = Vec::with_capacity(n);
 
     for entry in entries {
         let xyz = entry.sample.xyz_m;
@@ -846,6 +1446,7 @@ fn build_tile(tile_id: u64, morton_prefix: u64, depth: u8, entries: &[MortonEntr
         ]);
         intensity.push(entry.sample.intensity);
         classification.push(entry.sample.classification);
+        rgb.push(entry.sample.rgb);
     }
 
     OctreeTile {
@@ -860,6 +1461,7 @@ fn build_tile(tile_id: u64, morton_prefix: u64, depth: u8, entries: &[MortonEntr
         tile_scale_m,
         intensity,
         classification,
+        rgb,
     }
 }
 
@@ -995,7 +1597,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        OctreeBuildConfig, OctreeLodIndex, OutOfCoreOctreeBuilder, PointSample, morton_encode_3d,
+        DiskTileSource, MemoryTileSource, OctreeBuildConfig, OctreeLodIndex, OctreeTileCache,
+        OctreeTileSource, OutOfCoreOctreeBuilder, PointSample, TileGpuPayload, morton_encode_3d,
     };
     use crate::error::CivilError;
 
@@ -1189,6 +1792,219 @@ mod tests {
                 .hypot(w_u16[2] - w_f32[2]);
             assert!(err < 1e-3, "u16/f32 divergence {err} m exceeds 1 mm");
         }
+        Ok(())
+    }
+
+    fn box_frustum(min_m: [f64; 3], max_m: [f64; 3]) -> [[f64; 4]; 6] {
+        [
+            [1.0, 0.0, 0.0, -min_m[0]], // x >= min_x
+            [-1.0, 0.0, 0.0, max_m[0]], // x <= max_x
+            [0.0, 1.0, 0.0, -min_m[1]], // y >= min_y
+            [0.0, -1.0, 0.0, max_m[1]], // y <= max_y
+            [0.0, 0.0, 1.0, -min_m[2]], // z >= min_z
+            [0.0, 0.0, -1.0, max_m[2]], // z <= max_z
+        ]
+    }
+
+    #[test]
+    fn disk_tile_source_roundtrip_preserves_rgb_and_rte_precision() -> Result<(), CivilError> {
+        let scratch_dir = temp_scratch_dir("disk_rt_build");
+        let tile_dir = temp_scratch_dir("disk_rt_store");
+        let config = OctreeBuildConfig {
+            max_points_per_tile: 32,
+            max_depth: 8,
+            bucket_count: 4,
+            scratch_dir: scratch_dir.clone(),
+        };
+
+        let mut samples = Vec::with_capacity(64);
+        for i in 0..64usize {
+            samples.push(PointSample {
+                xyz_m: [
+                    500_000.0 + (i as f64) * 1.25,
+                    5_000_000.0 + (i as f64) * 2.5,
+                    42.0 + (i as f64) * 0.03,
+                ],
+                intensity: 300 + (i as u16) * 7,
+                classification: if i % 2 == 0 { 2 } else { 6 },
+                rgb: [(i * 3) as u8, (255 - i * 2) as u8, (40 + i) as u8],
+            });
+        }
+
+        let mut builder = OutOfCoreOctreeBuilder::new(config)?;
+        builder.push_chunk(&samples)?;
+        let tiles = builder.finish()?;
+        let _ = fs::remove_dir_all(&scratch_dir);
+
+        let disk = DiskTileSource::new(&tile_dir)?;
+        disk.write_tiles(&tiles)?;
+
+        for tile in &tiles {
+            let loaded = disk.load_tile(tile.tile_id)?;
+            assert_eq!(loaded.tile_id, tile.tile_id);
+            assert_eq!(loaded.morton_prefix, tile.morton_prefix);
+            assert_eq!(loaded.depth, tile.depth);
+            assert_eq!(loaded.tile_origin_m, tile.tile_origin_m);
+            assert_eq!(loaded.aabb_min_m, tile.aabb_min_m);
+            assert_eq!(loaded.aabb_max_m, tile.aabb_max_m);
+            assert_eq!(loaded.local_xyz_f32, tile.local_xyz_f32);
+            assert_eq!(loaded.rgb, tile.rgb);
+            assert_eq!(loaded.intensity, tile.intensity);
+            assert_eq!(loaded.classification, tile.classification);
+            assert_eq!(loaded.local_xyz_u16.len(), tile.len());
+
+            // Verify UTM 5,000 km sub-millimeter RTE precision after disk roundtrip.
+            let payload = TileGpuPayload::from_tile(&loaded);
+            assert_eq!(payload.positions_rel_f32.len(), loaded.len());
+            assert_eq!(payload.colors_rgba8.len(), loaded.len());
+            assert_eq!(payload.byte_size(), loaded.len() * 16);
+            for idx in 0..loaded.len() {
+                let rel = payload.positions_rel_f32[idx];
+                let world = [
+                    payload.rte_origin_m[0] + f64::from(rel[0]),
+                    payload.rte_origin_m[1] + f64::from(rel[1]),
+                    payload.rte_origin_m[2] + f64::from(rel[2]),
+                ];
+                let min_err = samples
+                    .iter()
+                    .map(|p| {
+                        let dx = p.xyz_m[0] - world[0];
+                        let dy = p.xyz_m[1] - world[1];
+                        let dz = p.xyz_m[2] - world[2];
+                        (dx * dx + dy * dy + dz * dz).sqrt()
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    min_err < 1e-3,
+                    "disk roundtrip RTE error {min_err} m exceeds 1 mm at UTM 5,000 km"
+                );
+                assert_eq!(
+                    payload.colors_rgba8[idx],
+                    [
+                        loaded.rgb[idx][0],
+                        loaded.rgb[idx][1],
+                        loaded.rgb[idx][2],
+                        255
+                    ]
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&tile_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn tile_cache_frustum_culling_and_lru_byte_budget_eviction() -> Result<(), CivilError> {
+        let scratch_dir = temp_scratch_dir("cache_lru");
+        let config = OctreeBuildConfig {
+            max_points_per_tile: 16,
+            max_depth: 8,
+            bucket_count: 4,
+            scratch_dir: scratch_dir.clone(),
+        };
+
+        // Four spatially separated UTM clusters (each 16 points -> 256 bytes GPU payload per tile).
+        let cluster_origins = [
+            [500_000.0, 5_000_000.0, 10.0],
+            [501_000.0, 5_000_000.0, 10.0],
+            [502_000.0, 5_000_000.0, 10.0],
+            [503_000.0, 5_000_000.0, 10.0],
+        ];
+        let mut points = Vec::new();
+        for (c_idx, base) in cluster_origins.iter().enumerate() {
+            for i in 0..16usize {
+                points.push(PointSample {
+                    xyz_m: [
+                        base[0] + (i % 4) as f64 * 1.0,
+                        base[1] + (i / 4) as f64 * 1.0,
+                        base[2] + (i as f64) * 0.1,
+                    ],
+                    intensity: 100 + c_idx as u16 * 50,
+                    classification: 2,
+                    rgb: [(c_idx * 60) as u8, 128, 255],
+                });
+            }
+        }
+
+        let mut builder = OutOfCoreOctreeBuilder::new(config)?;
+        builder.push_chunk(&points)?;
+        let tiles = builder.finish()?;
+        let _ = fs::remove_dir_all(&scratch_dir);
+        assert_eq!(tiles.len(), 4);
+
+        let index = OctreeLodIndex::from_tiles(&tiles, 4);
+        let source = MemoryTileSource::from_tiles(tiles);
+
+        // Tight budget: exactly 2 tiles (2 * 16 * 16 = 512 bytes).
+        let mut cache = OctreeTileCache::new(512);
+
+        // Frustum covering only cluster 0 and cluster 1.
+        let frustum_01 = box_frustum(
+            [499_990.0, 4_999_990.0, 0.0],
+            [501_020.0, 5_000_020.0, 50.0],
+        );
+        let res1 = cache.request_tiles_for_frustum(
+            &index,
+            &frustum_01,
+            [500_002.0, 5_000_002.0, 15.0],
+            4,
+            &source,
+        )?;
+        assert_eq!(res1.len(), 2);
+        assert_eq!(cache.stats().misses, 2);
+        assert_eq!(cache.stats().hits, 0);
+        assert_eq!(cache.stats().evictions, 0);
+        assert!(cache.stats().resident_bytes <= 512);
+
+        // Repeat exact same frustum -> 2 hits, 0 new misses.
+        let res2 = cache.request_tiles_for_frustum(
+            &index,
+            &frustum_01,
+            [500_002.0, 5_000_002.0, 15.0],
+            4,
+            &source,
+        )?;
+        assert_eq!(res2.len(), 2);
+        assert_eq!(cache.stats().hits, 2);
+        assert_eq!(cache.stats().misses, 2);
+        assert_eq!(cache.stats().evictions, 0);
+
+        // Pan frustum to cluster 2 and cluster 3 -> forces 2 misses and 2 LRU evictions.
+        let frustum_23 = box_frustum(
+            [501_990.0, 4_999_990.0, 0.0],
+            [503_020.0, 5_000_020.0, 50.0],
+        );
+        let res3 = cache.request_tiles_for_frustum(
+            &index,
+            &frustum_23,
+            [502_002.0, 5_000_002.0, 15.0],
+            4,
+            &source,
+        )?;
+        assert_eq!(res3.len(), 2);
+        assert_eq!(cache.stats().misses, 4);
+        assert_eq!(cache.stats().evictions, 2);
+        assert!(cache.stats().resident_bytes <= 512);
+        assert_eq!(cache.stats().resident_tiles, 2);
+
+        // Frustum outside all clusters -> 0 tiles returned.
+        let frustum_empty = box_frustum(
+            [600_000.0, 6_000_000.0, 0.0],
+            [600_100.0, 6_000_100.0, 50.0],
+        );
+        let res_empty = cache.request_tiles_for_frustum(
+            &index,
+            &frustum_empty,
+            [600_050.0, 6_000_050.0, 15.0],
+            4,
+            &source,
+        )?;
+        assert!(res_empty.is_empty());
+
+        cache.clear();
+        assert_eq!(cache.stats().resident_bytes, 0);
+        assert_eq!(cache.stats().resident_tiles, 0);
         Ok(())
     }
 }

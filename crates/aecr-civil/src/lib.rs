@@ -9,6 +9,7 @@ pub mod error;
 pub mod grading;
 pub mod landxml;
 pub mod las;
+pub mod laz;
 pub mod octree;
 pub mod pipe_network;
 pub mod sewerage;
@@ -46,9 +47,12 @@ pub use las::{
     LAS_GROUND_CLASS, LasFilter, LasHeader, LasPointCloud, LasStreamReader, LasVlr,
     parse_las_header, parse_las_points,
 };
+pub use laz::LazStreamReader;
 pub use octree::{
-    OctreeBuildConfig, OctreeLodEntry, OctreeLodIndex, OctreeTile, OutOfCoreOctreeBuilder,
-    PointSample, morton_encode_3d,
+    DiskTileSource, MemoryTileSource, OCTREE_TILE_BIN_MAGIC, OCTREE_TILE_BIN_VERSION,
+    OctreeBuildConfig, OctreeLodEntry, OctreeLodIndex, OctreeTile, OctreeTileCache,
+    OctreeTileSource, OutOfCoreOctreeBuilder, PointSample, TileCacheStats, TileGpuPayload,
+    morton_encode_3d, read_tile_bin, write_tile_bin,
 };
 pub use pipe_network::{
     GravityPipe, Manhole, PipeCheckRule, PipeHydraulicResult, PipeNetwork, PipeNetworkReport,
