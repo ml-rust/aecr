@@ -1,11 +1,13 @@
 //! Unified pure-Rust open-source AEC/BIM platform facade.
 
 pub mod analytical;
+pub mod bundle;
 pub mod civil_draw;
 pub mod coordination;
 pub mod ifc;
 pub mod revit_bridge;
 pub mod script;
+pub mod speckle;
 pub mod timeliner;
 pub(crate) mod xml;
 
@@ -25,6 +27,7 @@ pub use aecr_pig as pig;
 pub use aecr_sync as sync;
 #[cfg(feature = "view")]
 pub use aecr_view as view;
+pub use bundle::{AecrbBundle, AecrbError, AecrbManifest, CURRENT_AECRB_SCHEMA_VERSION};
 pub use coordination::federation;
 pub use ifc::{
     AecrIfcError, IfcExportConfig, IfcImportConfig, IfcImportReport, append_rebar_cage_to_ifc,
@@ -41,8 +44,13 @@ pub use script::{
     DEFAULT_OUT_PORT, ScriptEdge, ScriptElementSpec, ScriptEngine, ScriptError, ScriptEvalResult,
     ScriptGraph, ScriptMathOp, ScriptNode, ScriptNodeKind, ScriptValue,
 };
+pub use speckle::{
+    SpeckleBase, SpeckleError, SpeckleImportReport, SpeckleObjectStream, compute_speckle_hash,
+    pig_to_speckle_stream, revit_packet_to_speckle, speckle_stream_to_pig,
+};
 pub use timeliner::{
-    AutoAttachRule, CpmScheduleResult, CpmTaskResult, DependencyKind, ElementTimelineState,
-    SCurvePoint, ScheduleTask, TaskDependency, TaskKind, TimeLinerError, TimeLinerFrame,
-    TimeLinerSchedule,
+    AutoAttachRule, CpmScheduleResult, CpmTaskResult, DependencyKind, DurationDistribution,
+    ElementTimelineState, EvmSnapshot, MonteCarloConfig, MonteCarloResult, SCurvePoint,
+    ScheduleTask, TaskDependency, TaskKind, TaskProgressRecord, TaskSensitivity, TimeLinerError,
+    TimeLinerFrame, TimeLinerSchedule,
 };

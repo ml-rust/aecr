@@ -90,6 +90,7 @@ aecr-civil = { workspace = true }
 aecr-sync = { workspace = true }
 aecr-ai = { workspace = true }
 aecr-view = { workspace = true, optional = true }
+blake3 = { workspace = true }
 cadr = { workspace = true, default-features = false }
 femr = { workspace = true, default-features = false }
 flate2 = "1"
