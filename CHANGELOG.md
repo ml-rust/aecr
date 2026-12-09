@@ -7,6 +7,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-09
+
+### Added
+
+- `aecr-view`: add Cook-Torrance GGX `MaterialPbr` presets and shading (`evaluate_pbr_shading`, `evaluate_pbr_shading_with_passes` in `lighting`), plus Catmull-Rom `CameraKeyframe` / `CameraSample` / `CameraPath` spline evaluation (`path`).
+- `aecr-pig`: add `PbrMaterialSpec`, `ProjectBimContext::material_overrides`, and `Command::SetMaterialOverride` with exact `root_hash()` undo/redo parity and `rkyv` store persistence (`material`, `bim_context`, `command`, `store`).
+
 ## [0.26.0] - 2026-12-09
 
 ### Added
