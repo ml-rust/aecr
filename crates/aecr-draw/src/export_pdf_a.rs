@@ -7,10 +7,16 @@ use aecr_pig::{ContentHash, Sha256Hasher};
 use serde::{Deserialize, Serialize};
 
 use crate::error::DrawError;
+#[cfg(feature = "pdf-unicode")]
+use crate::export_pdf::build_content_stream_with_text_encoder;
 use crate::export_pdf::{
-    PT_PER_MM, PdfAsciiEscaped, build_content_stream_with_width, write_xref_table,
+    PT_PER_MM, PdfAsciiEscaped, PdfOutlineNode, build_content_stream_with_width,
+    count_outline_objects, encode_pdf_text_string, validate_outlines, write_outlines_objects,
+    write_xref_table,
 };
 use crate::export_svg::XmlEscaped;
+#[cfg(feature = "pdf-unicode")]
+use crate::pdf_unicode::{SubsetFontPlan, TYPE0_OBJECT_COUNT};
 use crate::sheet::{EvaluatedSheet, Fmt4, validate_evaluated_sheet};
 
 const PDF_A_CREATOR: &str = "aecr-draw";
@@ -39,6 +45,24 @@ impl Default for PdfA2bOptions {
             reason: None,
         }
     }
+}
+
+/// Configuration options for multi-page ISO 19005-2 PDF/A-2b binder export.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PdfA2bBinderOptions {
+    /// Optional document title override written to XMP `<dc:title>` and `/Info` `/Title`.
+    pub title: Option<String>,
+    /// Optional document author override written to XMP `<dc:creator>` and `/Info` `/Author`.
+    pub author: Option<String>,
+    /// Hierarchical document bookmarks (`/Outlines`) targeting zero-based page indices.
+    pub outlines: Vec<PdfOutlineNode>,
+    /// Optional TrueType/OpenType font bytes for Type0 `CIDFontType2` Unicode subset embedding.
+    ///
+    /// When `None` (or when the `pdf-unicode` feature is disabled), falls back to the built-in
+    /// pure-Rust Type3 ASCII stroke font.
+    pub font_bytes: Option<Vec<u8>>,
+    /// Base PDF/A-2b signature placeholder and signing metadata options (placed on page 1).
+    pub pdf_a: PdfA2bOptions,
 }
 
 /// Generated ISO 19005-2 PDF/A-2b document artifact with SHA-256 digest and optional signature byte range.
@@ -393,6 +417,465 @@ pub fn to_pdf_a2b(
         content_sha256,
         byte_range,
     })
+}
+
+/// Exports multiple [`EvaluatedSheet`] pages as a deterministic pure-Rust ISO 19005-2
+/// PDF/A-2b binder with `/OutputIntents` (sRGB ICC), XMP `pdfaid:part="2"`/`conformance="B"`,
+/// optional hierarchical `/Outlines`, Type0 `CIDFontType2` Unicode font subsetting (falling
+/// back to embedded Type3 when `font_bytes` is `None`), and optional PAdES signature
+/// placeholder on page 1.
+pub fn to_pdf_a2b_multipage(
+    sheets: &[EvaluatedSheet],
+    options: &PdfA2bBinderOptions,
+) -> Result<PdfA2bArtifact, DrawError> {
+    if sheets.is_empty() {
+        return Err(DrawError::EmptyDrawing);
+    }
+    for sheet in sheets {
+        validate_evaluated_sheet(sheet)?;
+    }
+    if options.pdf_a.include_signature_placeholder && options.pdf_a.signature_contents_bytes == 0 {
+        return Err(DrawError::Export(
+            "signature_contents_bytes must be > 0 when signature placeholder is enabled".to_owned(),
+        ));
+    }
+    validate_outlines(&options.outlines, sheets.len())?;
+
+    #[cfg(feature = "pdf-unicode")]
+    let unicode_plan = match options.font_bytes.as_deref() {
+        Some(bytes) => Some(SubsetFontPlan::from_sheets(bytes, sheets)?),
+        None => None,
+    };
+
+    let mut page_streams: Vec<String> = Vec::with_capacity(sheets.len());
+    for sheet in sheets {
+        #[cfg(feature = "pdf-unicode")]
+        let stream = if let Some(ref plan) = unicode_plan {
+            build_content_stream_with_text_encoder(
+                sheet,
+                |s, h_pt| plan.text_width_pt(s, h_pt),
+                |s| plan.encode_cid_hex(s),
+            )?
+        } else {
+            build_content_stream_with_width(sheet, type3_text_width_pt)?
+        };
+        #[cfg(not(feature = "pdf-unicode"))]
+        let stream = build_content_stream_with_width(sheet, type3_text_width_pt)?;
+        page_streams.push(stream);
+    }
+
+    let icc_profile = build_srgb_icc_profile();
+
+    let mut content_hasher = Sha256Hasher::new();
+    content_hasher.update(b"aecr-pdfa2b-binder-v1");
+    content_hasher.update(&(sheets.len() as u64).to_le_bytes());
+    for (sheet, stream) in sheets.iter().zip(&page_streams) {
+        content_hasher.update(&sheet.width_mm.to_le_bytes());
+        content_hasher.update(&sheet.height_mm.to_le_bytes());
+        content_hasher.update(&sheet.revision.get().to_le_bytes());
+        content_hasher.update(sheet.title_block.drawing_no.as_bytes());
+        content_hasher.update(sheet.title_block.drawing_title.as_bytes());
+        content_hasher.update(sheet.title_block.date_iso.as_bytes());
+        content_hasher.update(stream.as_bytes());
+    }
+    hash_outlines(&mut content_hasher, &options.outlines);
+    #[cfg(feature = "pdf-unicode")]
+    if let Some(ref plan) = unicode_plan {
+        content_hasher.update(b"type0:");
+        content_hasher.update(plan.subset_bytes());
+    }
+    let binder_content_hash = content_hasher.finalize();
+
+    let mut id_hasher = Sha256Hasher::new();
+    id_hasher.update(binder_content_hash.as_bytes());
+    id_hasher.update(&[u8::from(options.pdf_a.include_signature_placeholder)]);
+    id_hasher.update(&(options.pdf_a.signature_contents_bytes as u64).to_le_bytes());
+    if let Some(name) = &options.pdf_a.signer_name {
+        id_hasher.update(name.as_bytes());
+    }
+    if let Some(reason) = &options.pdf_a.reason {
+        id_hasher.update(reason.as_bytes());
+    }
+    let id_digest = id_hasher.finalize();
+    let id_hex = encode_lower_hex(&id_digest.as_bytes()[..16]);
+
+    let first_sheet = &sheets[0];
+    let (year, month, day) = parse_iso_date(&first_sheet.title_block.date_iso);
+    let pdf_date = format!("D:{year:04}{month:02}{day:02}000000Z");
+    let xmp_date = format!("{year:04}-{month:02}-{day:02}T00:00:00Z");
+    let doc_title = options
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| resolve_doc_title(first_sheet));
+    let doc_author = options
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let trimmed = first_sheet.title_block.designer_name.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        });
+    let xmp_bytes = build_xmp_metadata(
+        &doc_title,
+        doc_author,
+        &xmp_date,
+        &binder_content_hash.to_hex(),
+    )?;
+
+    let n = sheets.len();
+    const OBJ_CATALOG: usize = 1;
+    const OBJ_PAGES: usize = 2;
+    let first_page_obj = 3_usize;
+    let first_stream_obj = first_page_obj + n;
+    let obj_icc_stream = first_stream_obj + n;
+    let obj_icc_cs = obj_icc_stream + 1;
+    let obj_output_intent = obj_icc_stream + 2;
+    let font_base = obj_output_intent + 1;
+
+    #[cfg(feature = "pdf-unicode")]
+    let (obj_font, font_obj_count) = if unicode_plan.is_some() {
+        (font_base, TYPE0_OBJECT_COUNT)
+    } else {
+        (font_base + 2, 4 + ASCII_GLYPHS.len())
+    };
+    #[cfg(not(feature = "pdf-unicode"))]
+    let (obj_font, font_obj_count) = (font_base + 2, 4 + ASCII_GLYPHS.len());
+
+    let obj_xmp = font_base + font_obj_count;
+    let obj_info = obj_xmp + 1;
+    let obj_outlines = obj_info + 1;
+    let outline_obj_count = count_outline_objects(&options.outlines);
+    let sig_base = obj_outlines + outline_obj_count;
+    let obj_sig_ap = sig_base;
+    let obj_sig_val = sig_base + 1;
+    let obj_sig_widget = sig_base + 2;
+    let obj_acroform = sig_base + 3;
+    let total_objs = if options.pdf_a.include_signature_placeholder {
+        obj_acroform
+    } else {
+        sig_base - 1
+    };
+
+    let page_obj_ids: Vec<usize> = (first_page_obj..first_page_obj + n).collect();
+
+    let mut out = Vec::with_capacity(page_streams.iter().map(String::len).sum::<usize>() + 32_768);
+    out.extend_from_slice(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n");
+    let mut offsets = Vec::with_capacity(total_objs);
+
+    // 1: Catalog
+    offsets.push(out.len());
+    let outlines_entry = if outline_obj_count > 0 {
+        format!(" /Outlines {obj_outlines} 0 R /PageMode /UseOutlines")
+    } else {
+        String::new()
+    };
+    let acroform_entry = if options.pdf_a.include_signature_placeholder {
+        format!(" /AcroForm {obj_acroform} 0 R")
+    } else {
+        String::new()
+    };
+    push_obj(
+        &mut out,
+        OBJ_CATALOG,
+        format_args!(
+            "<< /Type /Catalog /Pages {OBJ_PAGES} 0 R /Metadata {obj_xmp} 0 R /OutputIntents [{obj_output_intent} 0 R]{outlines_entry}{acroform_entry} >>"
+        ),
+    )?;
+
+    // 2: Pages
+    offsets.push(out.len());
+    let mut kids_str = String::with_capacity(n * 8);
+    for (idx, &pid) in page_obj_ids.iter().enumerate() {
+        if idx > 0 {
+            kids_str.push(' ');
+        }
+        let _ = write!(kids_str, "{pid} 0 R");
+    }
+    push_obj(
+        &mut out,
+        OBJ_PAGES,
+        format_args!("<< /Type /Pages /Kids [{kids_str}] /Count {n} >>"),
+    )?;
+
+    // 3..3+N: Pages (signature widget attached to page 1 when enabled)
+    for (idx, sheet) in sheets.iter().enumerate() {
+        let page_id = first_page_obj + idx;
+        let stream_id = first_stream_obj + idx;
+        let w_pt = sheet.width_mm * PT_PER_MM;
+        let h_pt = sheet.height_mm * PT_PER_MM;
+        let annots_entry = if idx == 0 && options.pdf_a.include_signature_placeholder {
+            format!(" /Annots [{obj_sig_widget} 0 R]")
+        } else {
+            String::new()
+        };
+        offsets.push(out.len());
+        push_obj(
+            &mut out,
+            page_id,
+            format_args!(
+                "<< /Type /Page /Parent {OBJ_PAGES} 0 R /MediaBox [0 0 {} {}] /Resources << /Font << /F1 {obj_font} 0 R >> /ColorSpace << /DefaultRGB {obj_icc_cs} 0 R /CS1 {obj_icc_cs} 0 R >> >> /Contents {stream_id} 0 R{annots_entry} >>",
+                Fmt4(w_pt),
+                Fmt4(h_pt)
+            ),
+        )?;
+    }
+
+    // 3+N..3+2N: Page graphics content streams
+    for (idx, stream_text) in page_streams.iter().enumerate() {
+        offsets.push(out.len());
+        push_stream_obj(&mut out, first_stream_obj + idx, "", stream_text.as_bytes())?;
+    }
+
+    // Embedded sRGB ICC profile stream, ICCBased ColorSpace, and PDF/A OutputIntent
+    offsets.push(out.len());
+    push_stream_obj(&mut out, obj_icc_stream, "/N 3 ", &icc_profile)?;
+
+    offsets.push(out.len());
+    push_obj(
+        &mut out,
+        obj_icc_cs,
+        format_args!("[ /ICCBased {obj_icc_stream} 0 R ]"),
+    )?;
+
+    offsets.push(out.len());
+    push_obj(
+        &mut out,
+        obj_output_intent,
+        format_args!(
+            "<< /Type /OutputIntent /S /GTS_PDFA1 /OutputConditionIdentifier (sRGB IEC61966-2.1) /RegistryName (http://www.color.org) /Info (sRGB IEC61966-2.1) /DestOutputProfile {obj_icc_stream} 0 R >>"
+        ),
+    )?;
+
+    // Font object(s): Type0 CIDFontType2 when font_bytes provided & pdf-unicode enabled, else Type3
+    #[cfg(feature = "pdf-unicode")]
+    if let Some(ref plan) = unicode_plan {
+        let _ = plan.write_type0_font_objects(&mut out, &mut offsets, font_base)?;
+    } else {
+        write_type3_font_objects(&mut out, &mut offsets, font_base)?;
+    }
+    #[cfg(not(feature = "pdf-unicode"))]
+    {
+        write_type3_font_objects(&mut out, &mut offsets, font_base)?;
+    }
+
+    // Uncompressed UTF-8 XMP Metadata packet
+    offsets.push(out.len());
+    push_stream_obj(
+        &mut out,
+        obj_xmp,
+        "/Type /Metadata /Subtype /XML ",
+        xmp_bytes.as_bytes(),
+    )?;
+
+    // Matching Document Info dictionary (supports Unicode via encode_pdf_text_string)
+    offsets.push(out.len());
+    let title_encoded = encode_pdf_text_string(&doc_title);
+    let author_entry = match doc_author {
+        Some(a) => format!(" /Author {}", encode_pdf_text_string(a)),
+        None => String::new(),
+    };
+    push_obj(
+        &mut out,
+        obj_info,
+        format_args!(
+            "<< /Title {title_encoded}{author_entry} /Creator ({PDF_A_CREATOR}) /Producer ({PDF_A_CREATOR}) /CreationDate ({pdf_date}) /ModDate ({pdf_date}) >>"
+        ),
+    )?;
+
+    // Optional Outlines tree
+    if outline_obj_count > 0 {
+        let _ = write_outlines_objects(
+            &mut out,
+            &mut offsets,
+            obj_outlines,
+            &options.outlines,
+            &page_obj_ids,
+        )?;
+    }
+
+    // Optional PAdES Signature placeholder on page 1
+    let mut sig_patch_info: Option<(usize, usize, usize, usize)> = None;
+    if options.pdf_a.include_signature_placeholder {
+        offsets.push(out.len());
+        push_stream_obj(
+            &mut out,
+            obj_sig_ap,
+            "/Type /XObject /Subtype /Form /BBox [0 0 0 0] ",
+            b"",
+        )?;
+
+        offsets.push(out.len());
+        {
+            use std::io::Write as _;
+
+            write!(
+                out,
+                "{obj_sig_val} 0 obj\n<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /ByteRange ["
+            )
+            .map_err(io_export_err)?;
+            let br_inner_start = out.len();
+            out.resize(br_inner_start + BYTE_RANGE_INNER_WIDTH, b' ');
+            let br_inner_end = out.len();
+            out.extend_from_slice(b"] /Contents ");
+            let contents_lt = out.len();
+            out.push(b'<');
+            let hex_len = options.pdf_a.signature_contents_bytes.saturating_mul(2);
+            out.resize(out.len() + hex_len, b'0');
+            out.push(b'>');
+            let contents_gt_end = out.len();
+
+            write!(out, " /M ({pdf_date})").map_err(io_export_err)?;
+            if let Some(name) = &options.pdf_a.signer_name {
+                write!(out, " /Name {}", encode_pdf_text_string(name)).map_err(io_export_err)?;
+            }
+            if let Some(reason) = &options.pdf_a.reason {
+                write!(out, " /Reason {}", encode_pdf_text_string(reason))
+                    .map_err(io_export_err)?;
+            }
+            out.extend_from_slice(b" >>\nendobj\n");
+            sig_patch_info = Some((br_inner_start, br_inner_end, contents_lt, contents_gt_end));
+        }
+
+        offsets.push(out.len());
+        push_obj(
+            &mut out,
+            obj_sig_widget,
+            format_args!(
+                "<< /Type /Annot /Subtype /Widget /FT /Sig /T (Signature1) /F 132 /Rect [0 0 0 0] /P {first_page_obj} 0 R /AP << /N {obj_sig_ap} 0 R >> /V {obj_sig_val} 0 R >>"
+            ),
+        )?;
+
+        offsets.push(out.len());
+        push_obj(
+            &mut out,
+            obj_acroform,
+            format_args!("<< /Fields [{obj_sig_widget} 0 R] /SigFlags 3 >>"),
+        )?;
+    }
+
+    if offsets.len() != total_objs {
+        return Err(DrawError::Export(format!(
+            "PDF/A binder object count mismatch: expected {total_objs}, got {}",
+            offsets.len()
+        )));
+    }
+
+    let size = total_objs + 1;
+    let xref_offset = write_xref_table(&mut out, &offsets)?;
+    {
+        use std::io::Write as _;
+
+        writeln!(
+            out,
+            "trailer\n<< /Size {size} /Root {OBJ_CATALOG} 0 R /Info {obj_info} 0 R /ID [<{id_hex}> <{id_hex}>] >>\nstartxref\n{xref_offset}\n%%EOF"
+        )
+        .map_err(io_export_err)?;
+    }
+
+    let (byte_range, content_sha256) =
+        if let Some((br_start, br_end, lt_pos, gt_end)) = sig_patch_info {
+            let br = [0, lt_pos, gt_end, out.len() - gt_end];
+            let br_str = format!("{} {} {} {}", br[0], br[1], br[2], br[3]);
+            if br_str.len() > br_end - br_start {
+                return Err(DrawError::Export(
+                    "PDF/A binder ByteRange exceeded fixed placeholder width".to_owned(),
+                ));
+            }
+            out[br_start..br_start + br_str.len()].copy_from_slice(br_str.as_bytes());
+            let hash = compute_pdf_byterange_sha256(&out, br)?;
+            (Some(br), hash)
+        } else {
+            (None, Sha256Hasher::digest(&out))
+        };
+
+    Ok(PdfA2bArtifact {
+        bytes: out,
+        content_sha256,
+        byte_range,
+    })
+}
+
+fn write_type3_font_objects(
+    out: &mut Vec<u8>,
+    offsets: &mut Vec<usize>,
+    font_base: usize,
+) -> Result<(), DrawError> {
+    let obj_font_encoding = font_base;
+    let obj_to_unicode = font_base + 1;
+    let obj_font = font_base + 2;
+    let obj_char_procs = font_base + 3;
+    let obj_char_base = font_base + 4;
+    let tounicode_cmap = build_tounicode_cmap();
+
+    offsets.push(out.len());
+    let mut enc_dict = String::from("<< /Type /Encoding /Differences [32");
+    for g in &ASCII_GLYPHS {
+        enc_dict.push_str(" /");
+        enc_dict.push_str(g.name);
+    }
+    enc_dict.push_str("] >>");
+    push_obj(out, obj_font_encoding, &enc_dict)?;
+
+    offsets.push(out.len());
+    push_stream_obj(out, obj_to_unicode, "", tounicode_cmap.as_bytes())?;
+
+    offsets.push(out.len());
+    let mut widths_str = String::with_capacity(ASCII_GLYPHS.len() * 4);
+    for (idx, g) in ASCII_GLYPHS.iter().enumerate() {
+        if idx > 0 {
+            widths_str.push(' ');
+        }
+        let _ = write!(widths_str, "{}", g.width);
+    }
+    push_obj(
+        out,
+        obj_font,
+        format_args!(
+            "<< /Type /Font /Subtype /Type3 /Name /F1 /FontBBox [0 -220 700 800] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs {obj_char_procs} 0 R /Encoding {obj_font_encoding} 0 R /FirstChar 32 /LastChar 126 /Widths [{widths_str}] /ToUnicode {obj_to_unicode} 0 R >>"
+        ),
+    )?;
+
+    offsets.push(out.len());
+    let mut cp_dict = String::from("<<");
+    for (idx, g) in ASCII_GLYPHS.iter().enumerate() {
+        let _ = write!(cp_dict, " /{} {} 0 R", g.name, obj_char_base + idx);
+    }
+    cp_dict.push_str(" >>");
+    push_obj(out, obj_char_procs, &cp_dict)?;
+
+    let mut glyph_buf = String::with_capacity(256);
+    for (idx, g) in ASCII_GLYPHS.iter().enumerate() {
+        offsets.push(out.len());
+        glyph_buf.clear();
+        if g.path.is_empty() {
+            let _ = writeln!(glyph_buf, "{} 0 0 0 {} 760 d1", g.width, g.width);
+        } else {
+            let _ = writeln!(
+                glyph_buf,
+                "{} 0 0 -200 {} 760 d1\n65 w\n1 J\n1 j\n{} S",
+                g.width, g.width, g.path
+            );
+        }
+        push_stream_obj(out, obj_char_base + idx, "", glyph_buf.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn hash_outlines(hasher: &mut Sha256Hasher, outlines: &[PdfOutlineNode]) {
+    hasher.update(&(outlines.len() as u64).to_le_bytes());
+    for node in outlines {
+        hasher.update(node.title.as_bytes());
+        hasher.update(&(node.page_index as u64).to_le_bytes());
+        hash_outlines(hasher, &node.children);
+    }
 }
 
 /// Computes the SHA-256 [`ContentHash`] over the two byte slices defined by `byte_range`
@@ -1101,6 +1584,134 @@ mod tests {
             embed_signature_contents(&mut artifact.bytes, br, &oversized),
             Err(DrawError::Export(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn pdf_a2b_multipage_type3_fallback_with_outlines_and_signature() -> Result<(), DrawError> {
+        use super::{PdfA2bBinderOptions, to_pdf_a2b_multipage};
+        use crate::export_pdf::PdfOutlineNode;
+
+        let sheet1 = sample_evaluated_sheet();
+        let mut sheet2 = sample_evaluated_sheet();
+        sheet2.title_block.drawing_no = "S-201".to_owned();
+        sheet2.title_block.drawing_title = "STRUCTURAL FRAMING".to_owned();
+
+        let opts = PdfA2bBinderOptions {
+            title: Some("CIVIC LIBRARY PERMIT BINDER".to_owned()),
+            author: Some("J. SMITH, AIA".to_owned()),
+            outlines: vec![
+                PdfOutlineNode {
+                    title: "A - Architecture".to_owned(),
+                    page_index: 0,
+                    children: vec![PdfOutlineNode {
+                        title: "A-101 GROUND FLOOR PLAN".to_owned(),
+                        page_index: 0,
+                        children: vec![],
+                    }],
+                },
+                PdfOutlineNode {
+                    title: "S - Structure".to_owned(),
+                    page_index: 1,
+                    children: vec![],
+                },
+            ],
+            font_bytes: None,
+            pdf_a: PdfA2bOptions {
+                include_signature_placeholder: true,
+                signature_contents_bytes: 128,
+                signer_name: Some("E. CHEN, PE".to_owned()),
+                reason: Some("Binder Seal".to_owned()),
+            },
+        };
+
+        let mut artifact = to_pdf_a2b_multipage(&[sheet1, sheet2], &opts)?;
+        let br = artifact
+            .byte_range
+            .ok_or_else(|| DrawError::Export("expected binder byte_range".to_owned()))?;
+        let text = String::from_utf8_lossy(&artifact.bytes);
+        assert!(text.contains("/Count 2"));
+        assert!(text.contains("/Subtype /Type3"));
+        assert!(text.contains("/Type /OutputIntent"));
+        assert!(text.contains("pdfaid:part=\"2\""));
+        assert!(text.contains("pdfaid:conformance=\"B\""));
+        assert!(text.contains("/Type /Outlines"));
+        assert!(text.contains("/AcroForm "));
+        assert!(text.contains("/P 3 0 R"));
+
+        // 1 Catalog + 1 Pages + 2 Page + 2 Stream + 3 ICC/Intent + 99 Type3 + 2 XMP/Info + 4 Outlines + 4 Sig = 118
+        verify_strict_xref(&artifact.bytes, 118)?;
+
+        let pre = compute_pdf_byterange_sha256(&artifact.bytes, br)?;
+        assert_eq!(pre, artifact.content_sha256);
+        embed_signature_contents(&mut artifact.bytes, br, &[0x30, 0x06, 0x02, 0x01, 0x01])?;
+        assert_eq!(compute_pdf_byterange_sha256(&artifact.bytes, br)?, pre);
+        Ok(())
+    }
+
+    #[cfg(feature = "pdf-unicode")]
+    #[test]
+    fn pdf_a2b_multipage_embeds_unicode_type0_font_and_valid_xref() -> Result<(), DrawError> {
+        use super::{PdfA2bBinderOptions, to_pdf_a2b_multipage};
+        use crate::export_pdf::PdfOutlineNode;
+        use crate::pdf_unicode::test_font::build_test_ttf;
+
+        let mut sheet1 = sample_evaluated_sheet();
+        sheet1.primitives.push(SheetPrimitive::Text {
+            pos: [50.0, 120.0],
+            height_mm: 3.5,
+            content: "意匠図 1階平面図".to_owned(),
+            layer: DrawingLayer::AnnoText,
+            align: TextAlign::Left,
+        });
+        let mut sheet2 = sample_evaluated_sheet();
+        sheet2.title_block.drawing_no = "S-101".to_owned();
+        sheet2.primitives.push(SheetPrimitive::Text {
+            pos: [50.0, 120.0],
+            height_mm: 3.5,
+            content: "構造図 基礎伏図".to_owned(),
+            layer: DrawingLayer::AnnoText,
+            align: TextAlign::Left,
+        });
+
+        let mut all_chars = Vec::new();
+        for s in [&sheet1, &sheet2] {
+            for p in &s.primitives {
+                if let SheetPrimitive::Text { content, .. } = p {
+                    all_chars.extend(content.chars());
+                }
+            }
+        }
+        let font = build_test_ttf(&all_chars);
+
+        let opts = PdfA2bBinderOptions {
+            title: Some("設計図書バインダー".to_owned()),
+            author: Some("設計者".to_owned()),
+            outlines: vec![PdfOutlineNode {
+                title: "意匠図".to_owned(),
+                page_index: 0,
+                children: vec![],
+            }],
+            font_bytes: Some(font),
+            pdf_a: PdfA2bOptions::default(),
+        };
+
+        let a1 = to_pdf_a2b_multipage(&[sheet1.clone(), sheet2.clone()], &opts)?;
+        let a2 = to_pdf_a2b_multipage(&[sheet1, sheet2], &opts)?;
+        assert_eq!(a1.bytes, a2.bytes);
+        assert_eq!(a1.content_sha256, a2.content_sha256);
+
+        let text = String::from_utf8_lossy(&a1.bytes);
+        assert!(text.contains("/Subtype /Type0"));
+        assert!(text.contains("/Subtype /CIDFontType2"));
+        assert!(text.contains("/CIDToGIDMap /Identity"));
+        assert!(!text.contains("/Subtype /Type3"));
+        assert!(text.contains("/Type /OutputIntent"));
+        assert!(text.contains("pdfaid:part=\"2\""));
+        assert!(text.contains("/Title <FEFF"));
+
+        // 1 Catalog + 1 Pages + 2 Page + 2 Stream + 3 ICC/Intent + 5 Type0 + 2 XMP/Info + 2 Outlines = 18
+        verify_strict_xref(&a1.bytes, 18)?;
         Ok(())
     }
 }

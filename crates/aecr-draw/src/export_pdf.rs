@@ -3,8 +3,12 @@
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fmt::{self, Write as _};
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::DrawError;
 use crate::paper::{SheetPrimitive, TextAlign, ccw_arc_sweep, revision_cloud_scallops};
+#[cfg(feature = "pdf-unicode")]
+use crate::pdf_unicode::{SubsetFontPlan, TYPE0_OBJECT_COUNT};
 use crate::sheet::{EvaluatedSheet, Fmt4, primitives_by_layer, validate_evaluated_sheet};
 
 /// Conversion factor from millimeters to PDF postscript points (`72 / 25.4`).
@@ -69,6 +73,386 @@ pub fn to_pdf(sheet: &EvaluatedSheet) -> Result<Vec<u8>, DrawError> {
     Ok(out)
 }
 
+/// Hierarchical PDF outline (bookmark) tree node targeting a zero-based page index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PdfOutlineNode {
+    /// Display title shown in the PDF viewer bookmarks panel (full Unicode supported).
+    pub title: String,
+    /// Zero-based index into the document's pages array.
+    pub page_index: usize,
+    /// Nested child bookmarks displayed beneath this entry.
+    pub children: Vec<PdfOutlineNode>,
+}
+
+/// Encodes `text` as a PDF text string for `/Outlines` titles and `/Info` dictionary values.
+///
+/// Pure printable ASCII uses a literal PDF string `(...)`; strings containing non-ASCII or
+/// control characters use a UTF-16BE hexadecimal string with BOM `<FEFF...>`.
+#[must_use]
+pub fn encode_pdf_text_string(text: &str) -> String {
+    if text
+        .chars()
+        .all(|ch| ch.is_ascii() && !ch.is_ascii_control())
+    {
+        return format!("({})", PdfAsciiEscaped(text));
+    }
+    let mut out = String::with_capacity(text.len() * 4 + 6);
+    out.push_str("<FEFF");
+    for unit in text.encode_utf16() {
+        let _ = write!(out, "{unit:04X}");
+    }
+    out.push('>');
+    out
+}
+
+/// Counts the total number of PDF indirect objects required to serialize `outlines`
+/// (0 when empty; otherwise 1 root `/Outlines` dictionary plus 1 object per outline node).
+pub(crate) fn count_outline_objects(outlines: &[PdfOutlineNode]) -> usize {
+    if outlines.is_empty() {
+        0
+    } else {
+        1 + outlines.iter().map(outline_subtree_size).sum::<usize>()
+    }
+}
+
+/// Validates that every `page_index` in `outlines` is strictly less than `page_count`.
+pub(crate) fn validate_outlines(
+    outlines: &[PdfOutlineNode],
+    page_count: usize,
+) -> Result<(), DrawError> {
+    for node in outlines {
+        if node.page_index >= page_count {
+            return Err(DrawError::InvalidSheet(format!(
+                "PDF outline '{}' references page_index {} out of {} pages",
+                node.title, node.page_index, page_count
+            )));
+        }
+        validate_outlines(&node.children, page_count)?;
+    }
+    Ok(())
+}
+
+fn outline_subtree_size(node: &PdfOutlineNode) -> usize {
+    1 + node
+        .children
+        .iter()
+        .map(outline_subtree_size)
+        .sum::<usize>()
+}
+
+/// Emits the `/Outlines` root dictionary and all nested outline item objects in ascending
+/// object-ID order starting at `first_obj_id`, recording byte offsets into `offsets`.
+///
+/// Returns `Ok(Some(root_obj_id))` when `outlines` is non-empty, or `Ok(None)` when empty.
+pub fn write_outlines_objects(
+    out: &mut Vec<u8>,
+    offsets: &mut Vec<usize>,
+    first_obj_id: usize,
+    outlines: &[PdfOutlineNode],
+    page_obj_ids: &[usize],
+) -> Result<Option<usize>, DrawError> {
+    use std::io::Write as _;
+
+    if outlines.is_empty() {
+        return Ok(None);
+    }
+    validate_outlines(outlines, page_obj_ids.len())?;
+
+    let root_id = first_obj_id;
+    let total_nodes: usize = outlines.iter().map(outline_subtree_size).sum();
+
+    let mut top_ids = Vec::with_capacity(outlines.len());
+    let mut cursor = first_obj_id + 1;
+    for node in outlines {
+        top_ids.push(cursor);
+        cursor += outline_subtree_size(node);
+    }
+
+    let first_top = top_ids.first().copied().unwrap_or(first_obj_id + 1);
+    let last_top = top_ids.last().copied().unwrap_or(first_top);
+
+    offsets.push(out.len());
+    writeln!(
+        out,
+        "{root_id} 0 obj\n<< /Type /Outlines /First {first_top} 0 R /Last {last_top} 0 R /Count {total_nodes} >>\nendobj"
+    )
+    .map_err(io_export_err)?;
+
+    write_outline_siblings(
+        out,
+        offsets,
+        outlines,
+        root_id,
+        first_obj_id + 1,
+        page_obj_ids,
+    )?;
+
+    Ok(Some(root_id))
+}
+
+fn write_outline_siblings(
+    out: &mut Vec<u8>,
+    offsets: &mut Vec<usize>,
+    siblings: &[PdfOutlineNode],
+    parent_id: usize,
+    start_obj_id: usize,
+    page_obj_ids: &[usize],
+) -> Result<(), DrawError> {
+    use std::io::Write as _;
+
+    let mut sibling_ids = Vec::with_capacity(siblings.len());
+    let mut cursor = start_obj_id;
+    for node in siblings {
+        sibling_ids.push(cursor);
+        cursor += outline_subtree_size(node);
+    }
+
+    for (idx, node) in siblings.iter().enumerate() {
+        let obj_id = sibling_ids[idx];
+        let prev_id = if idx > 0 {
+            Some(sibling_ids[idx - 1])
+        } else {
+            None
+        };
+        let next_id = sibling_ids.get(idx + 1).copied();
+        let page_obj_id = page_obj_ids.get(node.page_index).copied().ok_or_else(|| {
+            DrawError::InvalidSheet(format!(
+                "PDF outline '{}' references page_index {} out of {} pages",
+                node.title,
+                node.page_index,
+                page_obj_ids.len()
+            ))
+        })?;
+
+        let title_encoded = encode_pdf_text_string(&node.title);
+        let mut dict = format!(
+            "<< /Title {title_encoded} /Parent {parent_id} 0 R /Dest [{page_obj_id} 0 R /Fit]"
+        );
+        if let Some(prev) = prev_id {
+            let _ = write!(dict, " /Prev {prev} 0 R");
+        }
+        if let Some(next) = next_id {
+            let _ = write!(dict, " /Next {next} 0 R");
+        }
+
+        if !node.children.is_empty() {
+            let mut child_cursor = obj_id + 1;
+            let first_child = child_cursor;
+            let mut last_child = child_cursor;
+            let mut desc_count = 0_usize;
+            for child in &node.children {
+                last_child = child_cursor;
+                let sz = outline_subtree_size(child);
+                child_cursor += sz;
+                desc_count += sz;
+            }
+            let _ = write!(
+                dict,
+                " /First {first_child} 0 R /Last {last_child} 0 R /Count {desc_count}"
+            );
+        }
+        dict.push_str(" >>");
+
+        offsets.push(out.len());
+        writeln!(out, "{obj_id} 0 obj\n{dict}\nendobj").map_err(io_export_err)?;
+
+        if !node.children.is_empty() {
+            write_outline_siblings(
+                out,
+                offsets,
+                &node.children,
+                obj_id,
+                obj_id + 1,
+                page_obj_ids,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Exports multiple [`EvaluatedSheet`] pages into a deterministic pure-Rust PDF 1.4 document
+/// with optional hierarchical `/Outlines` bookmarks and optional embedded Type0 `CIDFontType2`
+/// Unicode font subsetting.
+///
+/// When `font_bytes` is `Some` and the `pdf-unicode` feature is enabled, embeds a subsetted
+/// Type0 `CIDFontType2` font; otherwise falls back to Standard Type1 `/Helvetica`.
+pub fn to_pdf_multipage(
+    sheets: &[EvaluatedSheet],
+    outlines: &[PdfOutlineNode],
+    font_bytes: Option<&[u8]>,
+) -> Result<Vec<u8>, DrawError> {
+    use std::io::Write as _;
+
+    if sheets.is_empty() {
+        return Err(DrawError::EmptyDrawing);
+    }
+    for sheet in sheets {
+        validate_evaluated_sheet(sheet)?;
+    }
+    validate_outlines(outlines, sheets.len())?;
+
+    #[cfg(feature = "pdf-unicode")]
+    let unicode_plan = match font_bytes {
+        Some(bytes) => Some(SubsetFontPlan::from_sheets(bytes, sheets)?),
+        None => None,
+    };
+    #[cfg(not(feature = "pdf-unicode"))]
+    let _ = font_bytes;
+
+    let mut page_streams: Vec<String> = Vec::with_capacity(sheets.len());
+    for sheet in sheets {
+        #[cfg(feature = "pdf-unicode")]
+        let stream = if let Some(ref plan) = unicode_plan {
+            build_content_stream_with_text_encoder(
+                sheet,
+                |s, h_pt| plan.text_width_pt(s, h_pt),
+                |s| plan.encode_cid_hex(s),
+            )?
+        } else {
+            build_content_stream(sheet)?
+        };
+        #[cfg(not(feature = "pdf-unicode"))]
+        let stream = build_content_stream(sheet)?;
+        page_streams.push(stream);
+    }
+
+    let n = sheets.len();
+    const OBJ_CATALOG: usize = 1;
+    const OBJ_PAGES: usize = 2;
+    let first_page_obj = 3_usize;
+    let first_stream_obj = first_page_obj + n;
+    let obj_font = first_stream_obj + n;
+
+    #[cfg(feature = "pdf-unicode")]
+    let font_obj_count = if unicode_plan.is_some() {
+        TYPE0_OBJECT_COUNT
+    } else {
+        1
+    };
+    #[cfg(not(feature = "pdf-unicode"))]
+    let font_obj_count = 1_usize;
+
+    let obj_outlines = obj_font + font_obj_count;
+    let outline_obj_count = count_outline_objects(outlines);
+    let total_objs = obj_outlines + outline_obj_count - 1;
+
+    let page_obj_ids: Vec<usize> = (first_page_obj..first_page_obj + n).collect();
+
+    let mut out = Vec::with_capacity(page_streams.iter().map(String::len).sum::<usize>() + 4096);
+    out.extend_from_slice(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n");
+    let mut offsets: Vec<usize> = Vec::with_capacity(total_objs);
+
+    // 1: Catalog
+    offsets.push(out.len());
+    let outlines_entry = if outline_obj_count > 0 {
+        format!(" /Outlines {obj_outlines} 0 R /PageMode /UseOutlines")
+    } else {
+        String::new()
+    };
+    writeln!(
+        out,
+        "{OBJ_CATALOG} 0 obj\n<< /Type /Catalog /Pages {OBJ_PAGES} 0 R{outlines_entry} >>\nendobj"
+    )
+    .map_err(io_export_err)?;
+
+    // 2: Pages Tree
+    offsets.push(out.len());
+    let mut kids_str = String::with_capacity(n * 8);
+    for (idx, &pid) in page_obj_ids.iter().enumerate() {
+        if idx > 0 {
+            kids_str.push(' ');
+        }
+        let _ = write!(kids_str, "{pid} 0 R");
+    }
+    writeln!(
+        out,
+        "{OBJ_PAGES} 0 obj\n<< /Type /Pages /Kids [{kids_str}] /Count {n} >>\nendobj"
+    )
+    .map_err(io_export_err)?;
+
+    // 3..3+N: Individual Page objects
+    for (idx, sheet) in sheets.iter().enumerate() {
+        let page_id = first_page_obj + idx;
+        let stream_id = first_stream_obj + idx;
+        let w_pt = sheet.width_mm * PT_PER_MM;
+        let h_pt = sheet.height_mm * PT_PER_MM;
+        offsets.push(out.len());
+        writeln!(
+            out,
+            "{page_id} 0 obj\n<< /Type /Page /Parent {OBJ_PAGES} 0 R /MediaBox [0 0 {} {}] /Resources << /Font << /F1 {obj_font} 0 R >> >> /Contents {stream_id} 0 R >>\nendobj",
+            Fmt4(w_pt),
+            Fmt4(h_pt)
+        )
+        .map_err(io_export_err)?;
+    }
+
+    // 3+N..3+2N: Page content streams
+    for (idx, stream_text) in page_streams.iter().enumerate() {
+        let stream_id = first_stream_obj + idx;
+        let bytes = stream_text.as_bytes();
+        offsets.push(out.len());
+        writeln!(
+            out,
+            "{stream_id} 0 obj\n<< /Length {} >>\nstream",
+            bytes.len()
+        )
+        .map_err(io_export_err)?;
+        out.extend_from_slice(bytes);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+
+    // Font object(s)
+    #[cfg(feature = "pdf-unicode")]
+    if let Some(ref plan) = unicode_plan {
+        let _ = plan.write_type0_font_objects(&mut out, &mut offsets, obj_font)?;
+    } else {
+        offsets.push(out.len());
+        writeln!(
+            out,
+            "{obj_font} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj"
+        )
+        .map_err(io_export_err)?;
+    }
+    #[cfg(not(feature = "pdf-unicode"))]
+    {
+        offsets.push(out.len());
+        writeln!(
+            out,
+            "{obj_font} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj"
+        )
+        .map_err(io_export_err)?;
+    }
+
+    // Optional Outlines tree
+    if outline_obj_count > 0 {
+        let _ = write_outlines_objects(
+            &mut out,
+            &mut offsets,
+            obj_outlines,
+            outlines,
+            &page_obj_ids,
+        )?;
+    }
+
+    if offsets.len() != total_objs {
+        return Err(DrawError::Export(format!(
+            "multipage PDF object count mismatch: expected {total_objs}, got {}",
+            offsets.len()
+        )));
+    }
+
+    let size = total_objs + 1;
+    let xref_offset = write_xref_table(&mut out, &offsets)?;
+    writeln!(
+        out,
+        "trailer\n<< /Size {size} /Root {OBJ_CATALOG} 0 R >>\nstartxref\n{xref_offset}\n%%EOF"
+    )
+    .map_err(io_export_err)?;
+
+    Ok(out)
+}
+
 pub(crate) fn write_xref_table(out: &mut Vec<u8>, offsets: &[usize]) -> Result<usize, DrawError> {
     use std::io::Write as _;
 
@@ -94,6 +478,16 @@ fn build_content_stream(sheet: &EvaluatedSheet) -> Result<String, DrawError> {
 pub(crate) fn build_content_stream_with_width(
     sheet: &EvaluatedSheet,
     text_width_pt: impl Fn(&str, f64) -> f64,
+) -> Result<String, DrawError> {
+    build_content_stream_with_text_encoder(sheet, text_width_pt, |content| {
+        format!("({})", PdfAsciiEscaped(content))
+    })
+}
+
+pub(crate) fn build_content_stream_with_text_encoder(
+    sheet: &EvaluatedSheet,
+    text_width_pt: impl Fn(&str, f64) -> f64,
+    encode_text_operand: impl Fn(&str) -> String,
 ) -> Result<String, DrawError> {
     let mut buf = String::with_capacity(sheet.primitives.len() * 64 + 128);
     writeln!(buf, "q\n1 J\n1 j").map_err(export_err)?;
@@ -194,7 +588,7 @@ pub(crate) fn build_content_stream_with_width(
                     ..
                 } => {
                     let h_pt = *height_mm * PT_PER_MM;
-                    let escaped = PdfAsciiEscaped(content);
+                    let text_operand = encode_text_operand(content);
                     let est_w_pt = text_width_pt(content, h_pt);
                     let px_pt = pos[0] * PT_PER_MM;
                     let py_pt = pos[1] * PT_PER_MM;
@@ -205,7 +599,7 @@ pub(crate) fn build_content_stream_with_width(
                     };
                     writeln!(
                         buf,
-                        "BT\n/F1 {} Tf\n1 0 0 1 {} {} Tm\n({escaped}) Tj\nET",
+                        "BT\n/F1 {} Tf\n1 0 0 1 {} {} Tm\n{text_operand} Tj\nET",
                         Fmt4(h_pt),
                         Fmt4(tx),
                         Fmt4(py_pt),
@@ -524,6 +918,124 @@ mod tests {
         let pdf_text = String::from_utf8_lossy(&pdf_a);
         assert!(pdf_text.contains(" c\n"));
         assert!(pdf_text.contains("\nh\nS\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn pdf_multipage_with_outlines_and_type1_fallback() -> Result<(), DrawError> {
+        use super::{PdfOutlineNode, to_pdf_multipage};
+
+        let make_sheet = |paper: PaperSize, label: &str| EvaluatedSheet {
+            paper,
+            orientation: PaperOrientation::Landscape,
+            width_mm: paper.dimensions_mm(PaperOrientation::Landscape).0,
+            height_mm: paper.dimensions_mm(PaperOrientation::Landscape).1,
+            title_block: TitleBlockSpec::default(),
+            primitives: vec![SheetPrimitive::Text {
+                pos: [25.0, 25.0],
+                height_mm: 4.0,
+                content: label.to_owned(),
+                layer: DrawingLayer::AnnoText,
+                align: TextAlign::Left,
+            }],
+            revision: RevisionId::new(1),
+            clip_regions: Vec::new(),
+        };
+
+        let sheets = vec![
+            make_sheet(PaperSize::IsoA3, "SHEET A-101"),
+            make_sheet(PaperSize::IsoA4, "SHEET S-201"),
+        ];
+        let outlines = vec![PdfOutlineNode {
+            title: "Architectural".to_owned(),
+            page_index: 0,
+            children: vec![
+                PdfOutlineNode {
+                    title: "A-101 Plan".to_owned(),
+                    page_index: 0,
+                    children: vec![],
+                },
+                PdfOutlineNode {
+                    title: "S-201 Framing".to_owned(),
+                    page_index: 1,
+                    children: vec![],
+                },
+            ],
+        }];
+
+        let pdf = to_pdf_multipage(&sheets, &outlines, None)?;
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/Count 2"));
+        assert!(text.contains("/Type /Outlines"));
+        assert!(text.contains("/PageMode /UseOutlines"));
+        assert!(text.contains("/Title (Architectural)"));
+        assert!(text.contains("/BaseFont /Helvetica"));
+
+        // Empty sheets and out-of-range outline page_index fail cleanly.
+        assert!(to_pdf_multipage(&[], &[], None).is_err());
+        let bad_outlines = vec![PdfOutlineNode {
+            title: "Invalid".to_owned(),
+            page_index: 5,
+            children: vec![],
+        }];
+        assert!(to_pdf_multipage(&sheets, &bad_outlines, None).is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "pdf-unicode")]
+    #[test]
+    fn pdf_multipage_embeds_unicode_cjk_type0_font_and_outlines() -> Result<(), DrawError> {
+        use super::{PdfOutlineNode, to_pdf_multipage};
+        use crate::pdf_unicode::test_font::build_test_ttf;
+
+        let text_a = "A-101 平面図 (Level 1)";
+        let text_b = "S-201 構造図 \u{1F3D7}";
+        let all_chars: Vec<char> = text_a.chars().chain(text_b.chars()).collect();
+        let font = build_test_ttf(&all_chars);
+
+        let make_sheet = |content: &str| EvaluatedSheet {
+            paper: PaperSize::IsoA3,
+            orientation: PaperOrientation::Landscape,
+            width_mm: 420.0,
+            height_mm: 297.0,
+            title_block: TitleBlockSpec::default(),
+            primitives: vec![SheetPrimitive::Text {
+                pos: [40.0, 40.0],
+                height_mm: 4.0,
+                content: content.to_owned(),
+                layer: DrawingLayer::AnnoText,
+                align: TextAlign::Left,
+            }],
+            revision: RevisionId::new(2),
+            clip_regions: Vec::new(),
+        };
+
+        let sheets = vec![make_sheet(text_a), make_sheet(text_b)];
+        let outlines = vec![
+            PdfOutlineNode {
+                title: "建築 (Architecture)".to_owned(),
+                page_index: 0,
+                children: vec![],
+            },
+            PdfOutlineNode {
+                title: "構造 (Structure)".to_owned(),
+                page_index: 1,
+                children: vec![],
+            },
+        ];
+
+        let pdf_1 = to_pdf_multipage(&sheets, &outlines, Some(&font))?;
+        let pdf_2 = to_pdf_multipage(&sheets, &outlines, Some(&font))?;
+        assert_eq!(pdf_1, pdf_2);
+
+        let text = String::from_utf8_lossy(&pdf_1);
+        assert!(text.contains("/Subtype /Type0"));
+        assert!(text.contains("/Subtype /CIDFontType2"));
+        assert!(text.contains("/CIDToGIDMap /Identity"));
+        assert!(text.contains("/ToUnicode "));
+        assert!(!text.contains("/BaseFont /Helvetica"));
+        // UTF-16BE BOM encoded outline title for CJK bookmarks
+        assert!(text.contains("/Title <FEFF"));
         Ok(())
     }
 }

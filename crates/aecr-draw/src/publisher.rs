@@ -8,8 +8,12 @@ use cadr::brep::{BrepModel, SolidId};
 use serde::{Deserialize, Serialize};
 
 use crate::error::DrawError;
+use crate::export_pdf::PdfOutlineNode;
+use crate::export_pdf_a::{
+    PdfA2bArtifact, PdfA2bBinderOptions, PdfA2bOptions, to_pdf_a2b_multipage,
+};
 use crate::keynote::push_csv_field;
-use crate::sheet::{DrawingSheet, SheetFormat};
+use crate::sheet::{DrawingSheet, EvaluatedSheet, SheetFormat};
 
 /// Single revision entry recorded in a sheet issue history.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -286,6 +290,105 @@ pub fn publish_sheet_set_with_model(
     ))
 }
 
+/// Configuration options for publishing a multi-sheet ISO 19005-2 PDF/A-2b drawing binder.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BinderPublishOptions {
+    /// Optional binder title override written to XMP `<dc:title>` and PDF `/Info`.
+    pub title: Option<String>,
+    /// Optional binder author override written to XMP `<dc:creator>` and PDF `/Info`.
+    pub author: Option<String>,
+    /// Optional TrueType/OpenType font bytes for Type0 `CIDFontType2` Unicode subset embedding.
+    pub font_bytes: Option<Vec<u8>>,
+    /// Base PDF/A-2b signature placeholder and signing metadata options (placed on page 1).
+    pub pdf_a: PdfA2bOptions,
+}
+
+/// Evaluates every [`DrawingSheet`] against `brep`/`solids`/`pig`, constructs hierarchical
+/// `/Outlines` grouped by discipline prefix (`drawing_no` before `'-'`), and exports a
+/// deterministic multi-page ISO 19005-2 PDF/A-2b binder artifact.
+pub fn publish_pdf_binder(
+    sheets: &[DrawingSheet],
+    brep: &BrepModel,
+    solids: &[SolidId],
+    pig: Option<&PigGraph>,
+    options: &BinderPublishOptions,
+) -> Result<(Vec<EvaluatedSheet>, PdfA2bArtifact), DrawError> {
+    if sheets.is_empty() {
+        return Err(DrawError::EmptyDrawing);
+    }
+
+    let mut evaluated_sheets = Vec::with_capacity(sheets.len());
+    for sheet in sheets {
+        let mut sheet_copy = sheet.clone();
+        evaluated_sheets.push(sheet_copy.rebuild(brep, solids, pig)?);
+    }
+
+    let outlines = build_discipline_outlines(&evaluated_sheets);
+    let binder_opts = PdfA2bBinderOptions {
+        title: options.title.clone(),
+        author: options.author.clone(),
+        outlines,
+        font_bytes: options.font_bytes.clone(),
+        pdf_a: options.pdf_a.clone(),
+    };
+
+    let artifact = to_pdf_a2b_multipage(&evaluated_sheets, &binder_opts)?;
+    Ok((evaluated_sheets, artifact))
+}
+
+fn build_discipline_outlines(sheets: &[EvaluatedSheet]) -> Vec<PdfOutlineNode> {
+    let mut group_order: Vec<String> = Vec::new();
+    let mut group_children: BTreeMap<String, Vec<PdfOutlineNode>> = BTreeMap::new();
+
+    for (page_index, sheet) in sheets.iter().enumerate() {
+        let drawing_no = sheet.title_block.drawing_no.trim();
+        let drawing_title = sheet.title_block.drawing_title.trim();
+        let discipline = discipline_prefix(drawing_no);
+
+        let child_title = match (drawing_no.is_empty(), drawing_title.is_empty()) {
+            (false, false) => format!("{drawing_no} - {drawing_title}"),
+            (false, true) => drawing_no.to_owned(),
+            (true, false) => drawing_title.to_owned(),
+            (true, true) => format!("Sheet {}", page_index + 1),
+        };
+
+        if !group_children.contains_key(&discipline) {
+            group_order.push(discipline.clone());
+        }
+        group_children
+            .entry(discipline)
+            .or_default()
+            .push(PdfOutlineNode {
+                title: child_title,
+                page_index,
+                children: Vec::new(),
+            });
+    }
+
+    let mut outlines = Vec::with_capacity(group_order.len());
+    for discipline in group_order {
+        if let Some(children) = group_children.remove(&discipline) {
+            let first_page = children.first().map_or(0, |c| c.page_index);
+            outlines.push(PdfOutlineNode {
+                title: discipline,
+                page_index: first_page,
+                children,
+            });
+        }
+    }
+    outlines
+}
+
+fn discipline_prefix(drawing_no: &str) -> String {
+    if let Some((prefix, _)) = drawing_no.split_once('-') {
+        let trimmed = prefix.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_ascii_uppercase();
+        }
+    }
+    "GENERAL".to_owned()
+}
+
 fn format_artifact_filename(sheet_number: &str, format: SheetFormat) -> String {
     let suffix = match format {
         SheetFormat::Svg => ".svg",
@@ -454,6 +557,53 @@ mod tests {
         // Empty sheets or empty formats return an error.
         assert!(publish_sheet_set(&[], &issues, &formats).is_err());
         assert!(publish_sheet_set(&sheets, &issues, &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn publish_pdf_binder_groups_outlines_by_discipline_prefix() -> Result<(), DrawError> {
+        use cadr::brep::BrepModel;
+
+        use super::{BinderPublishOptions, publish_pdf_binder};
+
+        let sheets = vec![
+            sample_wall_sheet("A-101", "GROUND FLOOR PLAN")?,
+            sample_wall_sheet("A-102", "LEVEL 01 FLOOR PLAN")?,
+            sample_wall_sheet("S-201", "FOUNDATION PLAN")?,
+            sample_wall_sheet("COVER", "PROJECT COVER")?,
+        ];
+        let brep = BrepModel::new();
+        let opts = BinderPublishOptions {
+            title: Some("CIVIC PAVILION BINDER".to_owned()),
+            author: Some("A. ARCHITECT".to_owned()),
+            font_bytes: None,
+            pdf_a: crate::export_pdf_a::PdfA2bOptions::default(),
+        };
+
+        let (evaluated_1, artifact_1) = publish_pdf_binder(&sheets, &brep, &[], None, &opts)?;
+        let (evaluated_2, artifact_2) = publish_pdf_binder(&sheets, &brep, &[], None, &opts)?;
+
+        assert_eq!(evaluated_1.len(), 4);
+        assert_eq!(evaluated_2.len(), 4);
+        assert_eq!(artifact_1.bytes, artifact_2.bytes);
+        assert_eq!(artifact_1.content_sha256, artifact_2.content_sha256);
+
+        let text = String::from_utf8_lossy(&artifact_1.bytes);
+        assert!(text.contains("/Count 4"));
+        assert!(text.contains("/Type /Outlines"));
+        assert!(text.contains("/Title (A)"));
+        assert!(text.contains("/Title (A-101 - GROUND FLOOR PLAN)"));
+        assert!(text.contains("/Title (A-102 - LEVEL 01 FLOOR PLAN)"));
+        assert!(text.contains("/Title (S)"));
+        assert!(text.contains("/Title (S-201 - FOUNDATION PLAN)"));
+        assert!(text.contains("/Title (GENERAL)"));
+        assert!(text.contains("/Title (COVER - PROJECT COVER)"));
+
+        // Empty sheet list returns EmptyDrawing.
+        assert!(matches!(
+            publish_pdf_binder(&[], &brep, &[], None, &opts),
+            Err(DrawError::EmptyDrawing)
+        ));
         Ok(())
     }
 }

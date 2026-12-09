@@ -16,6 +16,8 @@ pub mod keynote;
 pub mod layers;
 pub mod opening_schedule;
 pub mod paper;
+#[cfg(feature = "pdf-unicode")]
+pub mod pdf_unicode;
 pub mod publisher;
 pub mod schedule;
 pub mod scope_box;
@@ -45,10 +47,12 @@ pub use dimension::{
 };
 pub use error::DrawError;
 pub use export_dxf::{DxfVersion, to_dxf};
-pub use export_pdf::to_pdf;
+pub use export_pdf::{
+    PdfOutlineNode, encode_pdf_text_string, to_pdf, to_pdf_multipage, write_outlines_objects,
+};
 pub use export_pdf_a::{
-    PdfA2bArtifact, PdfA2bOptions, compute_pdf_byterange_sha256, embed_signature_contents,
-    to_pdf_a2b,
+    PdfA2bArtifact, PdfA2bBinderOptions, PdfA2bOptions, compute_pdf_byterange_sha256,
+    embed_signature_contents, to_pdf_a2b, to_pdf_a2b_multipage,
 };
 pub use export_svg::{primitives_to_svg_fragment, to_svg};
 pub use hatch::{HatchPattern, hatch_cut_loops};
@@ -66,14 +70,18 @@ pub use paper::{
     DrawingScale, PaperOrientation, PaperSize, RevisionCloudMetadata, SheetPrimitive, TextAlign,
     TitleBlockSpec, generate_scale_bar, generate_title_block,
 };
+#[cfg(feature = "pdf-unicode")]
+pub use pdf_unicode::{SubsetFontPlan, TYPE0_OBJECT_COUNT};
 pub use publisher::{
-    BatchPublishItem, BatchPublishReport, PublishedArtifact, RevisionCloud, RevisionEntry,
-    SheetIssueRecord, TransmittalMatrix, TransmittalRow, publish_sheet_set,
-    publish_sheet_set_with_model,
+    BatchPublishItem, BatchPublishReport, BinderPublishOptions, PublishedArtifact, RevisionCloud,
+    RevisionEntry, SheetIssueRecord, TransmittalMatrix, TransmittalRow, publish_pdf_binder,
+    publish_sheet_set, publish_sheet_set_with_model,
 };
 pub use schedule::{
-    ScheduleColumn, ScheduleRow, ScheduleSpec, ScheduleTable, ScheduleValue,
-    apply_schedule_cell_edit, compile_schedule, evaluate_formula,
+    ConditionalCellStyle, ConditionalFormatOp, ConditionalFormatRule, GroupedScheduleSpec,
+    GroupedScheduleTable, ScheduleColumn, ScheduleGroupSection, ScheduleRow, ScheduleSpec,
+    ScheduleTable, ScheduleValue, apply_schedule_cell_edit, compile_grouped_schedule,
+    compile_schedule, evaluate_conditional_rule, evaluate_formula,
 };
 pub use scope_box::{
     CropAnnotationMode, ScopeBox, ViewportClipRegion, clip_polygon_to_convex_polygon,

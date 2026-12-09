@@ -8,13 +8,19 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = ["pdf-unicode"]
+pdf-unicode = ["dep:ttf-parser", "dep:subsetter"]
+
 [dependencies]
 aecr-arch = { workspace = true }
 aecr-pig = { workspace = true }
 cadr = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+subsetter = { version = "0.2", default-features = false, optional = true }
 thiserror = { workspace = true }
+ttf-parser = { version = "0.25", optional = true }
 
 [dev-dependencies]
 aecr-cost = { workspace = true }
