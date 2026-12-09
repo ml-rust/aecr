@@ -24,4 +24,16 @@ pub enum CoordinationError {
     /// Invalid linked model, coordinate system, clash rule, or missing clash identifier.
     #[error("invalid coordination model: {0}")]
     InvalidModel(String),
+
+    /// Outbound HTTP transport, status, or response-size error during BCF 3.0 REST exchange.
+    #[error("HTTP error: {0}")]
+    Http(String),
+
+    /// Authentication or authorization failure (HTTP 401 / 403) from a BCF 3.0 REST server.
+    #[error("authentication error: {0}")]
+    Auth(String),
+
+    /// Invalid configuration, URL, identifier, or input parameter.
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
 }

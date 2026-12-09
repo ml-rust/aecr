@@ -98,14 +98,17 @@ ifcr = { workspace = true, default-features = false }
 matlr = { workspace = true }
 mepr = { workspace = true, default-features = false }
 rayon = { version = "1.12", optional = true }
+reqwest = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sonic-rs = { workspace = true }
 thiserror = { workspace = true }
+url = { workspace = true, optional = true }
 zerompk = { workspace = true }
 
 [dev-dependencies]
 fluxbench = "0.2"
+tokio = { workspace = true }
 
 [[bench]]
 name = "tower_scale"
@@ -125,6 +128,7 @@ cuda = ["aecr-pig/cuda", "cadr/cuda", "ifcr/cuda"]
 wgpu = ["aecr-pig/wgpu", "cadr/wgpu", "ifcr/wgpu", "view", "aecr-view/wgpu"]
 store = ["aecr-pig/store"]
 server = ["aecr-sync/server"]
+bcf-rest = ["dep:reqwest", "dep:url"]
 
 [lints]
 workspace = true

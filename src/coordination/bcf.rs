@@ -15,6 +15,9 @@ use crate::xml::{XmlElem, parse_xml_document, xml_escape};
 use super::clash::{ClashKind, ClashRecord};
 use super::error::CoordinationError;
 
+#[cfg(feature = "bcf-rest")]
+pub use super::bcf_rest::{BcfRestClient, BcfRestConfig, RedactedToken};
+
 const ZIP_LFH_SIG: u32 = 0x0403_4b50;
 const ZIP_CDH_SIG: u32 = 0x0201_4b50;
 const ZIP_EOCD_SIG: u32 = 0x0605_4b50;
