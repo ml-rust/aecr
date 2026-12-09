@@ -4,11 +4,13 @@ use std::collections::{HashMap, VecDeque};
 use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
+use solvr::optimize::bisect_predicate;
 
 use crate::error::CivilError;
 
 const GRAVITY_MS2: f64 = 9.806_65;
 const MAX_NORMAL_DEPTH_RATIO: f64 = 0.938;
+const NORMAL_DEPTH_BISECT_ITERATIONS: usize = 50;
 
 /// Junction structure (manhole, catch basin, or outfall) in a [`PipeNetwork`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -664,19 +666,15 @@ fn solve_circular_normal_flow(
     }
 
     let sqrt_s = slope.sqrt();
-    let mut lo = 0.0;
-    let mut hi = MAX_NORMAL_DEPTH_RATIO * diameter_m;
-    for _ in 0..50 {
-        let mid = 0.5 * (lo + hi);
-        let (_a, k) = circular_conveyance(diameter_m, manning_n, mid);
-        let q = k * sqrt_s;
-        if q < design_flow_m3s {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    let y_n = 0.5 * (lo + hi);
+    let y_n = bisect_predicate(
+        |mid| {
+            let (_a, k) = circular_conveyance(diameter_m, manning_n, mid);
+            k * sqrt_s < design_flow_m3s
+        },
+        0.0,
+        MAX_NORMAL_DEPTH_RATIO * diameter_m,
+        NORMAL_DEPTH_BISECT_ITERATIONS,
+    );
     let (area, k) = circular_conveyance(diameter_m, manning_n, y_n);
     let vel = if area > 1e-15 {
         design_flow_m3s / area

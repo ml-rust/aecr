@@ -2,6 +2,7 @@
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use solvr::optimize::bisect_predicate;
 
 use crate::alignment::{Alignment3D, HorizontalAlignment, VerticalProfile};
 use crate::error::CivilError;
@@ -10,6 +11,7 @@ use crate::tin::{TinSurface, orient2d};
 const AREA_EPS: f64 = 1e-12;
 const CURB_FACE_BATTER_M: f64 = 0.005;
 const DAYLIGHT_MIN_OFFSET_M: f64 = 0.01;
+const DAYLIGHT_BISECT_ITERATIONS: usize = 28;
 
 /// Parametric cross-section component placed on the left or right side of a corridor centerline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -668,21 +670,13 @@ fn solve_corridor_daylight(
         match eval_gap(d_curr) {
             Some((gap_curr, z_curr)) => {
                 if gap_curr <= 0.0 {
-                    let mut lo = d_prev;
-                    let mut hi = d_curr;
-                    for _ in 0..28 {
-                        let mid = 0.5 * (lo + hi);
-                        if let Some((g_mid, _)) = eval_gap(mid) {
-                            if g_mid > 0.0 {
-                                lo = mid;
-                            } else {
-                                hi = mid;
-                            }
-                        } else {
-                            hi = mid;
-                        }
-                    }
-                    let d_star = (0.5 * (lo + hi)).max(DAYLIGHT_MIN_OFFSET_M.min(max_width_m));
+                    let d_root = bisect_predicate(
+                        |d| matches!(eval_gap(d), Some((g_mid, _)) if g_mid > 0.0),
+                        d_prev,
+                        d_curr,
+                        DAYLIGHT_BISECT_ITERATIONS,
+                    );
+                    let d_star = d_root.max(DAYLIGHT_MIN_OFFSET_M.min(max_width_m));
                     let z_star = existing
                         .sample_elevation(
                             hinge_xy[0] + d_star * dir[0],

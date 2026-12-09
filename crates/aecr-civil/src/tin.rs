@@ -9,11 +9,14 @@ use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
 use numr::tensor::Tensor;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use solvr::optimize::bisect_predicate;
 use solvr::spatial::DelaunayAlgorithms;
 
 use crate::error::CivilError;
 
 const GEOM_EPS: f64 = 1e-9;
+/// Bisection steps used to refine the batter daylight distance.
+const DAYLIGHT_BISECT_ITERATIONS: usize = 60;
 const AREA_EPS: f64 = 1e-14;
 const DUP_XY_EPS: f64 = 1e-11;
 
@@ -1103,6 +1106,8 @@ fn find_daylight_point(
         Some((gap, z_ext))
     };
 
+    let gap_positive = |d: f64| matches!(eval_gap(d), Some((gap, _)) if gap > 0.0);
+
     let steps = 256_usize;
     let step_d = diag / steps as f64;
     let mut d_prev = 0.0;
@@ -1111,7 +1116,8 @@ fn find_daylight_point(
         match eval_gap(d_curr) {
             Some((gap_curr, z_curr)) => {
                 if gap_curr <= 0.0 {
-                    let d_star = bisect_daylight_distance(&eval_gap, d_prev, d_curr);
+                    let d_star =
+                        bisect_predicate(gap_positive, d_prev, d_curr, DAYLIGHT_BISECT_ITERATIONS);
                     let px = origin[0] + d_star * dir[0];
                     let py = origin[1] + d_star * dir[1];
                     let pz = existing.sample_elevation(px, py).unwrap_or(z_curr);
@@ -1134,7 +1140,8 @@ fn find_daylight_point(
                 if let Some((gap_edge, _)) = eval_gap(lo)
                     && gap_edge <= 0.0
                 {
-                    let d_star = bisect_daylight_distance(&eval_gap, d_prev, lo);
+                    let d_star =
+                        bisect_predicate(gap_positive, d_prev, lo, DAYLIGHT_BISECT_ITERATIONS);
                     let px = origin[0] + d_star * dir[0];
                     let py = origin[1] + d_star * dir[1];
                     let pz = existing.sample_elevation(px, py).ok_or_else(|| {
@@ -1156,25 +1163,6 @@ fn find_daylight_point(
         "batter slope 1:{slope_h_to_v} from pad vertex ({}, {}) failed to daylight within terrain extent",
         origin[0], origin[1]
     )))
-}
-
-fn bisect_daylight_distance<F>(eval_gap: &F, mut lo: f64, mut hi: f64) -> f64
-where
-    F: Fn(f64) -> Option<(f64, f64)>,
-{
-    for _ in 0..60 {
-        let mid = 0.5 * (lo + hi);
-        if let Some((gap_mid, _)) = eval_gap(mid) {
-            if gap_mid > 0.0 {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        } else {
-            hi = mid;
-        }
-    }
-    0.5 * (lo + hi)
 }
 
 pub(crate) fn point_in_or_on_polygon(p: [f64; 2], poly: &[[f64; 2]]) -> bool {

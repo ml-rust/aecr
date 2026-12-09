@@ -1,10 +1,14 @@
 //! 3D feature lines, site grading to surface/elevation/distance, and cut-fill balancing.
 
 use serde::{Deserialize, Serialize};
+use solvr::optimize::bisect_predicate;
 
 use crate::earthworks::{EarthworkSummary, compute_cut_fill_tin};
 use crate::error::CivilError;
 use crate::tin::{TinSurface, barycentric_2d, orient2d};
+
+/// Bisection steps used to refine the batter daylight distance.
+const DAYLIGHT_BISECT_ITERATIONS: usize = 48;
 
 const DUP_XY_EPS: f64 = 1e-9;
 const AREA_EPS: f64 = 1e-12;
@@ -583,6 +587,8 @@ fn project_daylight_vertex(
                 Some((gap, z_ext))
             };
 
+            let gap_positive = |d: f64| matches!(eval_gap(d), Some((gap, _)) if gap > 0.0);
+
             let steps = 256usize;
             let step_d = diag / steps as f64;
             let mut d_prev = 0.0;
@@ -591,7 +597,12 @@ fn project_daylight_vertex(
                 match eval_gap(d_curr) {
                     Some((gap_curr, z_curr)) => {
                         if gap_curr <= 0.0 {
-                            let d_star = bisect_gap(&eval_gap, d_prev, d_curr);
+                            let d_star = bisect_predicate(
+                                gap_positive,
+                                d_prev,
+                                d_curr,
+                                DAYLIGHT_BISECT_ITERATIONS,
+                            );
                             let px = pt[0] + d_star * dir[0];
                             let py = pt[1] + d_star * dir[1];
                             let pz = existing.sample_elevation(px, py).unwrap_or(z_curr);
@@ -613,7 +624,12 @@ fn project_daylight_vertex(
                         if let Some((gap_edge, z_edge)) = eval_gap(lo)
                             && gap_edge <= 0.0
                         {
-                            let d_star = bisect_gap(&eval_gap, d_prev, lo);
+                            let d_star = bisect_predicate(
+                                gap_positive,
+                                d_prev,
+                                lo,
+                                DAYLIGHT_BISECT_ITERATIONS,
+                            );
                             let px = pt[0] + d_star * dir[0];
                             let py = pt[1] + d_star * dir[1];
                             let pz = existing.sample_elevation(px, py).unwrap_or(z_edge);
@@ -632,25 +648,6 @@ fn project_daylight_vertex(
             )))
         }
     }
-}
-
-fn bisect_gap<F>(eval_gap: &F, mut lo: f64, mut hi: f64) -> f64
-where
-    F: Fn(f64) -> Option<(f64, f64)>,
-{
-    for _ in 0..48 {
-        let mid = 0.5 * (lo + hi);
-        if let Some((gap_mid, _)) = eval_gap(mid) {
-            if gap_mid > 0.0 {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        } else {
-            hi = mid;
-        }
-    }
-    0.5 * (lo + hi)
 }
 
 fn build_graded_tin(

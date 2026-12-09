@@ -7,6 +7,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- `workspace`: upgrade `solvr` to `0.6.3`.
+
 ## [0.28.0] - 2026-12-09
 
 ### Added
