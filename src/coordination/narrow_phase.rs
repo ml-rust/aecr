@@ -447,9 +447,10 @@ fn eval_tris_tris(
 
     let mut max_pen = 0.0_f64;
     let mut hit_pts = Vec::new();
+    let mut scratch: Vec<usize> = Vec::new();
 
     for (ta, box_a) in tris_a.iter().zip(&boxes_a) {
-        for (ib, gap) in bvh_candidates(&bvh_b, &boxes_b, box_a, TRI_TOUCH_GAP_M) {
+        for (ib, gap) in bvh_candidates(&bvh_b, &boxes_b, box_a, TRI_TOUCH_GAP_M, &mut scratch) {
             let Some(tb) = tris_b.get(ib) else {
                 continue;
             };
@@ -491,7 +492,7 @@ fn eval_tris_tris(
     let mut min_dist = f64::INFINITY;
     let mut best_pt = [0.0; 3];
     for (ta, box_a) in tris_a.iter().zip(&boxes_a) {
-        for (ib, gap) in bvh_candidates(&bvh_b, &boxes_b, box_a, clearance_m) {
+        for (ib, gap) in bvh_candidates(&bvh_b, &boxes_b, box_a, clearance_m, &mut scratch) {
             let Some(tb) = tris_b.get(ib) else {
                 continue;
             };
@@ -516,16 +517,21 @@ fn eval_tris_tris(
 
 /// Ascending indices of the triangles in `bvh` whose boxes may lie within `gap_m` of `box_a`,
 /// each with its exact Euclidean box gap to `box_a`.
+///
+/// `scratch` is overwritten with the query indices and borrowed by the returned iterator, so one
+/// buffer serves every call; drop the iterator before the next call.
 fn bvh_candidates<'a>(
     bvh: &TriangleBvh,
     boxes: &'a [BvhAabb],
     box_a: &'a BvhAabb,
     gap_m: f64,
+    scratch: &'a mut Vec<usize>,
 ) -> impl Iterator<Item = (usize, f64)> + 'a {
     let query = box_a.expanded(query_pad(gap_m, box_a));
-    bvh.aabb_query(&query)
-        .into_iter()
-        .filter_map(move |ib| Some((ib, aabb_gap(box_a, boxes.get(ib)?))))
+    bvh.aabb_query_into(&query, scratch);
+    scratch
+        .iter()
+        .filter_map(move |&ib| Some((ib, aabb_gap(box_a, boxes.get(ib)?))))
 }
 
 /// Query-box padding covering `gap_m` plus rounding at the magnitude of `bounds`.

@@ -238,6 +238,7 @@ impl TwoLevelBvh {
             max_dist * max_dist
         };
         let mut best_hit: Option<ClosestSurfaceHit> = None;
+        let mut scratch: Vec<usize> = Vec::new();
 
         traverse_closest_bvh(
             &self.tlas.nodes,
@@ -264,7 +265,13 @@ impl TwoLevelBvh {
                     let Some(blas) = self.blas_pool.get(inst.blas_idx as usize) else {
                         continue;
                     };
-                    blas.closest_point_world(point, inst, best_dist_sq, &mut best_hit);
+                    blas.closest_point_world(
+                        point,
+                        inst,
+                        best_dist_sq,
+                        &mut best_hit,
+                        &mut scratch,
+                    );
                     *found = best_hit.is_some();
                 }
             },

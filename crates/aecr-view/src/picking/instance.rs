@@ -158,6 +158,7 @@ impl Blas {
         inst: &TlasInstance,
         best_dist_sq: &mut f64,
         best_hit: &mut Option<ClosestSurfaceHit>,
+        scratch: &mut Vec<usize>,
     ) {
         let local_point = transform_point3_f64(inst.world_to_local, point);
         if !is_finite3(local_point) {
@@ -170,7 +171,8 @@ impl Blas {
         let radius = norm_sq3(sub3(point, seed_world)).min(*best_dist_sq).sqrt();
         let query = local_search_box(inst.world_to_local, local_point, radius);
 
-        for idx in self.bvh.aabb_query(&query) {
+        self.bvh.aabb_query_into(&query, scratch);
+        for &idx in scratch.iter() {
             let Some(tri) = self.triangles.get(idx) else {
                 continue;
             };
