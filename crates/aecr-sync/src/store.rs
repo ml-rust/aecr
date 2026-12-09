@@ -3,9 +3,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use aecr_pig::CommandBus;
+use aecr_pig::{CommandBus, ContentHash, RevisionId};
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
+use serde::{Deserialize, Serialize};
 
+use crate::delta::DeltaEnvelope;
 use crate::error::SyncError;
 use crate::iso19650::ContainerMetadata;
 use crate::room::SyncRoomState;
@@ -20,6 +22,32 @@ const META: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("sync_meta")
 const ROOMS_BUS: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("rooms_bus");
 const ROOMS_WORKSETS: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("rooms_worksets");
 const ROOMS_METADATA: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("rooms_metadata");
+const OFFLINE_OUTBOX: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("offline_outbox");
+const PROJECT_BRANCHES: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("project_branches");
+
+/// Durable offline delta outbox entry awaiting delivery to a remote synchronization server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OutboxEntry {
+    /// Monotonic sequence identifier ordering queued outbox entries.
+    pub seq: u64,
+    /// Target project room identifier.
+    pub project_id: String,
+    /// Pending Merkle-DAG delta envelope to synchronize upon reconnect.
+    pub envelope: DeltaEnvelope,
+}
+
+/// Persisted named branch tip for offline branching and 3-way Merkle merges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchTip {
+    /// Human-readable branch name (for example, `"main"` or `"option-a"`).
+    pub name: String,
+    /// Current PIG Merkle root hash at the branch tip.
+    pub root_hash: ContentHash,
+    /// Current PIG revision counter at the branch tip.
+    pub revision: RevisionId,
+    /// Common ancestor PIG Merkle root hash from which this branch diverged.
+    pub base_root_hash: ContentHash,
+}
 
 /// Single server-owned `redb` database persisting project rooms, workset leases/requests, and
 /// ISO 19650 container metadata across server restarts.
@@ -224,6 +252,97 @@ impl SyncServerStore {
         write_txn.commit().map_err(store_err)?;
         Ok(existed)
     }
+
+    /// Appends `envelope` to the durable offline outbox for `project_id`, returning the assigned
+    /// monotonic [`OutboxEntry`].
+    pub fn enqueue_outbox(
+        &self,
+        project_id: &str,
+        envelope: &DeltaEnvelope,
+    ) -> Result<OutboxEntry, SyncError> {
+        let write_txn = self.db.begin_write().map_err(store_err)?;
+        let entry = {
+            let mut tbl = write_txn.open_table(OFFLINE_OUTBOX).map_err(store_err)?;
+            let next_seq = match tbl.last().map_err(store_err)? {
+                Some((last_key, _)) => last_key.value().saturating_add(1),
+                None => 1,
+            };
+            let entry = OutboxEntry {
+                seq: next_seq,
+                project_id: project_id.to_owned(),
+                envelope: envelope.clone(),
+            };
+            let bytes = encode_json(&entry)?;
+            tbl.insert(next_seq, bytes.as_slice()).map_err(store_err)?;
+            entry
+        };
+        write_txn.commit().map_err(store_err)?;
+        Ok(entry)
+    }
+
+    /// Lists all pending offline outbox entries in ascending [`OutboxEntry::seq`] order.
+    pub fn list_outbox(&self) -> Result<Vec<OutboxEntry>, SyncError> {
+        let read_txn = self.db.begin_read().map_err(store_err)?;
+        let tbl = match read_txn.open_table(OFFLINE_OUTBOX) {
+            Ok(tbl) => tbl,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(err) => return Err(store_err(err)),
+        };
+        let mut out = Vec::new();
+        for item in tbl.iter().map_err(store_err)? {
+            let (_, val_guard) = item.map_err(store_err)?;
+            out.push(decode_json(val_guard.value())?);
+        }
+        Ok(out)
+    }
+
+    /// Acknowledges and removes outbox entry `seq`, returning `true` if the entry existed.
+    pub fn ack_outbox(&self, seq: u64) -> Result<bool, SyncError> {
+        let write_txn = self.db.begin_write().map_err(store_err)?;
+        let existed = {
+            let mut tbl = write_txn.open_table(OFFLINE_OUTBOX).map_err(store_err)?;
+            tbl.remove(seq).map_err(store_err)?.is_some()
+        };
+        write_txn.commit().map_err(store_err)?;
+        Ok(existed)
+    }
+
+    /// Persists or updates a named [`BranchTip`] under `project_id`.
+    pub fn save_branch_tip(&self, project_id: &str, tip: &BranchTip) -> Result<(), SyncError> {
+        let key = branch_storage_key(project_id, &tip.name);
+        let bytes = encode_json(tip)?;
+        let write_txn = self.db.begin_write().map_err(store_err)?;
+        {
+            let mut tbl = write_txn.open_table(PROJECT_BRANCHES).map_err(store_err)?;
+            tbl.insert(key.as_str(), bytes.as_slice())
+                .map_err(store_err)?;
+        }
+        write_txn.commit().map_err(store_err)?;
+        Ok(())
+    }
+
+    /// Lists all persisted [`BranchTip`] entries for `project_id` sorted by branch name.
+    pub fn list_branch_tips(&self, project_id: &str) -> Result<Vec<BranchTip>, SyncError> {
+        let read_txn = self.db.begin_read().map_err(store_err)?;
+        let tbl = match read_txn.open_table(PROJECT_BRANCHES) {
+            Ok(tbl) => tbl,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(err) => return Err(store_err(err)),
+        };
+        let prefix = format!("{project_id}\0");
+        let mut tips = Vec::new();
+        for item in tbl.iter().map_err(store_err)? {
+            let (key_guard, val_guard) = item.map_err(store_err)?;
+            if key_guard.value().starts_with(&prefix) {
+                tips.push(decode_json(val_guard.value())?);
+            }
+        }
+        Ok(tips)
+    }
+}
+
+fn branch_storage_key(project_id: &str, branch_name: &str) -> String {
+    format!("{project_id}\0{branch_name}")
 }
 
 fn ensure_initialized(db: &redb::Database) -> Result<(), SyncError> {
@@ -259,6 +378,8 @@ fn ensure_initialized(db: &redb::Database) -> Result<(), SyncError> {
                 let _ = write_txn.open_table(ROOMS_BUS).map_err(store_err)?;
                 let _ = write_txn.open_table(ROOMS_WORKSETS).map_err(store_err)?;
                 let _ = write_txn.open_table(ROOMS_METADATA).map_err(store_err)?;
+                let _ = write_txn.open_table(OFFLINE_OUTBOX).map_err(store_err)?;
+                let _ = write_txn.open_table(PROJECT_BRANCHES).map_err(store_err)?;
                 let ver_bytes = SYNC_STORE_SCHEMA_VERSION.to_le_bytes();
                 meta_tbl
                     .insert(META_FORMAT_VERSION, ver_bytes.as_slice())
@@ -290,10 +411,11 @@ mod tests {
 
     use aecr_pig::{
         ActorId, Command, CommandBus, ContentHash, ElementGuid, NodeId, NodeKind, NodePayload,
-        PigNode,
+        PigNode, RevisionId,
     };
 
-    use super::SyncServerStore;
+    use super::{BranchTip, SyncServerStore};
+    use crate::delta::export_delta;
     use crate::error::SyncError;
     use crate::iso19650::{ContainerId, ContainerMetadata};
     use crate::room::SyncRoomState;
@@ -389,6 +511,98 @@ mod tests {
 
         assert!(reopened.delete_room("prj-1")?);
         assert!(reopened.load_room("prj-1")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn offline_outbox_and_branch_tips_persist_across_redb_reopen() -> Result<(), SyncError> {
+        let db_file = TempDbGuard::new("outbox_branches");
+        let alice = ActorId::new("alice");
+
+        let mut bus = CommandBus::new();
+        let base_root = bus.graph().root_hash();
+        let _ = bus.apply(
+            alice,
+            1_500,
+            Command::UpsertNode {
+                node: PigNode {
+                    id: NodeId(42),
+                    guid: ElementGuid::from_seed(b"outbox-node-42"),
+                    name: "Beam-42".to_owned(),
+                    kind: NodeKind::SolidFeature,
+                    inputs: Vec::new(),
+                    anchors: Vec::new(),
+                    payload: NodePayload::BoxSolid {
+                        origin: [0.0, 0.0, 3.0],
+                        size: [5.0, 0.3, 0.5],
+                    },
+                    content_hash: ContentHash::ZERO,
+                },
+            },
+        )?;
+        let tip_root = bus.graph().root_hash();
+        let tip_rev = bus.graph().revision();
+        let envelope = export_delta(&bus, base_root)?;
+
+        let first_seq;
+        {
+            let store = SyncServerStore::open(&db_file.0)?;
+            assert!(store.list_outbox()?.is_empty());
+            assert!(store.list_branch_tips("prj-outbox")?.is_empty());
+
+            let e1 = store.enqueue_outbox("prj-outbox", &envelope)?;
+            let e2 = store.enqueue_outbox("prj-outbox", &envelope)?;
+            assert_eq!(e1.seq, 1);
+            assert_eq!(e2.seq, 2);
+            first_seq = e1.seq;
+
+            store.save_branch_tip(
+                "prj-outbox",
+                &BranchTip {
+                    name: "main".to_owned(),
+                    root_hash: tip_root,
+                    revision: tip_rev,
+                    base_root_hash: base_root,
+                },
+            )?;
+            store.save_branch_tip(
+                "prj-outbox",
+                &BranchTip {
+                    name: "design-alt".to_owned(),
+                    root_hash: tip_root,
+                    revision: RevisionId(tip_rev.0 + 1),
+                    base_root_hash: base_root,
+                },
+            )?;
+        }
+
+        let reopened = SyncServerStore::open(&db_file.0)?;
+        let queued = reopened.list_outbox()?;
+        assert_eq!(queued.len(), 2);
+        assert_eq!(queued.first().map(|e| e.seq), Some(first_seq));
+        assert_eq!(
+            queued.first().map(|e| e.project_id.as_str()),
+            Some("prj-outbox")
+        );
+        assert_eq!(
+            queued.first().map(|e| e.envelope.target_root_hash),
+            Some(tip_root)
+        );
+
+        assert!(reopened.ack_outbox(first_seq)?);
+        assert!(!reopened.ack_outbox(first_seq)?);
+        let remaining = reopened.list_outbox()?;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining.first().map(|e| e.seq), Some(2));
+
+        let branches = reopened.list_branch_tips("prj-outbox")?;
+        assert_eq!(branches.len(), 2);
+        assert_eq!(
+            branches.first().map(|b| b.name.as_str()),
+            Some("design-alt")
+        );
+        assert_eq!(branches.get(1).map(|b| b.name.as_str()), Some("main"));
+        assert!(reopened.list_branch_tips("other-prj")?.is_empty());
         Ok(())
     }
 }

@@ -15,15 +15,15 @@ use aecr_pig::{
 use aecr_sync::{
     AcquireWorksetRequest, BorrowRequest, CdeState, ContainerId, ContainerMetadata,
     CreateProjectRequest, DeltaEnvelope, ForceRelinquishRequest, ForceRelinquishResponse,
-    GrantBorrowRequest, GrantBorrowResponse, HealthResponse, ListProjectsResponse, ProjectSummary,
-    PromoteContainerRequest, PromoteContainerResponse, PushDeltaRequest, PushDeltaResponse,
-    ReleaseWorksetRequest, RequestBorrowResponse, RoomStateResponse, SuitabilityCode,
-    SyncApplyOutcome, SyncEvent, SyncServer, SyncServerState, apply_delta, export_delta,
-    promote_to_published, promote_to_shared, serve_bound,
+    GrantBorrowRequest, GrantBorrowResponse, HealthResponse, ListProjectsResponse, PresenceFrame,
+    ProjectSummary, PromoteContainerRequest, PromoteContainerResponse, PushDeltaRequest,
+    PushDeltaResponse, ReleaseWorksetRequest, RequestBorrowResponse, RoomStateResponse,
+    SuitabilityCode, SyncApplyOutcome, SyncClientMessage, SyncEvent, SyncServer, SyncServerState,
+    apply_delta, export_delta, promote_to_published, promote_to_shared, serve_bound,
 };
 use axum::body::Bytes;
 use axum::http::{Method, Request, StatusCode, header};
-use futures_util::StreamExt as _;
+use futures_util::{SinkExt as _, StreamExt as _};
 use http_body_util::{BodyExt as _, Full};
 use hyper::client::conn::http1;
 use serde::Serialize;
@@ -1193,4 +1193,178 @@ async fn project_workset_queue_force_relinquish_and_remote_cde_promotion_persist
     assert_eq!(locked_acq, StatusCode::CONFLICT);
 
     http2.shutdown().await
+}
+
+#[tokio::test]
+async fn presence_twenty_concurrent_actors_sub_10ms_p99_zero_redb_writes_and_zero_dropped_events()
+-> TestResult {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use tokio::sync::Barrier;
+
+    const ACTOR_COUNT: usize = 20;
+
+    let db_guard = TempDbGuard::new("presence_20_actors");
+    let (base_bus, meta, base_root) = seeded_room()?;
+    let server = SyncServer::open(&db_guard.0)?;
+    let _ = server.create_room("presence-room", base_bus.clone(), meta)?;
+    let http = TestMultiServer::start(server).await?;
+
+    let ws_url = format!("ws://{}/v1/projects/presence-room/ws", http.addr);
+    let (mut observer_ws, _) = connect_async(&ws_url).await?;
+    assert!(matches!(
+        next_ws_event(&mut observer_ws).await?,
+        SyncEvent::Welcome { .. }
+    ));
+
+    let mut actor_sockets = Vec::with_capacity(ACTOR_COUNT);
+    for _ in 0..ACTOR_COUNT {
+        let (mut ws, _) = connect_async(&ws_url).await?;
+        assert!(matches!(
+            next_ws_event(&mut ws).await?,
+            SyncEvent::Welcome { .. }
+        ));
+        actor_sockets.push(ws);
+    }
+
+    // Snapshot raw redb bytes before the presence burst to verify zero persistent writes.
+    let db_bytes_before = std::fs::read(&db_guard.0)?;
+
+    let barrier = Arc::new(Barrier::new(ACTOR_COUNT));
+    let send_times: Arc<Mutex<BTreeMap<String, Instant>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let mut sender_handles = Vec::with_capacity(ACTOR_COUNT);
+
+    for (idx, mut ws) in actor_sockets.into_iter().enumerate() {
+        let barrier_clone = Arc::clone(&barrier);
+        let send_times_clone = Arc::clone(&send_times);
+        let handle = tokio::spawn(async move {
+            let actor_name = format!("actor-{idx:02}");
+            let frame = PresenceFrame {
+                actor_id: ActorId::new(actor_name.clone()),
+                display_name: format!("Collaborator {idx}"),
+                color_rgba: [40, 120, 220, 255],
+                camera_eye_mm: [idx as i64 * 1000, 2_000, 3_000],
+                cursor_world_mm: [idx as i64 * 100, 500, 0],
+                selected_node_ids: vec![NodeId(1)],
+                seq: 1,
+            };
+            let payload = serde_json::to_string(&SyncClientMessage::Presence(frame))?;
+            let _ = barrier_clone.wait().await;
+            {
+                let mut guard = send_times_clone
+                    .lock()
+                    .map_err(|_| "send_times lock poisoned")?;
+                guard.insert(actor_name, Instant::now());
+            }
+            ws.send(WsMessage::Text(payload.into())).await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(ws)
+        });
+        sender_handles.push(handle);
+    }
+
+    let mut latencies = Vec::with_capacity(ACTOR_COUNT);
+    for _ in 0..ACTOR_COUNT {
+        let event = tokio::time::timeout(Duration::from_secs(5), next_ws_event(&mut observer_ws))
+            .await
+            .map_err(|_| "timed out waiting for presence broadcast")??;
+        let received_at = Instant::now();
+        match event {
+            SyncEvent::Presence(frame) => {
+                let sent_at = {
+                    let guard = send_times.lock().map_err(|_| "send_times lock poisoned")?;
+                    guard
+                        .get(frame.actor_id.as_str())
+                        .copied()
+                        .ok_or("missing send timestamp for presence actor")?
+                };
+                latencies.push(received_at.saturating_duration_since(sent_at));
+            }
+            other => {
+                return Err(format!("expected SyncEvent::Presence, got {other:?}").into());
+            }
+        }
+    }
+
+    let mut returned_sockets = Vec::with_capacity(ACTOR_COUNT);
+    for handle in sender_handles {
+        returned_sockets.push(handle.await??);
+    }
+    for mut ws in returned_sockets {
+        let _ = ws.close(None).await;
+    }
+
+    latencies.sort();
+    let p99_idx = ((latencies.len() * 99).div_ceil(100)).saturating_sub(1);
+    let p99 = latencies
+        .get(p99_idx)
+        .copied()
+        .ok_or("empty latency vector")?;
+    assert!(
+        p99 < Duration::from_millis(10),
+        "presence p99 latency {p99:?} exceeded 10 ms"
+    );
+
+    // Presence frames must perform zero redb writes.
+    let db_bytes_after_presence = std::fs::read(&db_guard.0)?;
+    assert_eq!(db_bytes_after_presence, db_bytes_before);
+
+    // Authoritative borrow and delta events must not be dropped alongside presence traffic.
+    let alice = ActorId::new("alice");
+    let (acq_status, _) = post_json(
+        http.addr,
+        "/v1/projects/presence-room/worksets/acquire",
+        &AcquireWorksetRequest {
+            actor: alice.clone(),
+            nodes: vec![1],
+            timestamp_utc_ns: 1_000,
+        },
+    )
+    .await?;
+    assert_eq!(acq_status, StatusCode::OK);
+
+    let mut alice_bus = base_bus;
+    let _ = alice_bus.apply(
+        alice.clone(),
+        1_100,
+        Command::SetPayload {
+            id: NodeId(1),
+            payload: NodePayload::BoxSolid {
+                origin: [0.0, 0.0, 0.0],
+                size: [4.5, 0.2, 3.0],
+            },
+        },
+    )?;
+    let delta = export_delta(&alice_bus, base_root)?;
+    let (push_status, _) = post_json(
+        http.addr,
+        "/v1/projects/presence-room/delta/push",
+        &PushDeltaRequest {
+            actor: alice,
+            envelope: delta,
+        },
+    )
+    .await?;
+    assert_eq!(push_status, StatusCode::OK);
+
+    let mut saw_acquired = false;
+    let mut saw_delta = false;
+    while !(saw_acquired && saw_delta) {
+        match next_ws_event(&mut observer_ws).await? {
+            SyncEvent::WorksetAcquired { .. } => saw_acquired = true,
+            SyncEvent::DeltaApplied { .. } => saw_delta = true,
+            SyncEvent::Presence(_) => {}
+            other => {
+                return Err(
+                    format!("unexpected event during authoritative check: {other:?}").into(),
+                );
+            }
+        }
+    }
+    assert!(saw_acquired && saw_delta);
+
+    let _ = observer_ws.close(None).await;
+    drop(observer_ws);
+    http.shutdown().await
 }

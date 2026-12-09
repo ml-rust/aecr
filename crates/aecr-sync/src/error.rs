@@ -91,6 +91,10 @@ pub enum SyncError {
     #[error("chunk integrity error: {0}")]
     ChunkIntegrity(String),
 
+    /// Network transport (WebSocket, HTTP, or QUIC) connection or I/O error.
+    #[error("transport error: {0}")]
+    Transport(String),
+
     /// Underlying Parametric Intent Graph or Command Bus error.
     #[error("PIG error: {0}")]
     Pig(#[from] PigError),
@@ -171,6 +175,9 @@ mod tests {
 
         let chunk_err = SyncError::ChunkIntegrity("bad merkle root".to_owned());
         assert!(chunk_err.to_string().contains("bad merkle root"));
+
+        let transport_err = SyncError::Transport("connection reset".to_owned());
+        assert!(transport_err.to_string().contains("connection reset"));
 
         let pig_err = SyncError::from(PigError::NodeNotFound(NodeId(9)));
         assert!(matches!(pig_err, SyncError::Pig(_)));

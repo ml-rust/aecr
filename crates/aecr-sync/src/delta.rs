@@ -2,7 +2,10 @@
 
 use std::collections::BTreeSet;
 
-use aecr_pig::{Command, CommandBus, CommandRecord, ContentHash, NodeId, PigError};
+use aecr_pig::{
+    Command, CommandBus, CommandRecord, ContentHash, DatumAnchor, ElementGuid, NodeId, NodeKind,
+    NodePayload, PigError, PigGraph,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::SyncError;
@@ -34,7 +37,23 @@ impl DeltaEnvelope {
     }
 }
 
-/// Overlapping node conflict detected while merging diverged branches.
+/// Classification of a merge conflict detected between diverged branches.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ConflictKind {
+    /// Both branches mutated or removed the same node identifier.
+    #[default]
+    NodeOverlap,
+    /// Post-merge graph violates referential integrity (missing input, dangling anchor, or broken
+    /// room boundary).
+    ReferentialIntegrity {
+        /// Human-readable description of the broken reference.
+        detail: String,
+        /// Missing or dangling target node identifier, if applicable.
+        referenced_id: Option<NodeId>,
+    },
+}
+
+/// Overlapping node or referential-integrity conflict detected while merging diverged branches.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ConflictEntry {
     /// Conflicting PIG node identifier modified or invalidated on both branches.
@@ -43,6 +62,36 @@ pub struct ConflictEntry {
     pub local_hash: Option<ContentHash>,
     /// Content hash of `node_id` on the remote branch, or `None` if remotely removed/absent.
     pub remote_hash: Option<ContentHash>,
+    /// Classification distinguishing direct node overlaps from referential-integrity violations.
+    #[serde(default)]
+    pub kind: ConflictKind,
+}
+
+/// Result returned by [`merge_three_way`] after 3-way Merkle merge and referential-integrity check.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MergeResult {
+    /// Merged Command Bus containing all non-conflicting transactions.
+    pub merged_bus: CommandBus,
+    /// Overall merge outcome incorporating both overlap and referential-integrity conflicts.
+    pub outcome: SyncApplyOutcome,
+    /// Complete conflict list (direct node overlaps and post-merge referential-integrity findings).
+    pub conflicts: Vec<ConflictEntry>,
+}
+
+impl MergeResult {
+    /// Returns `true` when the merge completed with zero overlap or referential-integrity conflicts.
+    #[inline]
+    pub fn is_clean(&self) -> bool {
+        self.conflicts.is_empty()
+    }
+
+    /// Returns `true` if any conflict in [`Self::conflicts`] is a [`ConflictKind::ReferentialIntegrity`].
+    #[inline]
+    pub fn has_referential_integrity_conflicts(&self) -> bool {
+        self.conflicts
+            .iter()
+            .any(|c| matches!(c.kind, ConflictKind::ReferentialIntegrity { .. }))
+    }
 }
 
 /// Outcome returned by [`apply_delta`].
@@ -181,6 +230,7 @@ fn merge_diverged_branches(
             node_id,
             local_hash: bus.graph().get(node_id).map(|n| n.content_hash),
             remote_hash: remote_bus.graph().get(node_id).map(|n| n.content_hash),
+            kind: ConflictKind::NodeOverlap,
         })
         .collect();
 
@@ -197,6 +247,321 @@ fn merge_diverged_branches(
             merged_non_conflicting: merged_count,
         })
     }
+}
+
+/// Checks every node in `graph` for missing `inputs`, dangling [`DatumAnchor`] references, and
+/// broken [`NodeKind::Space`] room boundaries.
+pub fn verify_referential_integrity(graph: &PigGraph) -> Vec<ConflictEntry> {
+    let mut live_guids: Option<BTreeSet<&ElementGuid>> = None;
+    let mut violations = Vec::new();
+
+    for (&node_id, node) in graph.nodes() {
+        let mut reported_refs: BTreeSet<NodeId> = BTreeSet::new();
+
+        for &input_id in &node.inputs {
+            record_missing_ref(
+                graph,
+                node_id,
+                node.content_hash,
+                input_id,
+                || format!("node {node_id} references missing input {input_id}"),
+                &mut reported_refs,
+                &mut violations,
+            );
+        }
+
+        for anchor in &node.anchors {
+            check_anchor_references(
+                graph,
+                &mut live_guids,
+                node_id,
+                node.content_hash,
+                anchor,
+                &mut reported_refs,
+                &mut violations,
+            );
+        }
+
+        if let NodePayload::Placement {
+            parent: Some(parent_id),
+            ..
+        } = node.payload
+        {
+            record_missing_ref(
+                graph,
+                node_id,
+                node.content_hash,
+                parent_id,
+                || format!("placement node {node_id} references missing parent {parent_id}"),
+                &mut reported_refs,
+                &mut violations,
+            );
+        }
+
+        if node.kind == NodeKind::Space {
+            check_space_boundaries(
+                graph,
+                node_id,
+                node.content_hash,
+                &node.payload,
+                &mut reported_refs,
+                &mut violations,
+            );
+        }
+    }
+
+    violations
+}
+
+fn record_missing_ref(
+    graph: &PigGraph,
+    node_id: NodeId,
+    content_hash: ContentHash,
+    target_id: NodeId,
+    detail: impl FnOnce() -> String,
+    reported_refs: &mut BTreeSet<NodeId>,
+    violations: &mut Vec<ConflictEntry>,
+) {
+    if graph.get(target_id).is_none() && reported_refs.insert(target_id) {
+        violations.push(ConflictEntry {
+            node_id,
+            local_hash: Some(content_hash),
+            remote_hash: None,
+            kind: ConflictKind::ReferentialIntegrity {
+                detail: detail(),
+                referenced_id: Some(target_id),
+            },
+        });
+    }
+}
+
+fn check_anchor_references<'a>(
+    graph: &'a PigGraph,
+    live_guids: &mut Option<BTreeSet<&'a ElementGuid>>,
+    node_id: NodeId,
+    content_hash: ContentHash,
+    anchor: &DatumAnchor,
+    reported_refs: &mut BTreeSet<NodeId>,
+    violations: &mut Vec<ConflictEntry>,
+) {
+    match anchor {
+        DatumAnchor::GridLine { grid_id, .. } => {
+            record_missing_ref(
+                graph,
+                node_id,
+                content_hash,
+                *grid_id,
+                || format!("node {node_id} GridLine anchor references missing grid {grid_id}"),
+                reported_refs,
+                violations,
+            );
+        }
+        DatumAnchor::GridIntersection {
+            grid_u,
+            grid_v,
+            level,
+        } => {
+            for (label, target) in [("grid_u", *grid_u), ("grid_v", *grid_v), ("level", *level)] {
+                record_missing_ref(
+                    graph,
+                    node_id,
+                    content_hash,
+                    target,
+                    || {
+                        format!(
+                            "node {node_id} GridIntersection anchor references missing {label} {target}"
+                        )
+                    },
+                    reported_refs,
+                    violations,
+                );
+            }
+        }
+        DatumAnchor::LevelDatum { level_id, .. } => {
+            record_missing_ref(
+                graph,
+                node_id,
+                content_hash,
+                *level_id,
+                || format!("node {node_id} LevelDatum anchor references missing level {level_id}"),
+                reported_refs,
+                violations,
+            );
+        }
+        DatumAnchor::CenterlineParam { host_id, .. } => {
+            record_missing_ref(
+                graph,
+                node_id,
+                content_hash,
+                *host_id,
+                || {
+                    format!(
+                        "node {node_id} CenterlineParam anchor references missing host {host_id}"
+                    )
+                },
+                reported_refs,
+                violations,
+            );
+        }
+        DatumAnchor::FaceAnchor { host_id, .. } => {
+            record_missing_ref(
+                graph,
+                node_id,
+                content_hash,
+                *host_id,
+                || format!("node {node_id} FaceAnchor references missing host {host_id}"),
+                reported_refs,
+                violations,
+            );
+        }
+        DatumAnchor::OpeningAnchor { opening_guid } => {
+            let guids =
+                live_guids.get_or_insert_with(|| graph.nodes().values().map(|n| &n.guid).collect());
+            if !guids.contains(&opening_guid) {
+                violations.push(ConflictEntry {
+                    node_id,
+                    local_hash: Some(content_hash),
+                    remote_hash: None,
+                    kind: ConflictKind::ReferentialIntegrity {
+                        detail: format!(
+                            "node {node_id} OpeningAnchor references missing opening GUID"
+                        ),
+                        referenced_id: None,
+                    },
+                });
+            }
+        }
+    }
+}
+
+fn check_space_boundaries(
+    graph: &PigGraph,
+    node_id: NodeId,
+    content_hash: ContentHash,
+    payload: &NodePayload,
+    reported_refs: &mut BTreeSet<NodeId>,
+    violations: &mut Vec<ConflictEntry>,
+) {
+    let NodePayload::CustomJson(serde_json::Value::Object(map)) = payload else {
+        return;
+    };
+    if let Some(level_raw) = map.get("level_id").and_then(serde_json::Value::as_u64) {
+        let level_id = NodeId::new(level_raw);
+        record_missing_ref(
+            graph,
+            node_id,
+            content_hash,
+            level_id,
+            || format!("space {node_id} references missing level {level_id}"),
+            reported_refs,
+            violations,
+        );
+    }
+    if let Some(arr) = map
+        .get("bounding_wall_ids")
+        .and_then(serde_json::Value::as_array)
+    {
+        for item in arr {
+            if let Some(raw_id) = item.as_u64() {
+                let wall_id = NodeId::new(raw_id);
+                record_missing_ref(
+                    graph,
+                    node_id,
+                    content_hash,
+                    wall_id,
+                    || format!("space {node_id} room boundary references missing wall {wall_id}"),
+                    reported_refs,
+                    violations,
+                );
+            }
+        }
+    }
+}
+
+/// Runs a 3-way Merkle merge of `local_bus` and `remote_bus` against common ancestor `base_bus`,
+/// followed by a post-merge [`verify_referential_integrity`] pass that promotes dangling-host
+/// mutations to [`ConflictKind::ReferentialIntegrity`].
+pub fn merge_three_way(
+    base_bus: &CommandBus,
+    local_bus: &CommandBus,
+    remote_bus: &CommandBus,
+) -> Result<MergeResult, SyncError> {
+    let base_root = base_bus.graph().root_hash();
+    if !has_ancestor_root(local_bus, base_root) {
+        return Err(SyncError::UnknownBaseHash(base_root));
+    }
+    let remote_envelope = export_delta(remote_bus, base_root)?;
+
+    let mut merged_bus = local_bus.clone();
+    let raw_outcome = apply_delta(&mut merged_bus, &remote_envelope)?;
+
+    let mut conflicts = match &raw_outcome {
+        SyncApplyOutcome::Conflicts { conflicts, .. } => conflicts.clone(),
+        SyncApplyOutcome::AlreadyUpToDate
+        | SyncApplyOutcome::FastForwarded { .. }
+        | SyncApplyOutcome::MergedClean { .. } => Vec::new(),
+    };
+
+    let mut ri_conflicts = verify_referential_integrity(merged_bus.graph());
+    for entry in &mut ri_conflicts {
+        entry.local_hash = local_bus.graph().get(entry.node_id).map(|n| n.content_hash);
+        entry.remote_hash = remote_bus
+            .graph()
+            .get(entry.node_id)
+            .map(|n| n.content_hash);
+    }
+
+    if !ri_conflicts.is_empty() {
+        let ri_nodes: BTreeSet<NodeId> = ri_conflicts.iter().map(|c| c.node_id).collect();
+        conflicts.retain(|c| {
+            !(matches!(c.kind, ConflictKind::NodeOverlap) && ri_nodes.contains(&c.node_id))
+        });
+        conflicts.extend(ri_conflicts);
+    }
+
+    let outcome = if conflicts.is_empty() {
+        raw_outcome
+    } else {
+        let merged_non_conflicting = match raw_outcome {
+            SyncApplyOutcome::FastForwarded {
+                applied_records, ..
+            }
+            | SyncApplyOutcome::MergedClean {
+                applied_records, ..
+            } => applied_records,
+            SyncApplyOutcome::Conflicts {
+                merged_non_conflicting,
+                ..
+            } => merged_non_conflicting,
+            SyncApplyOutcome::AlreadyUpToDate => 0,
+        };
+        SyncApplyOutcome::Conflicts {
+            conflicts: conflicts.clone(),
+            merged_non_conflicting,
+        }
+    };
+
+    Ok(MergeResult {
+        merged_bus,
+        outcome,
+        conflicts,
+    })
+}
+
+fn has_ancestor_root(bus: &CommandBus, since_root: ContentHash) -> bool {
+    let mut cursor = bus.graph().root_hash();
+    if cursor == since_root {
+        return true;
+    }
+    for rec in bus.history().iter().rev() {
+        if rec.post_root_hash == cursor {
+            cursor = rec.pre_root_hash;
+            if cursor == since_root {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn verify_envelope_chain(envelope: &DeltaEnvelope) -> Result<(), SyncError> {
@@ -312,11 +677,14 @@ const fn command_target_id(cmd: &Command) -> Option<NodeId> {
 #[cfg(test)]
 mod tests {
     use aecr_pig::{
-        ActorId, Command, CommandBus, ContentHash, ElementGuid, NodeId, NodeKind, NodePayload,
-        PigNode, Sha256Hasher,
+        ActorId, Command, CommandBus, ContentHash, DatumAnchor, ElementGuid, NodeId, NodeKind,
+        NodePayload, PigNode, Sha256Hasher,
     };
 
-    use super::{DeltaEnvelope, SyncApplyOutcome, apply_delta, export_delta};
+    use super::{
+        ConflictKind, DeltaEnvelope, SyncApplyOutcome, apply_delta, export_delta, merge_three_way,
+        verify_referential_integrity,
+    };
     use crate::error::SyncError;
 
     fn sample_box(id: u64, inputs: Vec<NodeId>, width: f64) -> PigNode {
@@ -657,6 +1025,112 @@ mod tests {
                 .map(|r| r.timestamp_utc_ns),
             Some(500)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn three_way_merge_flags_referential_integrity_when_host_wall_deleted_vs_opening_moved()
+    -> Result<(), SyncError> {
+        let mut base = CommandBus::new();
+        let lead = ActorId::new("lead");
+        let wall_id = NodeId(100);
+        let window_id = NodeId(101);
+        let space_id = NodeId(102);
+
+        let wall = sample_box(wall_id.0, vec![], 6.0);
+        let window = PigNode {
+            id: window_id,
+            guid: ElementGuid::from_seed(b"window-101"),
+            name: "Window-101".to_owned(),
+            kind: NodeKind::Opening,
+            inputs: vec![wall_id],
+            anchors: vec![DatumAnchor::CenterlineParam {
+                host_id: wall_id,
+                t: 0.4,
+                lateral_offset_m: 0.0,
+            }],
+            payload: NodePayload::BoxSolid {
+                origin: [2.0, 0.0, 1.0],
+                size: [1.2, 0.25, 1.4],
+            },
+            content_hash: ContentHash::ZERO,
+        };
+        let space = PigNode {
+            id: space_id,
+            guid: ElementGuid::from_seed(b"space-102"),
+            name: "Room-102".to_owned(),
+            kind: NodeKind::Space,
+            inputs: vec![],
+            anchors: vec![],
+            payload: NodePayload::CustomJson(serde_json::json!({
+                "bounding_wall_ids": [wall_id.0]
+            })),
+            content_hash: ContentHash::ZERO,
+        };
+
+        let _ = base.apply_batch(
+            lead,
+            100,
+            vec![
+                Command::UpsertNode { node: wall },
+                Command::UpsertNode { node: window },
+                Command::UpsertNode { node: space },
+            ],
+        )?;
+
+        assert!(verify_referential_integrity(base.graph()).is_empty());
+
+        let mut branch_a = base.clone();
+        let mut branch_b = base.clone();
+
+        // Branch A deletes the host wall.
+        let _ = branch_a.apply(
+            ActorId::new("alice"),
+            200,
+            Command::RemoveNode { id: wall_id },
+        )?;
+
+        // Branch B moves the hosted window along the wall.
+        let _ = branch_b.apply(
+            ActorId::new("bob"),
+            250,
+            Command::SetPayload {
+                id: window_id,
+                payload: NodePayload::BoxSolid {
+                    origin: [3.0, 0.0, 1.0],
+                    size: [1.2, 0.25, 1.4],
+                },
+            },
+        )?;
+
+        let merged = merge_three_way(&base, &branch_a, &branch_b)?;
+        assert!(!merged.is_clean());
+        assert!(merged.has_referential_integrity_conflicts());
+        assert!(matches!(merged.outcome, SyncApplyOutcome::Conflicts { .. }));
+
+        let window_ri = merged.conflicts.iter().any(|c| {
+            c.node_id == window_id
+                && matches!(
+                    &c.kind,
+                    ConflictKind::ReferentialIntegrity {
+                        referenced_id: Some(ref_id),
+                        ..
+                    } if *ref_id == wall_id
+                )
+        });
+        assert!(window_ri);
+
+        let space_ri = merged.conflicts.iter().any(|c| {
+            c.node_id == space_id
+                && matches!(
+                    &c.kind,
+                    ConflictKind::ReferentialIntegrity {
+                        referenced_id: Some(ref_id),
+                        ..
+                    } if *ref_id == wall_id
+                )
+        });
+        assert!(space_ri);
         Ok(())
     }
 }

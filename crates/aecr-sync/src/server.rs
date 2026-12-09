@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, RwLock as StdRwLock};
+use std::time::{Duration, Instant};
 
 use aecr_pig::{ActorId, CommandBus, ContentHash, NodeId, PigGraph, PigSnapshot};
 use axum::body::Bytes;
@@ -29,10 +30,10 @@ pub use crate::protocol::{
     AcquireWorksetRequest, AcquireWorksetResponse, CommitChunkedPushRequest, CreateProjectRequest,
     CreateRoomRequest, FlowControlWindow, ForceRelinquishRequest, ForceRelinquishResponse,
     GrantBorrowRequest, GrantBorrowResponse, HealthResponse, InitChunkedPushRequest,
-    InitChunkedPushResponse, ListProjectsResponse, ProjectSummary, PromoteContainerRequest,
-    PromoteContainerResponse, PushChunkResponse, PushDeltaRequest, PushDeltaResponse,
-    ReleaseWorksetRequest, ReleaseWorksetResponse, RequestBorrowResponse, RoomStateResponse,
-    ServerHealthResponse, SyncClientMessage, SyncEvent,
+    InitChunkedPushResponse, ListProjectsResponse, PresenceFrame, ProjectSummary,
+    PromoteContainerRequest, PromoteContainerResponse, PushChunkResponse, PushDeltaRequest,
+    PushDeltaResponse, ReleaseWorksetRequest, ReleaseWorksetResponse, RequestBorrowResponse,
+    RoomStateResponse, ServerHealthResponse, SyncClientMessage, SyncEvent,
 };
 pub use crate::room::SyncRoomState;
 #[cfg(feature = "store")]
@@ -40,6 +41,8 @@ use crate::store::SyncServerStore;
 use crate::workset::{BorrowRequest, WorksetRegistry};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
+const PRESENCE_CHANNEL_CAPACITY: usize = 256;
+const PRESENCE_MIN_INTERVAL: Duration = Duration::from_millis(50);
 const CHUNKED_BODY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -55,11 +58,14 @@ struct RoomPersistence {
     store: Arc<SyncServerStore>,
 }
 
-/// Shared server state holding the synchronized room and live event broadcast channel.
+/// Shared server state holding the synchronized room, authoritative event broadcast channel, and
+/// separate lossy presence broadcast channel.
 #[derive(Debug, Clone)]
 pub struct SyncServerState {
     room: Arc<RwLock<SyncRoomState>>,
     events: broadcast::Sender<SyncEvent>,
+    presence_tx: broadcast::Sender<PresenceFrame>,
+    presence_throttle: Arc<StdRwLock<BTreeMap<ActorId, Instant>>>,
     in_flight_frames: Arc<RwLock<BTreeMap<[u8; 16], InFlightFrame>>>,
     max_ram_budget_bytes: u64,
     #[cfg(feature = "store")]
@@ -75,9 +81,12 @@ impl SyncServerState {
     /// Creates a new [`SyncServerState`] wrapping an existing [`SyncRoomState`].
     pub fn from_room(room: SyncRoomState) -> Self {
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (presence_tx, _) = broadcast::channel(PRESENCE_CHANNEL_CAPACITY);
         Self {
             room: Arc::new(RwLock::new(room)),
             events,
+            presence_tx,
+            presence_throttle: Arc::new(StdRwLock::new(BTreeMap::new())),
             in_flight_frames: Arc::new(RwLock::new(BTreeMap::new())),
             max_ram_budget_bytes: DEFAULT_RAM_BUDGET_BYTES,
             #[cfg(feature = "store")]
@@ -92,9 +101,12 @@ impl SyncServerState {
         store: Arc<SyncServerStore>,
     ) -> Self {
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (presence_tx, _) = broadcast::channel(PRESENCE_CHANNEL_CAPACITY);
         Self {
             room: Arc::new(RwLock::new(room)),
             events,
+            presence_tx,
+            presence_throttle: Arc::new(StdRwLock::new(BTreeMap::new())),
             in_flight_frames: Arc::new(RwLock::new(BTreeMap::new())),
             max_ram_budget_bytes: DEFAULT_RAM_BUDGET_BYTES,
             persistence: Some(RoomPersistence { project_id, store }),
@@ -120,9 +132,38 @@ impl SyncServerState {
         &self.room
     }
 
-    /// Subscribes a receiver to live [`SyncEvent`] broadcasts.
+    /// Subscribes a receiver to live authoritative [`SyncEvent`] broadcasts.
     pub fn subscribe(&self) -> broadcast::Receiver<SyncEvent> {
         self.events.subscribe()
+    }
+
+    /// Subscribes a receiver to ephemeral lossy [`PresenceFrame`] broadcasts.
+    pub fn subscribe_presence(&self) -> broadcast::Receiver<PresenceFrame> {
+        self.presence_tx.subscribe()
+    }
+
+    /// Publishes an ephemeral [`PresenceFrame`] on the lossy presence channel with per-actor 20 Hz
+    /// throttling and zero persistent store writes.
+    ///
+    /// Returns `true` when the frame was broadcast, or `false` if throttled.
+    pub fn publish_presence(&self, frame: PresenceFrame) -> bool {
+        let now = Instant::now();
+        let allowed = match self.presence_throttle.write() {
+            Ok(mut guard) => {
+                let can_send = guard
+                    .get(&frame.actor_id)
+                    .is_none_or(|prev| now.duration_since(*prev) >= PRESENCE_MIN_INTERVAL);
+                if can_send {
+                    guard.insert(frame.actor_id.clone(), now);
+                }
+                can_send
+            }
+            Err(_) => false,
+        };
+        if allowed {
+            let _ = self.presence_tx.send(frame);
+        }
+        allowed
     }
 
     #[cfg(feature = "store")]
@@ -1146,25 +1187,26 @@ async fn apply_room_delta(
 }
 
 async fn room_ws_ep(ResolvedRoom(state): ResolvedRoom, ws: WebSocketUpgrade) -> Response {
-    let (rx, welcome) = {
+    let (rx, presence_rx, welcome) = {
         let room = state.room.read().await;
         let rx = state.events.subscribe();
+        let presence_rx = state.presence_tx.subscribe();
         let welcome = SyncEvent::Welcome {
             revision: room.bus.graph().revision(),
             root_hash: room.bus.graph().root_hash().to_hex(),
             cde_state: room.metadata.state,
         };
-        (rx, welcome)
+        (rx, presence_rx, welcome)
     };
-    let max_ram_budget_bytes = state.max_ram_budget_bytes;
-    ws.on_upgrade(move |socket| handle_ws(socket, rx, welcome, max_ram_budget_bytes))
+    ws.on_upgrade(move |socket| handle_ws(socket, state, rx, presence_rx, welcome))
 }
 
 async fn handle_ws(
     mut socket: WebSocket,
+    state: SyncServerState,
     mut rx: broadcast::Receiver<SyncEvent>,
+    mut presence_rx: broadcast::Receiver<PresenceFrame>,
     welcome: SyncEvent,
-    max_ram_budget_bytes: u64,
 ) {
     if !send_ws_event(&mut socket, &welcome).await {
         return;
@@ -1181,6 +1223,28 @@ async fn handle_ws(
                             break;
                         }
                     }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let resync = {
+                            let room = state.room.read().await;
+                            SyncEvent::ResyncRequired {
+                                revision: room.bus.graph().revision(),
+                                root_hash: room.bus.graph().root_hash(),
+                            }
+                        };
+                        if !send_ws_event(&mut socket, &resync).await {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            pres = presence_rx.recv() => {
+                match pres {
+                    Ok(frame) => {
+                        if !send_ws_event(&mut socket, &SyncEvent::Presence(frame)).await {
+                            break;
+                        }
+                    }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -1192,8 +1256,8 @@ async fn handle_ws(
                         if !handle_ws_client_bytes(
                             text.as_bytes(),
                             &mut socket,
+                            &state,
                             &mut flow_window,
-                            max_ram_budget_bytes,
                         ).await {
                             break;
                         }
@@ -1202,8 +1266,8 @@ async fn handle_ws(
                         if !handle_ws_client_bytes(
                             &bin,
                             &mut socket,
+                            &state,
                             &mut flow_window,
-                            max_ram_budget_bytes,
                         ).await {
                             break;
                         }
@@ -1218,8 +1282,8 @@ async fn handle_ws(
 async fn handle_ws_client_bytes(
     raw: &[u8],
     socket: &mut WebSocket,
+    state: &SyncServerState,
     flow_window: &mut Option<FlowControlWindow>,
-    max_ram_budget_bytes: u64,
 ) -> bool {
     let Ok(msg) = serde_json::from_slice::<SyncClientMessage>(raw) else {
         return true;
@@ -1229,7 +1293,7 @@ async fn handle_ws_client_bytes(
             max_ram_budget_bytes: requested_budget,
             window_bytes: requested_window,
         } => {
-            let accepted_ram_budget_bytes = requested_budget.min(max_ram_budget_bytes);
+            let accepted_ram_budget_bytes = requested_budget.min(state.max_ram_budget_bytes);
             let max_window = u32::try_from(accepted_ram_budget_bytes).unwrap_or(u32::MAX);
             let accepted_window = requested_window.min(max_window);
             *flow_window = Some(FlowControlWindow::new(accepted_window));
@@ -1248,6 +1312,10 @@ async fn handle_ws_client_bytes(
             if let Some(window) = flow_window.as_mut() {
                 window.on_ack(credit_bytes);
             }
+            true
+        }
+        SyncClientMessage::Presence(frame) => {
+            let _ = state.publish_presence(frame);
             true
         }
     }
@@ -1286,6 +1354,7 @@ fn sync_error_response(err: SyncError) -> Response {
         | SyncError::PromotionBlocked(_)
         | SyncError::InvalidAdminAction(_) => StatusCode::BAD_REQUEST,
         SyncError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        SyncError::Transport(_) => StatusCode::BAD_GATEWAY,
     };
     error_response(status, err.to_string())
 }

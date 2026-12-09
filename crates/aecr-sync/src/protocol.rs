@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use aecr_pig::{ActorId, NodeId, PigSnapshot, RevisionId, VerificationPipeline};
+use aecr_pig::{ActorId, ContentHash, NodeId, PigSnapshot, RevisionId, VerificationPipeline};
 use serde::{Deserialize, Serialize};
 
 use crate::chunk::DeltaFrameHeader;
@@ -13,7 +13,26 @@ use crate::iso19650::{
 };
 use crate::workset::{BorrowLease, BorrowRequest};
 
-/// Client-to-server WebSocket control message for RAM-budget negotiation and windowed flow control.
+/// Ephemeral collaborator camera, cursor, and selection presence frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceFrame {
+    /// Collaborator actor identifier publishing this presence update.
+    pub actor_id: ActorId,
+    /// Human-readable display name shown in collaborator overlays.
+    pub display_name: String,
+    /// RGBA highlight color `[r, g, b, a]` for this collaborator.
+    pub color_rgba: [u8; 4],
+    /// Camera eye position in world millimeters `[x, y, z]`.
+    pub camera_eye_mm: [i64; 3],
+    /// Active 3D cursor position in world millimeters `[x, y, z]`.
+    pub cursor_world_mm: [i64; 3],
+    /// Currently selected PIG node identifiers.
+    pub selected_node_ids: Vec<NodeId>,
+    /// Monotonic per-actor sequence number for latest-state ordering.
+    pub seq: u64,
+}
+
+/// Client-to-server WebSocket control message for RAM-budget negotiation, flow control, and presence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SyncClientMessage {
@@ -33,6 +52,8 @@ pub enum SyncClientMessage {
         /// Number of in-flight payload bytes freed by this acknowledgment.
         credit_bytes: u32,
     },
+    /// Ephemeral collaborator presence frame broadcast on the lossy presence channel.
+    Presence(PresenceFrame),
 }
 
 /// Sliding byte-credit flow-control window enforcing `in_flight_bytes <= window_bytes`.
@@ -191,6 +212,15 @@ pub enum SyncEvent {
         root_hash: String,
         /// Merge or fast-forward outcome returned by [`crate::delta::apply_delta`].
         outcome: SyncApplyOutcome,
+    },
+    /// Ephemeral collaborator presence broadcast delivered over the lossy presence channel.
+    Presence(PresenceFrame),
+    /// Signal emitted when a client lagged behind the authoritative event stream and must resync.
+    ResyncRequired {
+        /// Current authoritative PIG graph revision to synchronize against.
+        revision: RevisionId,
+        /// Current authoritative PIG Merkle root hash to synchronize against.
+        root_hash: ContentHash,
     },
 }
 
@@ -469,7 +499,9 @@ pub struct CommitChunkedPushRequest {
 
 #[cfg(test)]
 mod tests {
-    use super::{FlowControlWindow, SyncClientMessage, SyncEvent};
+    use aecr_pig::{ActorId, ContentHash, NodeId, RevisionId};
+
+    use super::{FlowControlWindow, PresenceFrame, SyncClientMessage, SyncEvent};
     use crate::error::SyncError;
 
     #[test]
@@ -546,6 +578,33 @@ mod tests {
         };
         let neg_json = serde_json::to_string(&neg)?;
         assert_eq!(serde_json::from_str::<SyncEvent>(&neg_json)?, neg);
+
+        let frame = PresenceFrame {
+            actor_id: ActorId::new("alice"),
+            display_name: "Alice".to_owned(),
+            color_rgba: [32, 160, 255, 255],
+            camera_eye_mm: [1_000, 2_000, 3_000],
+            cursor_world_mm: [500, 750, 0],
+            selected_node_ids: vec![NodeId(1), NodeId(2)],
+            seq: 42,
+        };
+        let pres_msg = SyncClientMessage::Presence(frame.clone());
+        let pres_msg_json = serde_json::to_string(&pres_msg)?;
+        assert_eq!(
+            serde_json::from_str::<SyncClientMessage>(&pres_msg_json)?,
+            pres_msg
+        );
+
+        let pres_ev = SyncEvent::Presence(frame);
+        let pres_ev_json = serde_json::to_string(&pres_ev)?;
+        assert_eq!(serde_json::from_str::<SyncEvent>(&pres_ev_json)?, pres_ev);
+
+        let resync = SyncEvent::ResyncRequired {
+            revision: RevisionId(9),
+            root_hash: ContentHash::from_bytes([0xAB; 32]),
+        };
+        let resync_json = serde_json::to_string(&resync)?;
+        assert_eq!(serde_json::from_str::<SyncEvent>(&resync_json)?, resync);
         Ok(())
     }
 }
