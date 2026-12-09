@@ -19,35 +19,70 @@ const ZIP_METHOD_STORED: u16 = 0;
 const ZIP_DOS_DATE_1980_01_01: u16 = 0x0021;
 const CRC32_POLY_REFLECTED: u32 = 0xEDB8_8320;
 
-const CONTENT_TYPES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
-  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
-  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
-  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
-  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
-</Types>"#;
-
-const ROOT_RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+pub(crate) const ROOT_RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
 </Relationships>"#;
 
-const WORKBOOK_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-  <sheets>
-    <sheet name="Summary" sheetId="1" r:id="rId1"/>
-    <sheet name="BOQ" sheetId="2" r:id="rId2"/>
-  </sheets>
-</workbook>"#;
+pub(crate) fn build_content_types_xml(sheet_count: usize) -> String {
+    let mut xml = String::with_capacity(512 + sheet_count * 128);
+    xml.push_str(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n\
+  <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n\
+  <Default Extension=\"xml\" ContentType=\"application/xml\"/>\n\
+  <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\n\
+  <Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>\n",
+    );
+    for idx in 1..=sheet_count {
+        let _ = writeln!(
+            xml,
+            "  <Override PartName=\"/xl/worksheets/sheet{idx}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+        );
+    }
+    xml.push_str("</Types>");
+    xml
+}
 
-const WORKBOOK_RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
-  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
-</Relationships>"#;
+pub(crate) fn build_workbook_xml(sheet_names: &[&str]) -> String {
+    let mut xml = String::with_capacity(256 + sheet_names.len() * 64);
+    xml.push_str(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\n\
+  <sheets>\n",
+    );
+    for (idx, name) in sheet_names.iter().enumerate() {
+        let sheet_id = idx + 1;
+        let _ = writeln!(
+            xml,
+            "    <sheet name=\"{}\" sheetId=\"{sheet_id}\" r:id=\"rId{sheet_id}\"/>",
+            XmlEscaped(name)
+        );
+    }
+    xml.push_str("  </sheets>\n</workbook>");
+    xml
+}
+
+pub(crate) fn build_workbook_rels_xml(sheet_count: usize) -> String {
+    let mut xml = String::with_capacity(256 + sheet_count * 128);
+    xml.push_str(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n",
+    );
+    for idx in 1..=sheet_count {
+        let _ = writeln!(
+            xml,
+            "  <Relationship Id=\"rId{idx}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{idx}.xml\"/>"
+        );
+    }
+    let styles_rid = sheet_count + 1;
+    let _ = writeln!(
+        xml,
+        "  <Relationship Id=\"rId{styles_rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>"
+    );
+    xml.push_str("</Relationships>");
+    xml
+}
 
 const STYLES_XML: &str = r###"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -94,7 +129,7 @@ const STYLE_TOTAL_LABEL: u8 = 5;
 const STYLE_TOTAL_CURRENCY: u8 = 6;
 const STYLE_INTEGER: u8 = 7;
 
-struct XmlEscaped<'a>(&'a str);
+pub(crate) struct XmlEscaped<'a>(pub(crate) &'a str);
 
 impl fmt::Display for XmlEscaped<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -135,7 +170,7 @@ struct ZipEntryMeta<'a> {
 }
 
 /// Packs `(path, bytes)` entries into a valid STORED ZIP archive with IEEE CRC-32 checksums.
-fn pack_zip_stored(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, CostError> {
+pub(crate) fn pack_zip_stored(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, CostError> {
     let entry_count = u16::try_from(entries.len()).map_err(|_| CostError::ExportError {
         reason: "ZIP archive exceeds 65535 entries".to_owned(),
     })?;
@@ -257,7 +292,7 @@ fn line_sort_key(line: &BoqLineItem) -> (&MeasurementStandard, &str, &str, &str,
     )
 }
 
-struct CellRef<'a>(&'a str, usize);
+pub(crate) struct CellRef<'a>(pub(crate) &'a str, pub(crate) usize);
 
 impl fmt::Display for CellRef<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -265,7 +300,12 @@ impl fmt::Display for CellRef<'_> {
     }
 }
 
-fn push_inline_str_cell(out: &mut String, cell_ref: impl fmt::Display, style: u8, text: &str) {
+pub(crate) fn push_inline_str_cell(
+    out: &mut String,
+    cell_ref: impl fmt::Display,
+    style: u8,
+    text: &str,
+) {
     let _ = write!(
         out,
         "<c r=\"{cell_ref}\" t=\"inlineStr\" s=\"{style}\"><is><t>{}</t></is></c>",
@@ -273,7 +313,7 @@ fn push_inline_str_cell(out: &mut String, cell_ref: impl fmt::Display, style: u8
     );
 }
 
-fn push_number_cell(
+pub(crate) fn push_number_cell(
     out: &mut String,
     cell_ref: impl fmt::Display,
     style: u8,
@@ -528,11 +568,15 @@ pub fn to_xlsx_bytes(doc: &BoqDocument, project_name: &str) -> Result<Vec<u8>, C
     let sheet1_xml = build_summary_sheet_xml(doc, project_name, &currency, sorted_lines.len());
     let sheet2_xml = build_boq_sheet_xml(doc, &sorted_lines, &currency);
 
+    let content_types_xml = build_content_types_xml(2);
+    let workbook_xml = build_workbook_xml(&["Summary", "BOQ"]);
+    let workbook_rels_xml = build_workbook_rels_xml(2);
+
     let entries: [(&str, &[u8]); 7] = [
-        ("[Content_Types].xml", CONTENT_TYPES_XML.as_bytes()),
+        ("[Content_Types].xml", content_types_xml.as_bytes()),
         ("_rels/.rels", ROOT_RELS_XML.as_bytes()),
-        ("xl/workbook.xml", WORKBOOK_XML.as_bytes()),
-        ("xl/_rels/workbook.xml.rels", WORKBOOK_RELS_XML.as_bytes()),
+        ("xl/workbook.xml", workbook_xml.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", workbook_rels_xml.as_bytes()),
         ("xl/styles.xml", STYLES_XML.as_bytes()),
         ("xl/worksheets/sheet1.xml", sheet1_xml.as_bytes()),
         ("xl/worksheets/sheet2.xml", sheet2_xml.as_bytes()),

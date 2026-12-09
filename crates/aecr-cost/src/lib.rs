@@ -6,6 +6,7 @@ pub mod civil;
 pub mod element;
 pub mod error;
 pub mod export;
+pub mod export_cobie;
 pub mod export_xlsx;
 pub mod material_carbon;
 pub mod pdf_qto;
@@ -27,6 +28,11 @@ pub use element::{
 };
 pub use error::CostError;
 pub use export::{to_csv, to_json};
+pub use export_cobie::{
+    COBIE_SHEET_NAMES, CobieAttribute, CobieComponent, CobieContact, CobieFloor, CobieMetadata,
+    CobieSpace, CobieSystem, CobieType, CobieWorkbook, CobieZone, export_pig_to_cobie_xlsx,
+    extract_cobie_from_pig, to_cobie_xlsx_bytes,
+};
 pub use export_xlsx::to_xlsx_bytes;
 pub use material_carbon::{MaterialTakeoffSummary, compute_material_takeoff};
 pub use pdf_qto::{
