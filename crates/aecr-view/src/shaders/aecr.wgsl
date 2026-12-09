@@ -113,6 +113,12 @@ fn overlay_state_color(state: u32, base_rgb: vec3<f32>) -> vec3<f32> {
         case 5u: {
             return vec3<f32>(0.95, 0.14, 0.48); // FailingCheck
         }
+        case 6u: {
+            return mix(base_rgb, vec3<f32>(0.12, 0.78, 0.68), 0.45); // BorrowedBySelf
+        }
+        case 7u: {
+            return mix(base_rgb, vec3<f32>(0.92, 0.45, 0.32), 0.55); // BorrowedByPeer
+        }
         default: {
             return base_rgb; // Unchanged
         }

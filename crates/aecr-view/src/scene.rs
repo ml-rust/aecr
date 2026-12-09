@@ -97,11 +97,12 @@ fn pack_instance_state(
 
 /// Visual overlay state assigned per element instance in [`SceneMesh`].
 ///
-/// Priority order: `Selected > FailingCheck > Deleted > Added > Modified > Unchanged`.
+/// Priority order:
+/// `Selected > FailingCheck > Deleted > Added > Modified > BorrowedByPeer > BorrowedBySelf > Unchanged`.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum OverlayState {
-    /// Committed element with no pending diff, verification error, or selection.
+    /// Committed element with no pending diff, verification error, borrow lease, or selection.
     #[default]
     Unchanged = 0,
     /// Element newly proposed by an active staged spatial diff group.
@@ -114,19 +115,26 @@ pub enum OverlayState {
     Selected = 4,
     /// Element carrying an active unwaived `Error` diagnostic in [`VerificationPipeline`].
     FailingCheck = 5,
+    /// Element leased by the active user (subtle emerald/teal ownership tint).
+    BorrowedBySelf = 6,
+    /// Element leased by a remote collaborator (warm amber/coral peer-lock tint).
+    BorrowedByPeer = 7,
 }
 
 impl OverlayState {
-    /// Returns the numeric display priority (`Selected > FailingCheck > Deleted > Added > Modified > Unchanged`).
+    /// Returns the numeric display priority
+    /// (`Selected > FailingCheck > Deleted > Added > Modified > BorrowedByPeer > BorrowedBySelf > Unchanged`).
     #[inline]
     pub const fn priority(self) -> u8 {
         match self {
             Self::Unchanged => 0,
-            Self::Modified => 1,
-            Self::Added => 2,
-            Self::Deleted => 3,
-            Self::FailingCheck => 4,
-            Self::Selected => 5,
+            Self::BorrowedBySelf => 1,
+            Self::BorrowedByPeer => 2,
+            Self::Modified => 3,
+            Self::Added => 4,
+            Self::Deleted => 5,
+            Self::FailingCheck => 6,
+            Self::Selected => 7,
         }
     }
 
@@ -1389,5 +1397,42 @@ mod tests {
         assert!(wgsl.contains("0x80000000u"));
         assert!(wgsl.contains("vec4<f32>(2.0, 2.0, 2.0, 1.0)"));
         Ok(())
+    }
+
+    #[test]
+    fn borrow_overlay_states_discriminants_and_priority() {
+        assert_eq!(OverlayState::BorrowedBySelf as u32, 6);
+        assert_eq!(OverlayState::BorrowedByPeer as u32, 7);
+
+        assert!(OverlayState::Selected > OverlayState::FailingCheck);
+        assert!(OverlayState::FailingCheck > OverlayState::BorrowedByPeer);
+        assert!(OverlayState::FailingCheck > OverlayState::BorrowedBySelf);
+        assert!(OverlayState::Selected > OverlayState::BorrowedByPeer);
+        assert!(OverlayState::Selected > OverlayState::BorrowedBySelf);
+        assert!(OverlayState::Modified > OverlayState::BorrowedByPeer);
+        assert!(OverlayState::BorrowedByPeer > OverlayState::BorrowedBySelf);
+        assert!(OverlayState::BorrowedBySelf > OverlayState::Unchanged);
+        assert!(OverlayState::BorrowedByPeer > OverlayState::Unchanged);
+
+        assert_eq!(
+            OverlayState::Unchanged.max_priority(OverlayState::BorrowedBySelf),
+            OverlayState::BorrowedBySelf
+        );
+        assert_eq!(
+            OverlayState::BorrowedBySelf.max_priority(OverlayState::BorrowedByPeer),
+            OverlayState::BorrowedByPeer
+        );
+        assert_eq!(
+            OverlayState::BorrowedByPeer.max_priority(OverlayState::FailingCheck),
+            OverlayState::FailingCheck
+        );
+        assert_eq!(
+            OverlayState::BorrowedByPeer.max_priority(OverlayState::Selected),
+            OverlayState::Selected
+        );
+
+        let wgsl = include_str!("shaders/aecr.wgsl");
+        assert!(wgsl.contains("case 6u:"));
+        assert!(wgsl.contains("case 7u:"));
     }
 }
