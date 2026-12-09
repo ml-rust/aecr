@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 aecr-cost = { workspace = true }
 aecr-pig = { workspace = true }
+cadr = { workspace = true, default-features = false }
 hydr = { workspace = true }
 laz = { workspace = true }
 numr = { workspace = true }

@@ -1,8 +1,9 @@
-//! Cloud-to-Model signed deviation analysis (with local `f64` triangle BVH and `rayon`
+//! Cloud-to-Model signed deviation analysis (over `cadr::brep::TriangleBvh` with `rayon`
 //! parallelism) and 4D construction progress scan comparison.
 
 use std::fmt::Write as _;
 
+use cadr::brep::TriangleBvh;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -234,7 +235,7 @@ impl DeviationReport {
     }
 }
 
-/// Computes exact `f64` signed cloud-to-model deviations in parallel using a local triangle BVH.
+/// Computes exact `f64` signed cloud-to-model deviations in parallel using a `cadr` triangle BVH.
 pub fn compute_cloud_to_model_deviation(
     points: &[PointSample],
     triangles: &[ModelTriangle],
@@ -254,7 +255,7 @@ pub fn compute_cloud_to_model_deviation(
         }
     }
 
-    let bvh = TriBvh::build(triangles)?;
+    let bvh = ModelIndex::build(triangles)?;
     let max_d2 = config.max_search_dist_m.map_or(f64::INFINITY, |d| d * d);
 
     let samples: Vec<DeviationSample> = points
@@ -452,29 +453,16 @@ pub fn compare_scans_for_4d_progress(
 }
 
 // ---------------------------------------------------------------------------
-// Local f64 Triangle BVH + Exact Closest-Point-on-Triangle
+// cadr triangle BVH adapter + AABB / vector helpers
 // ---------------------------------------------------------------------------
 
-struct PreparedTri {
-    v0: [f64; 3],
-    v1: [f64; 3],
-    v2: [f64; 3],
-    normal: [f64; 3],
-    aabb_min: [f64; 3],
-    aabb_max: [f64; 3],
-    centroid: [f64; 3],
-    orig_index: usize,
-}
-
-enum BvhNodeKind {
-    Leaf { start: usize, count: usize },
-    Internal { left: usize, right: usize },
-}
-
-struct BvhNode {
-    aabb_min: [f64; 3],
-    aabb_max: [f64; 3],
-    kind: BvhNodeKind,
+/// `cadr` triangle BVH plus the per-triangle unit normals it does not provide.
+///
+/// `normals[i]` belongs to the triangle at index `i` of the slice passed to [`Self::build`], the
+/// same index `cadr` reports as `triangle_index`.
+struct ModelIndex {
+    bvh: TriangleBvh,
+    normals: Vec<[f64; 3]>,
 }
 
 struct NearestTriHit {
@@ -484,14 +472,10 @@ struct NearestTriHit {
     tri_index: usize,
 }
 
-struct TriBvh {
-    tris: Vec<PreparedTri>,
-    nodes: Vec<BvhNode>,
-}
-
-impl TriBvh {
+impl ModelIndex {
     fn build(triangles: &[ModelTriangle]) -> Result<Self, CivilError> {
         let mut tris = Vec::with_capacity(triangles.len());
+        let mut normals = Vec::with_capacity(triangles.len());
         for (orig_index, tri) in triangles.iter().enumerate() {
             for &v in &[tri.v0, tri.v1, tri.v2] {
                 if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
@@ -505,213 +489,25 @@ impl TriBvh {
                     "model triangle {orig_index} is degenerate (zero area)"
                 ))
             })?;
-            let aabb_min = [
-                tri.v0[0].min(tri.v1[0]).min(tri.v2[0]),
-                tri.v0[1].min(tri.v1[1]).min(tri.v2[1]),
-                tri.v0[2].min(tri.v1[2]).min(tri.v2[2]),
-            ];
-            let aabb_max = [
-                tri.v0[0].max(tri.v1[0]).max(tri.v2[0]),
-                tri.v0[1].max(tri.v1[1]).max(tri.v2[1]),
-                tri.v0[2].max(tri.v1[2]).max(tri.v2[2]),
-            ];
-            let centroid = [
-                (tri.v0[0] + tri.v1[0] + tri.v2[0]) / 3.0,
-                (tri.v0[1] + tri.v1[1] + tri.v2[1]) / 3.0,
-                (tri.v0[2] + tri.v1[2] + tri.v2[2]) / 3.0,
-            ];
-            tris.push(PreparedTri {
-                v0: tri.v0,
-                v1: tri.v1,
-                v2: tri.v2,
-                normal,
-                aabb_min,
-                aabb_max,
-                centroid,
-                orig_index,
-            });
+            tris.push([tri.v0, tri.v1, tri.v2]);
+            normals.push(normal);
         }
-
-        let mut nodes = Vec::with_capacity(tris.len().saturating_mul(2));
-        let count = tris.len();
-        build_bvh_recursive(&mut tris, &mut nodes, 0, count);
-        Ok(Self { tris, nodes })
+        Ok(Self {
+            bvh: TriangleBvh::build(&tris),
+            normals,
+        })
     }
 
     fn nearest_point(&self, query: [f64; 3], max_dist_sq: f64) -> Option<NearestTriHit> {
-        if self.nodes.is_empty() {
-            return None;
-        }
-        let mut best_d2 = max_dist_sq;
-        let mut best_hit: Option<NearestTriHit> = None;
-        let mut stack = Vec::with_capacity(64);
-        stack.push(0usize);
-
-        while let Some(node_idx) = stack.pop() {
-            let node = &self.nodes[node_idx];
-            if point_aabb_dist_sq(query, node.aabb_min, node.aabb_max) > best_d2 {
-                continue;
-            }
-            match node.kind {
-                BvhNodeKind::Leaf { start, count } => {
-                    for tri in &self.tris[start..(start + count)] {
-                        let closest = closest_point_on_triangle(query, tri.v0, tri.v1, tri.v2);
-                        let d2 = dist_sq3(query, closest);
-                        if d2 <= best_d2 {
-                            best_d2 = d2;
-                            best_hit = Some(NearestTriHit {
-                                closest,
-                                normal: tri.normal,
-                                dist_sq: d2,
-                                tri_index: tri.orig_index,
-                            });
-                        }
-                    }
-                }
-                BvhNodeKind::Internal { left, right } => {
-                    let dl = point_aabb_dist_sq(
-                        query,
-                        self.nodes[left].aabb_min,
-                        self.nodes[left].aabb_max,
-                    );
-                    let dr = point_aabb_dist_sq(
-                        query,
-                        self.nodes[right].aabb_min,
-                        self.nodes[right].aabb_max,
-                    );
-                    // Visit closer child first to tighten best_d2 quickly.
-                    if dl < dr {
-                        if dr <= best_d2 {
-                            stack.push(right);
-                        }
-                        if dl <= best_d2 {
-                            stack.push(left);
-                        }
-                    } else {
-                        if dl <= best_d2 {
-                            stack.push(left);
-                        }
-                        if dr <= best_d2 {
-                            stack.push(right);
-                        }
-                    }
-                }
-            }
-        }
-
-        best_hit
+        let hit = self.bvh.point_distance_sq_within(query, max_dist_sq)?;
+        let normal = *self.normals.get(hit.triangle_index)?;
+        Some(NearestTriHit {
+            closest: hit.point,
+            normal,
+            dist_sq: hit.distance_sq,
+            tri_index: hit.triangle_index,
+        })
     }
-}
-
-fn build_bvh_recursive(
-    tris: &mut [PreparedTri],
-    nodes: &mut Vec<BvhNode>,
-    start: usize,
-    end: usize,
-) -> usize {
-    let mut aabb_min = [f64::INFINITY; 3];
-    let mut aabb_max = [f64::NEG_INFINITY; 3];
-    let mut c_min = [f64::INFINITY; 3];
-    let mut c_max = [f64::NEG_INFINITY; 3];
-
-    for t in &tris[start..end] {
-        for k in 0..3 {
-            aabb_min[k] = aabb_min[k].min(t.aabb_min[k]);
-            aabb_max[k] = aabb_max[k].max(t.aabb_max[k]);
-            c_min[k] = c_min[k].min(t.centroid[k]);
-            c_max[k] = c_max[k].max(t.centroid[k]);
-        }
-    }
-
-    let count = end - start;
-    let node_idx = nodes.len();
-    if count <= 4 {
-        nodes.push(BvhNode {
-            aabb_min,
-            aabb_max,
-            kind: BvhNodeKind::Leaf { start, count },
-        });
-        return node_idx;
-    }
-
-    let extent = [
-        c_max[0] - c_min[0],
-        c_max[1] - c_min[1],
-        c_max[2] - c_min[2],
-    ];
-    let axis = if extent[0] >= extent[1] && extent[0] >= extent[2] {
-        0
-    } else if extent[1] >= extent[2] {
-        1
-    } else {
-        2
-    };
-
-    let mid = start + count / 2;
-    tris[start..end].select_nth_unstable_by(mid - start, |a, b| {
-        a.centroid[axis].total_cmp(&b.centroid[axis])
-    });
-
-    // Reserve placeholder slot before building children.
-    nodes.push(BvhNode {
-        aabb_min,
-        aabb_max,
-        kind: BvhNodeKind::Leaf { start: 0, count: 0 },
-    });
-    let left = build_bvh_recursive(tris, nodes, start, mid);
-    let right = build_bvh_recursive(tris, nodes, mid, end);
-    nodes[node_idx].kind = BvhNodeKind::Internal { left, right };
-    node_idx
-}
-
-/// Exact `f64` closest point on triangle `(a, b, c)` to query point `p` (Voronoi region method).
-fn closest_point_on_triangle(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
-    let ab = sub3(b, a);
-    let ac = sub3(c, a);
-    let ap = sub3(p, a);
-
-    let d1 = dot3(ab, ap);
-    let d2 = dot3(ac, ap);
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return a;
-    }
-
-    let bp = sub3(p, b);
-    let d3 = dot3(ab, bp);
-    let d4 = dot3(ac, bp);
-    if d3 >= 0.0 && d4 <= d3 {
-        return b;
-    }
-
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let v = d1 / (d1 - d3);
-        return add3(a, scale3(ab, v));
-    }
-
-    let cp = sub3(p, c);
-    let d5 = dot3(ab, cp);
-    let d6 = dot3(ac, cp);
-    if d6 >= 0.0 && d5 <= d6 {
-        return c;
-    }
-
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let w = d2 / (d2 - d6);
-        return add3(a, scale3(ac, w));
-    }
-
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        return add3(b, scale3(sub3(c, b), w));
-    }
-
-    let denom = 1.0 / (va + vb + vc);
-    let v = vb * denom;
-    let w = vc * denom;
-    add3(a, add3(scale3(ab, v), scale3(ac, w)))
 }
 
 #[inline]
@@ -738,18 +534,8 @@ fn point_aabb_distance_m(p: [f64; 3], min_v: [f64; 3], max_v: [f64; 3]) -> f64 {
 }
 
 #[inline]
-fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-#[inline]
 fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
 }
 
 #[inline]
@@ -764,12 +550,6 @@ fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
         a[2] * b[0] - a[0] * b[2],
         a[0] * b[1] - a[1] * b[0],
     ]
-}
-
-#[inline]
-fn dist_sq3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    let d = sub3(a, b);
-    dot3(d, d)
 }
 
 #[inline]
