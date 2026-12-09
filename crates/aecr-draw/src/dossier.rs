@@ -466,6 +466,7 @@ pub fn export_dossier_pdf_a2b(dossier: &EngineeringDossier) -> Result<Vec<u8>, D
         },
         primitives: prims,
         revision: RevisionId::ZERO,
+        clip_regions: Vec::new(),
     };
 
     let artifact = to_pdf_a2b(&sheet, &PdfA2bOptions::default())?;

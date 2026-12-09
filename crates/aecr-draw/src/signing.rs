@@ -721,6 +721,7 @@ mod tests {
                 b: [180.0, 20.0],
                 layer: DrawingLayer::WallCut,
             }],
+            clip_regions: Vec::new(),
         }
     }
 

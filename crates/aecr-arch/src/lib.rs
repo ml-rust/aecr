@@ -4,7 +4,9 @@
 #![forbid(unsafe_code)]
 
 pub mod curtain_wall;
+pub mod electrical;
 pub mod error;
+pub mod framing;
 pub mod gable_wall;
 pub mod geom;
 pub mod opening;
@@ -18,7 +20,17 @@ pub use curtain_wall::{
     CurtainGridSpacing, CurtainPanelKind, CurtainWallSpec, CurtainWallTakeoff, MullionProfile,
     build_curtain_wall_breps, curtain_wall_takeoff,
 };
+pub use electrical::{
+    ElectricalDeviceKind, PlacedElectricalDevice, RoomLightingLayoutSpec, SwitchGroupLink,
+    WallDeviceLayoutSpec, emit_electrical_device_commands, link_switch_to_luminaires,
+    place_devices_along_wall, plan_luminaire_grid,
+};
 pub use error::ArchError;
+pub use framing::{
+    FloorFramingRule, FramingAssembly, FramingCutLine, FramingCutList, FramingMaterial,
+    FramingMember, FramingMemberRole, FramingProfile, RoofPurlinRule, WallFramingRule,
+    build_framing_breps, generate_floor_framing, generate_roof_purlins, generate_wall_framing,
+};
 pub use gable_wall::GableWallSpec;
 pub use geom::{make_planar_polyhedron, make_prism_at, subtract_cutters};
 pub use opening::{DoorSwing, OpeningKind, OpeningSpec};

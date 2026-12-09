@@ -597,6 +597,7 @@ mod tests {
                 },
             ],
             revision: RevisionId::new(3),
+            clip_regions: Vec::new(),
         };
 
         let r12_a = to_dxf(&sheet, DxfVersion::R12)?;
@@ -674,6 +675,7 @@ mod tests {
                 },
             ],
             revision: RevisionId::new(4),
+            clip_regions: Vec::new(),
         };
 
         let r2010 = to_dxf(&sheet, DxfVersion::R2010)?;

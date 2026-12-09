@@ -1,7 +1,8 @@
 //! MEP thermal (`mepr-thermal`), pipe hydraulics (`mepr-fluid`), HVAC duct sizing (`mepr::duct`),
 //! and fire sprinkler (`mepr-fire`) verification.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::f64::consts::PI;
 
 use mepr::core::FluidSpec;
 use mepr::duct::{
@@ -12,21 +13,22 @@ use mepr::fire::{
     SupplyEvaluation, evaluate_supply_curve, solve_sprinkler_system,
 };
 use mepr::fluid::{
-    FluidError, GgaConfig, LinkId, LinkKind, NodeId as FluidNodeId, NodeKind as FluidNodeKind,
-    PipeNetwork, solve_pipe_network,
+    FluidError, FrictionFormula, GRAVITY_M_S2, GgaConfig, LinkId, LinkKind, NodeId as FluidNodeId,
+    NodeKind as FluidNodeKind, PipeNetwork, darcy_weisbach_headloss, solve_pipe_network,
 };
 use mepr::thermal::{OttvConfig, RtsConfig, ThermalZone, evaluate_ottv, solve_rts};
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::dtype::DType;
 use numr::ops::{ScalarOps, TensorOps};
 use numr::runtime::Runtime;
+use numr::runtime::cpu::{CpuDevice, CpuRuntime};
 
 use crate::error::PigError;
 use crate::graph::PigSnapshot;
 use crate::ids::NodeId;
 use crate::physics::schema::{
-    MepPipeLinkKindDto, MepPipeNodeKindDto, PigPhysicsSpec, collect_anchor_target_ids,
-    parse_physics_spec,
+    DuctFittingSpec, FixtureSizingStandard, MepPipeLinkKindDto, MepPipeNodeKindDto, PigPhysicsSpec,
+    collect_anchor_target_ids, parse_physics_spec,
 };
 use crate::verify::{Diagnostic, DiagnosticSeverity};
 
@@ -214,6 +216,10 @@ struct ParsedDuctSection {
     terminal_airflow_m3_s: f64,
     length_m: f64,
     local_loss_coeffs: Vec<f64>,
+    fittings: Vec<DuctFittingSpec>,
+    aspect_ratio: Option<f64>,
+    max_velocity_m_s: Option<f64>,
+    terminal_pressure_drop_pa: f64,
 }
 
 struct ParsedClimate {
@@ -888,6 +894,10 @@ pub fn verify_mep_duct_tree(
             terminal_airflow_m3_s,
             length_m,
             local_loss_coeffs,
+            fittings,
+            aspect_ratio,
+            max_velocity_m_s,
+            terminal_pressure_drop_pa,
         } = spec
         {
             collect_anchor_target_ids(node, &mut watched_nodes);
@@ -898,6 +908,10 @@ pub fn verify_mep_duct_tree(
                 terminal_airflow_m3_s,
                 length_m,
                 local_loss_coeffs,
+                fittings,
+                aspect_ratio,
+                max_velocity_m_s,
+                terminal_pressure_drop_pa,
             });
         }
     }
@@ -970,15 +984,22 @@ pub fn verify_mep_duct_tree(
             }
             None => None,
         };
+        let mut fitting_loss_coeffs = sec.local_loss_coeffs.clone();
+        for fitting in &sec.fittings {
+            let zeta = fitting.resolved_zeta()?;
+            for _ in 0..fitting.count {
+                fitting_loss_coeffs.push(zeta);
+            }
+        }
         tree_sections.push(DuctTreeSection {
             id: duct_id,
             parent,
             terminal_airflow_m3_s: sec.terminal_airflow_m3_s,
             length_m: sec.length_m,
-            fitting_loss_coeffs: sec.local_loss_coeffs.clone(),
-            terminal_pressure_drop_pa: 0.0,
-            aspect_ratio: None,
-            max_velocity_m_s: None,
+            fitting_loss_coeffs,
+            terminal_pressure_drop_pa: sec.terminal_pressure_drop_pa,
+            aspect_ratio: sec.aspect_ratio,
+            max_velocity_m_s: sec.max_velocity_m_s,
         });
     }
 
@@ -1343,4 +1364,588 @@ fn build_pipe_network(
             fluid_to_pig_link,
         },
     ))
+}
+
+const GPM_TO_M3_S: f64 = 6.309_019_64e-5;
+const L_S_TO_M3_S: f64 = 1.0e-3;
+const STANDARD_NOMINAL_BORES_MM: [u16; 11] = [15, 20, 25, 32, 40, 50, 65, 80, 100, 125, 150];
+
+/// IPC 2024 Table E103.3(2) predominantly flush-tank `(WSFU, GPM)` lookup points.
+const IPC_FLUSH_TANK_TABLE: &[(f64, f64)] = &[
+    (0.0, 0.0),
+    (1.0, 3.0),
+    (2.0, 5.0),
+    (3.0, 6.5),
+    (4.0, 8.0),
+    (5.0, 9.4),
+    (6.0, 10.7),
+    (8.0, 12.8),
+    (10.0, 14.6),
+    (15.0, 17.5),
+    (20.0, 19.6),
+    (30.0, 23.3),
+    (40.0, 26.3),
+    (50.0, 29.1),
+    (60.0, 32.0),
+    (80.0, 38.0),
+    (100.0, 43.5),
+    (150.0, 55.0),
+    (200.0, 65.0),
+    (300.0, 85.0),
+    (400.0, 105.0),
+    (500.0, 124.0),
+    (1000.0, 208.0),
+    (2000.0, 326.0),
+    (3000.0, 433.0),
+];
+
+/// IPC 2024 Table E103.3(2) predominantly flushometer-valve `(WSFU, GPM)` lookup points.
+const IPC_FLUSH_VALVE_TABLE: &[(f64, f64)] = &[
+    (0.0, 0.0),
+    (5.0, 15.0),
+    (10.0, 27.0),
+    (15.0, 31.0),
+    (20.0, 35.0),
+    (30.0, 42.0),
+    (40.0, 46.0),
+    (50.0, 51.5),
+    (60.0, 54.0),
+    (80.0, 61.6),
+    (100.0, 67.5),
+    (150.0, 77.0),
+    (200.0, 86.0),
+    (300.0, 108.0),
+    (400.0, 127.0),
+    (500.0, 143.0),
+    (1000.0, 208.0),
+    (2000.0, 326.0),
+    (3000.0, 433.0),
+];
+
+/// EN 806-3 simplified loading-unit `(LU, L/s)` lookup points.
+const EN_806_3_TABLE: &[(f64, f64)] = &[
+    (0.0, 0.0),
+    (1.0, 0.10),
+    (2.0, 0.15),
+    (3.0, 0.20),
+    (4.0, 0.23),
+    (5.0, 0.26),
+    (8.0, 0.35),
+    (10.0, 0.40),
+    (15.0, 0.50),
+    (20.0, 0.58),
+    (30.0, 0.72),
+    (50.0, 0.94),
+    (80.0, 1.20),
+    (100.0, 1.35),
+    (150.0, 1.65),
+    (200.0, 1.90),
+    (300.0, 2.35),
+    (500.0, 3.05),
+    (1000.0, 4.40),
+    (2000.0, 6.40),
+];
+
+/// One node in a domestic water plumbing distribution tree sized by [`size_plumbing_pipe_tree`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlumbingTreeNode {
+    /// Unique node identifier within the plumbing tree.
+    pub id: String,
+    /// Upstream parent node identifier (`None` for the supply root reservoir/riser).
+    pub parent_id: Option<String>,
+    /// Node elevation above datum in meters.
+    pub elevation_m: f64,
+    /// Pipe length from `parent_id` to `id` in meters (`0.0` for the root node).
+    pub pipe_length_m: f64,
+    /// Sum of minor fitting loss coefficients `K` on the incoming segment (`>= 0`).
+    pub minor_loss_k: f64,
+    /// Direct fixture loading units (IPC WSFU or EN 806-3 LU) attached at this node (`>= 0`).
+    pub fixture_units: f64,
+    /// Optional minimum required residual gauge pressure at this node in pascals (`Pa`).
+    pub min_pressure_pa: Option<f64>,
+}
+
+/// Configuration parameters for domestic water plumbing tree sizing via [`size_plumbing_pipe_tree`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlumbingSizingConfig {
+    /// Simultaneous-demand fixture-unit conversion standard.
+    pub standard: FixtureSizingStandard,
+    /// Fixed total hydraulic head at the supply root node in meters.
+    pub supply_head_m: f64,
+    /// Maximum allowable water velocity in meters per second (`> 0`, default `2.0`).
+    pub max_velocity_m_s: f64,
+    /// Maximum allowable Darcy-Weisbach friction gradient in `Pa/m` (`> 0`, default `400.0`).
+    pub max_friction_gradient_pa_per_m: f64,
+    /// Absolute internal pipe wall roughness in meters (`>= 0`, default copper `1.5e-6`).
+    pub roughness_m: f64,
+    /// Default minimum required residual gauge pressure at fixture nodes in `Pa` (default `100_000.0`).
+    pub default_min_pressure_pa: f64,
+    /// Water thermophysical properties (default `FluidSpec::water_20c()`).
+    pub fluid: FluidSpec,
+    /// Floating-point precision on `numr::Runtime` (`DType::F64` or `DType::F32`).
+    pub dtype: DType,
+}
+
+impl Default for PlumbingSizingConfig {
+    fn default() -> Self {
+        Self {
+            standard: FixtureSizingStandard::Ipc2024FlushTank,
+            supply_head_m: 35.0,
+            max_velocity_m_s: 2.0,
+            max_friction_gradient_pa_per_m: 400.0,
+            roughness_m: 1.5e-6,
+            default_min_pressure_pa: 100_000.0,
+            fluid: FluidSpec::water_20c(),
+            dtype: DType::F64,
+        }
+    }
+}
+
+/// Sized nominal bore and hydraulic performance for one segment in a plumbing tree.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SizedPlumbingSegment {
+    /// Downstream node identifier.
+    pub node_id: String,
+    /// Upstream parent node identifier.
+    pub parent_id: String,
+    /// Bottom-up accumulated WSFU or EN 806-3 loading units carried by this segment.
+    pub cumulative_fixture_units: f64,
+    /// Peak simultaneous design flow rate derived from `cumulative_fixture_units` in `m^3/s`.
+    pub design_flow_m3_s: f64,
+    /// Selected nominal bore (`DN15`..`DN150`) in millimeters.
+    pub nominal_dn_mm: u16,
+    /// Internal pipe diameter in meters.
+    pub internal_diameter_m: f64,
+    /// Solved mean water velocity in meters per second.
+    pub velocity_m_s: f64,
+    /// Darcy-Weisbach straight-pipe friction gradient at design flow in `Pa/m`.
+    pub friction_gradient_pa_per_m: f64,
+    /// Balanced total headloss across the segment from `mepr::fluid::solve_pipe_network` in meters.
+    pub headloss_m: f64,
+}
+
+/// Complete domestic water plumbing tree sizing and balanced hydraulic report.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlumbingTreeReport {
+    /// Total accumulated fixture units at the supply root.
+    pub total_fixture_units: f64,
+    /// Total simultaneous peak design flow at the supply root in `m^3/s`.
+    pub total_design_flow_m3_s: f64,
+    /// Sized pipe segments in deterministic node order.
+    pub segments: Vec<SizedPlumbingSegment>,
+    /// Balanced residual gauge pressures in pascals (`Pa`) keyed by node ID.
+    pub node_pressures_pa: BTreeMap<String, f64>,
+    /// Minimum residual gauge pressure across all non-root junctions in pascals (`Pa`).
+    pub min_pressure_pa: f64,
+    /// Maximum solved water velocity magnitude across all segments in `m/s`.
+    pub max_velocity_m_s: f64,
+    /// Final GGA maximum mass/energy residual from `mepr::fluid::solve_pipe_network`.
+    pub max_residual: f64,
+    /// `true` when every segment satisfies velocity, gradient, and residual pressure requirements.
+    pub passed: bool,
+    /// Diagnostics emitted for any velocity, gradient, or low-pressure violation.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Converts accumulated fixture or loading units (`>= 0`) into simultaneous peak volumetric flow
+/// (`m^3/s`) using piecewise-linear interpolation on IPC 2024 Table E103.3(2) or EN 806-3 tables.
+pub fn fixture_units_to_flow_m3_s(
+    units: f64,
+    standard: FixtureSizingStandard,
+) -> Result<f64, PigError> {
+    if !units.is_finite() || units < 0.0 {
+        return Err(PigError::InvalidParameter(format!(
+            "fixture units must be finite and >= 0, got {units}"
+        )));
+    }
+    if units == 0.0 {
+        return Ok(0.0);
+    }
+    let (table, scale) = match standard {
+        FixtureSizingStandard::Ipc2024FlushTank => (IPC_FLUSH_TANK_TABLE, GPM_TO_M3_S),
+        FixtureSizingStandard::Ipc2024FlushValve => (IPC_FLUSH_VALVE_TABLE, GPM_TO_M3_S),
+        FixtureSizingStandard::En806_3 => (EN_806_3_TABLE, L_S_TO_M3_S),
+    };
+    let raw = piecewise_linear_lookup(table, units);
+    Ok(raw * scale)
+}
+
+fn piecewise_linear_lookup(table: &[(f64, f64)], x: f64) -> f64 {
+    let Some(&(x0, y0)) = table.first() else {
+        return 0.0;
+    };
+    if x <= x0 {
+        return y0;
+    }
+    for pair in table.windows(2) {
+        let (xa, ya) = pair[0];
+        let (xb, yb) = pair[1];
+        if x <= xb {
+            let t = (x - xa) / (xb - xa);
+            return ya + t * (yb - ya);
+        }
+    }
+    if table.len() >= 2 {
+        let (xa, ya) = table[table.len() - 2];
+        let (xb, yb) = table[table.len() - 1];
+        let slope = (yb - ya) / (xb - xa);
+        return yb + slope * (x - xb);
+    }
+    y0
+}
+
+/// Sizes a domestic water plumbing pipe tree from bottom-up WSFU/LU accumulation to nominal bores
+/// (`DN15`..`DN150`) and verifies balanced nodal pressures via [`mepr::fluid::solve_pipe_network`].
+pub fn size_plumbing_pipe_tree<R>(
+    client: &R::Client,
+    nodes: &[PlumbingTreeNode],
+    config: &PlumbingSizingConfig,
+) -> Result<PlumbingTreeReport, PigError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
+{
+    if nodes.is_empty() {
+        return Err(PigError::InvalidParameter(
+            "plumbing tree must contain at least one node".to_owned(),
+        ));
+    }
+    if !config.supply_head_m.is_finite() {
+        return Err(PigError::InvalidParameter(format!(
+            "supply_head_m must be finite, got {}",
+            config.supply_head_m
+        )));
+    }
+    if !config.max_velocity_m_s.is_finite() || config.max_velocity_m_s <= 0.0 {
+        return Err(PigError::InvalidParameter(format!(
+            "max_velocity_m_s must be finite and > 0, got {}",
+            config.max_velocity_m_s
+        )));
+    }
+    if !config.max_friction_gradient_pa_per_m.is_finite()
+        || config.max_friction_gradient_pa_per_m <= 0.0
+    {
+        return Err(PigError::InvalidParameter(format!(
+            "max_friction_gradient_pa_per_m must be finite and > 0, got {}",
+            config.max_friction_gradient_pa_per_m
+        )));
+    }
+    if !config.roughness_m.is_finite() || config.roughness_m < 0.0 {
+        return Err(PigError::InvalidParameter(format!(
+            "roughness_m must be finite and >= 0, got {}",
+            config.roughness_m
+        )));
+    }
+    if !config.default_min_pressure_pa.is_finite() {
+        return Err(PigError::InvalidParameter(format!(
+            "default_min_pressure_pa must be finite, got {}",
+            config.default_min_pressure_pa
+        )));
+    }
+    if !matches!(config.dtype, DType::F64 | DType::F32) || !R::computes_float_dtype(config.dtype) {
+        return Err(PigError::MeprFluid(FluidError::UnsupportedDType(
+            config.dtype,
+        )));
+    }
+
+    let mut id_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut root_idx: Option<usize> = None;
+
+    for (idx, n) in nodes.iter().enumerate() {
+        if n.id.trim().is_empty() {
+            return Err(PigError::InvalidParameter(
+                "plumbing tree node id must not be empty".to_owned(),
+            ));
+        }
+        if id_to_idx.insert(n.id.as_str(), idx).is_some() {
+            return Err(PigError::InvalidParameter(format!(
+                "duplicate plumbing tree node id '{}'",
+                n.id
+            )));
+        }
+        if !n.elevation_m.is_finite() {
+            return Err(PigError::InvalidParameter(format!(
+                "plumbing node '{}' elevation_m must be finite",
+                n.id
+            )));
+        }
+        if !n.fixture_units.is_finite() || n.fixture_units < 0.0 {
+            return Err(PigError::InvalidParameter(format!(
+                "plumbing node '{}' fixture_units must be finite and >= 0",
+                n.id
+            )));
+        }
+        if !n.minor_loss_k.is_finite() || n.minor_loss_k < 0.0 {
+            return Err(PigError::InvalidParameter(format!(
+                "plumbing node '{}' minor_loss_k must be finite and >= 0",
+                n.id
+            )));
+        }
+        match &n.parent_id {
+            None => {
+                if root_idx.is_some() {
+                    return Err(PigError::InvalidParameter(
+                        "plumbing tree must have exactly one root node (parent_id = None)"
+                            .to_owned(),
+                    ));
+                }
+                root_idx = Some(idx);
+            }
+            Some(_) => {
+                if !n.pipe_length_m.is_finite() || n.pipe_length_m <= 0.0 {
+                    return Err(PigError::InvalidParameter(format!(
+                        "plumbing node '{}' pipe_length_m must be finite and > 0",
+                        n.id
+                    )));
+                }
+            }
+        }
+    }
+
+    let Some(root_idx) = root_idx else {
+        return Err(PigError::InvalidParameter(
+            "plumbing tree requires a supply root node with parent_id = None".to_owned(),
+        ));
+    };
+
+    let mut parent_indices: Vec<Option<usize>> = vec![None; nodes.len()];
+    let mut child_count: Vec<usize> = vec![0; nodes.len()];
+    for (idx, n) in nodes.iter().enumerate() {
+        if let Some(pid) = &n.parent_id {
+            let &pidx = id_to_idx.get(pid.as_str()).ok_or_else(|| {
+                PigError::InvalidParameter(format!(
+                    "plumbing node '{}' references unknown parent_id '{pid}'",
+                    n.id
+                ))
+            })?;
+            parent_indices[idx] = Some(pidx);
+            child_count[pidx] += 1;
+        }
+    }
+
+    // Bottom-up topological accumulation of fixture units (detects cycles cleanly).
+    let mut cumulative_fu: Vec<f64> = nodes.iter().map(|n| n.fixture_units).collect();
+    let mut remaining_children = child_count;
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    for (idx, &cnt) in remaining_children.iter().enumerate() {
+        if cnt == 0 {
+            queue.push_back(idx);
+        }
+    }
+
+    let mut visited = 0_usize;
+    while let Some(idx) = queue.pop_front() {
+        visited += 1;
+        if let Some(pidx) = parent_indices[idx] {
+            cumulative_fu[pidx] += cumulative_fu[idx];
+            remaining_children[pidx] -= 1;
+            if remaining_children[pidx] == 0 {
+                queue.push_back(pidx);
+            }
+        }
+    }
+    if visited != nodes.len() {
+        return Err(PigError::InvalidParameter(
+            "plumbing tree contains a cycle or disconnected branch".to_owned(),
+        ));
+    }
+
+    let total_fixture_units = cumulative_fu[root_idx];
+    let total_design_flow_m3_s = fixture_units_to_flow_m3_s(total_fixture_units, config.standard)?;
+
+    let mut diagnostics: Vec<Diagnostic> = Vec::new();
+    let mut selected_dn: Vec<u16> = vec![STANDARD_NOMINAL_BORES_MM[0]; nodes.len()];
+    let mut seg_design_flow: Vec<f64> = vec![0.0; nodes.len()];
+    let mut seg_gradient_pa_m: Vec<f64> = vec![0.0; nodes.len()];
+
+    for idx in 0..nodes.len() {
+        if parent_indices[idx].is_none() {
+            continue;
+        }
+        let q = fixture_units_to_flow_m3_s(cumulative_fu[idx], config.standard)?;
+        seg_design_flow[idx] = q;
+        let (dn, grad_pa_m, met_limits) = select_nominal_bore_dn(q, config)?;
+        selected_dn[idx] = dn;
+        seg_gradient_pa_m[idx] = grad_pa_m;
+        if !met_limits {
+            diagnostics.push(Diagnostic {
+                node: None,
+                code: "MEPR_PLUMBING_OVERSIZE".to_owned(),
+                message: format!(
+                    "plumbing segment '{}' (Q={:.5} m^3/s) exceeds velocity or gradient limit even at DN{dn}",
+                    nodes[idx].id, q
+                ),
+                severity: DiagnosticSeverity::Error,
+            });
+        }
+    }
+
+    // Build pressurized PipeNetwork for exact GGA hydraulic balancing.
+    let mut network = PipeNetwork::new();
+    let mut idx_to_fluid_node: Vec<FluidNodeId> = Vec::with_capacity(nodes.len());
+    for (idx, n) in nodes.iter().enumerate() {
+        let fid = FluidNodeId(u32::try_from(idx + 1).map_err(|_| {
+            PigError::InvalidParameter("plumbing tree node count exceeds u32".to_owned())
+        })?);
+        let kind = if idx == root_idx {
+            FluidNodeKind::Reservoir {
+                total_head_m: config.supply_head_m,
+            }
+        } else {
+            let base_demand_m3_s = if total_fixture_units > 0.0 && n.fixture_units > 0.0 {
+                total_design_flow_m3_s * (n.fixture_units / total_fixture_units)
+            } else {
+                0.0
+            };
+            FluidNodeKind::Junction {
+                elevation_m: n.elevation_m,
+                base_demand_m3_s,
+            }
+        };
+        network.add_node(fid, kind)?;
+        idx_to_fluid_node.push(fid);
+    }
+
+    let mut idx_to_link: BTreeMap<usize, LinkId> = BTreeMap::new();
+    let mut next_lid = 1_u32;
+    for (idx, n) in nodes.iter().enumerate() {
+        let Some(pidx) = parent_indices[idx] else {
+            continue;
+        };
+        let lid = LinkId(next_lid);
+        next_lid = next_lid.saturating_add(1);
+        let d_m = f64::from(selected_dn[idx]) * 1.0e-3;
+        network.add_link(
+            lid,
+            idx_to_fluid_node[pidx],
+            idx_to_fluid_node[idx],
+            LinkKind::Pipe {
+                length_m: n.pipe_length_m,
+                diameter_m: d_m,
+                minor_loss_k: n.minor_loss_k,
+                formula: FrictionFormula::DarcyWeisbach {
+                    roughness_m: config.roughness_m,
+                },
+            },
+        )?;
+        idx_to_link.insert(idx, lid);
+    }
+
+    let mut gga_cfg = GgaConfig::for_dtype(config.dtype)?;
+    gga_cfg.fluid = config.fluid.clone();
+    let sol = solve_pipe_network::<R>(client, &network, &gga_cfg)?;
+
+    let mut node_pressures_pa: BTreeMap<String, f64> = BTreeMap::new();
+    let mut min_pressure_pa = f64::INFINITY;
+    for (idx, n) in nodes.iter().enumerate() {
+        let p_pa = sol.node_pressure_pa(idx_to_fluid_node[idx])?;
+        node_pressures_pa.insert(n.id.clone(), p_pa);
+        if idx != root_idx {
+            min_pressure_pa = min_pressure_pa.min(p_pa);
+            let req_p = n.min_pressure_pa.unwrap_or(config.default_min_pressure_pa);
+            if p_pa < req_p {
+                diagnostics.push(Diagnostic {
+                    node: None,
+                    code: "MEPR_PLUMBING_LOW_PRESSURE".to_owned(),
+                    message: format!(
+                        "plumbing node '{}' residual pressure {:.1} Pa is below minimum {:.1} Pa",
+                        n.id, p_pa, req_p
+                    ),
+                    severity: DiagnosticSeverity::Error,
+                });
+            }
+        }
+    }
+
+    let mut segments = Vec::with_capacity(nodes.len().saturating_sub(1));
+    let mut max_velocity_m_s = 0.0_f64;
+    for (idx, n) in nodes.iter().enumerate() {
+        let Some(pidx) = parent_indices[idx] else {
+            continue;
+        };
+        let Some(&lid) = idx_to_link.get(&idx) else {
+            continue;
+        };
+        let v_abs = sol.link_velocity_m_s(lid)?.abs();
+        let hl_m = sol.link_headloss_m(lid)?;
+        max_velocity_m_s = max_velocity_m_s.max(v_abs);
+        if v_abs > config.max_velocity_m_s + 1.0e-9 {
+            diagnostics.push(Diagnostic {
+                node: None,
+                code: "MEPR_PLUMBING_HIGH_VELOCITY".to_owned(),
+                message: format!(
+                    "plumbing segment '{}' velocity {:.3} m/s exceeds maximum {:.3} m/s",
+                    n.id, v_abs, config.max_velocity_m_s
+                ),
+                severity: DiagnosticSeverity::Error,
+            });
+        }
+        let dn = selected_dn[idx];
+        segments.push(SizedPlumbingSegment {
+            node_id: n.id.clone(),
+            parent_id: nodes[pidx].id.clone(),
+            cumulative_fixture_units: cumulative_fu[idx],
+            design_flow_m3_s: seg_design_flow[idx],
+            nominal_dn_mm: dn,
+            internal_diameter_m: f64::from(dn) * 1.0e-3,
+            velocity_m_s: v_abs,
+            friction_gradient_pa_per_m: seg_gradient_pa_m[idx],
+            headloss_m: hl_m,
+        });
+    }
+
+    let passed = !diagnostics
+        .iter()
+        .any(|d| d.severity == DiagnosticSeverity::Error);
+
+    Ok(PlumbingTreeReport {
+        total_fixture_units,
+        total_design_flow_m3_s,
+        segments,
+        node_pressures_pa,
+        min_pressure_pa: if min_pressure_pa.is_finite() {
+            min_pressure_pa
+        } else {
+            0.0
+        },
+        max_velocity_m_s,
+        max_residual: sol.max_residual,
+        passed,
+        diagnostics,
+    })
+}
+
+/// Runs [`size_plumbing_pipe_tree`] on the default [`CpuRuntime`] client.
+pub fn size_plumbing_pipe_tree_cpu(
+    nodes: &[PlumbingTreeNode],
+    config: &PlumbingSizingConfig,
+) -> Result<PlumbingTreeReport, PigError> {
+    let device = CpuDevice::new();
+    let client = CpuRuntime::default_client(&device);
+    size_plumbing_pipe_tree::<CpuRuntime>(&client, nodes, config)
+}
+
+fn select_nominal_bore_dn(
+    flow_m3_s: f64,
+    config: &PlumbingSizingConfig,
+) -> Result<(u16, f64, bool), PigError> {
+    if flow_m3_s <= 0.0 {
+        return Ok((STANDARD_NOMINAL_BORES_MM[0], 0.0, true));
+    }
+    let mut last_dn = STANDARD_NOMINAL_BORES_MM[0];
+    let mut last_grad = 0.0_f64;
+    for dn in STANDARD_NOMINAL_BORES_MM {
+        let d_m = f64::from(dn) * 1.0e-3;
+        let area = 0.25 * PI * d_m * d_m;
+        let vel = flow_m3_s / area;
+        let (hf_per_m, _) =
+            darcy_weisbach_headloss(flow_m3_s, 1.0, d_m, config.roughness_m, 0.0, &config.fluid)?;
+        let grad_pa_m = config.fluid.density_kg_m3 * GRAVITY_M_S2 * hf_per_m.abs();
+        last_dn = dn;
+        last_grad = grad_pa_m;
+        if vel <= config.max_velocity_m_s && grad_pa_m <= config.max_friction_gradient_pa_per_m {
+            return Ok((dn, grad_pa_m, true));
+        }
+    }
+    Ok((last_dn, last_grad, false))
 }

@@ -375,6 +375,8 @@ mod tests {
                 hatch_by_solid: BTreeMap::new(),
                 layer_by_solid: BTreeMap::new(),
                 walls: vec![],
+                scope_box: None,
+                crop_annotation_mode: crate::scope_box::CropAnnotationMode::default(),
             }
             .with_walls(vec![wall]),
         );

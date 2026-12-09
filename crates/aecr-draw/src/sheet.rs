@@ -11,7 +11,9 @@ use cadr::hlr::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::dimension::{DimensionChain, project_dimension_chain, project_grid_axes};
+use crate::dimension::{
+    DimensionChain, project_dimension_chain, project_grid_axes, resolve_dimension_chain,
+};
 use crate::error::DrawError;
 use crate::export_dxf::{DxfVersion, to_dxf};
 use crate::export_pdf::to_pdf;
@@ -22,6 +24,10 @@ use crate::layers::{DrawingLayer, classify_segment_layer};
 use crate::paper::{
     DrawingScale, PaperOrientation, PaperSize, SheetPrimitive, TextAlign, TitleBlockSpec,
     generate_scale_bar, generate_title_block, world_2d_to_sheet_mm,
+};
+use crate::scope_box::{
+    CropAnnotationMode, ScopeBox, ViewportClipRegion, clip_primitives_to_polygon, sanitize_clip_id,
+    scope_box_boundary_primitives,
 };
 use crate::symbolic::{collect_symbolic_walls, emit_symbolic_walls};
 
@@ -69,6 +75,10 @@ pub struct SheetViewport {
     pub layer_by_solid: BTreeMap<u32, DrawingLayer>,
     /// Optional parametric walls rendered symbolically (composite layers + door/window symbols).
     pub walls: Vec<WallSpec>,
+    /// Optional 3D [`ScopeBox`] cropping both 3D inputs and 2D projected primitives.
+    pub scope_box: Option<ScopeBox>,
+    /// Controls whether viewport annotations are clipped to `scope_box` or kept outside the crop.
+    pub crop_annotation_mode: CropAnnotationMode,
 }
 
 impl SheetViewport {
@@ -76,6 +86,20 @@ impl SheetViewport {
     #[must_use]
     pub fn with_walls(mut self, walls: Vec<WallSpec>) -> Self {
         self.walls = walls;
+        self
+    }
+
+    /// Attaches a 3D [`ScopeBox`] crop volume to this viewport.
+    #[must_use]
+    pub fn with_scope_box(mut self, scope_box: ScopeBox) -> Self {
+        self.scope_box = Some(scope_box);
+        self
+    }
+
+    /// Sets the [`CropAnnotationMode`] controlling annotation clipping for this viewport.
+    #[must_use]
+    pub fn with_crop_annotation_mode(mut self, mode: CropAnnotationMode) -> Self {
+        self.crop_annotation_mode = mode;
         self
     }
 }
@@ -106,6 +130,9 @@ pub struct EvaluatedSheet {
     pub primitives: Vec<SheetPrimitive>,
     /// Source `PigGraph` revision at evaluation time (or [`RevisionId::ZERO`] when absent).
     pub revision: RevisionId,
+    /// Active viewport 2D clipping regions used for SVG `<defs><clipPath>` wrapping.
+    #[serde(default)]
+    pub clip_regions: Vec<ViewportClipRegion>,
 }
 
 /// Live associative 2D drawing sheet builder over `cadr::brep` solids and `aecr_pig::PigGraph`.
@@ -207,6 +234,7 @@ impl DrawingSheet {
         };
 
         let mut primitives = Vec::new();
+        let mut clip_regions = Vec::new();
         let mut total_hlr_items = 0_usize;
 
         for vp in &self.viewports {
@@ -217,16 +245,54 @@ impl DrawingSheet {
                 )));
             }
 
-            let drawing = if solids.is_empty() {
+            let crop_poly = if let Some(ref sb) = vp.scope_box {
+                Some(sb.projected_crop_polygon_mm(&vp.view, vp.scale, vp.sheet_origin_mm)?)
+            } else {
+                None
+            };
+
+            // 3D crop clamping of B-Rep solids and symbolic walls before HLR/symbolic slicing.
+            let active_solids: Vec<SolidId> = if let Some(ref sb) = vp.scope_box {
+                solids
+                    .iter()
+                    .copied()
+                    .filter(|&sid| match solid_world_aabb(brep, sid) {
+                        Some((bmin, bmax)) => sb.intersects_aabb_3d(bmin, bmax),
+                        None => true,
+                    })
+                    .collect()
+            } else {
+                solids.to_vec()
+            };
+
+            let drawing = if active_solids.is_empty() {
                 ProjectedDrawing {
                     cut_loops: Vec::new(),
                     segments: Vec::new(),
                     bounds: Aabb2::EMPTY,
                 }
             } else {
-                compute_hlr(brep, solids, &vp.view, vp.section.as_ref(), &vp.hlr_config)?
+                compute_hlr(
+                    brep,
+                    &active_solids,
+                    &vp.view,
+                    vp.section.as_ref(),
+                    &vp.hlr_config,
+                )?
             };
-            let symbolic_walls = collect_symbolic_walls(&vp.walls, pig);
+            let all_symbolic_walls = collect_symbolic_walls(&vp.walls, pig);
+            let symbolic_walls: Vec<WallSpec> = if let Some(ref sb) = vp.scope_box {
+                all_symbolic_walls
+                    .iter()
+                    .filter(|w| {
+                        let (bmin, bmax) = wall_world_aabb(w);
+                        sb.intersects_aabb_3d(bmin, bmax)
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                all_symbolic_walls.clone()
+            };
             let sym_prims = emit_symbolic_walls(
                 &symbolic_walls,
                 &vp.view,
@@ -236,19 +302,10 @@ impl DrawingSheet {
             )?;
             total_hlr_items += drawing.segments.len() + drawing.cut_loops.len() + sym_prims.len();
 
-            // 1. Project structural grid axes from PigGraph when supplied.
-            if let Some(graph) = pig {
-                let grid_prims = project_grid_axes(
-                    graph,
-                    &vp.view,
-                    vp.scale,
-                    vp.sheet_origin_mm,
-                    drawable_bounds,
-                )?;
-                primitives.extend(grid_prims);
-            }
+            let clip_start = primitives.len();
 
-            // 2. Generate clipped cut-loop hatching grouped by solid to preserve outer + hole pairing.
+            // 1. Collect model primitives (cut-loop hatches, HLR segments, symbolic walls).
+            let mut model_prims = Vec::new();
             if !drawing.cut_loops.is_empty() {
                 let mut grouped_loops: BTreeMap<u32, Vec<cadr::hlr::CutLoop>> = BTreeMap::new();
                 for cut_loop in drawing.cut_loops {
@@ -270,28 +327,31 @@ impl DrawingSheet {
                         vp.sheet_origin_mm,
                         pattern,
                     )?;
-                    primitives.extend(hatch_prims);
+                    model_prims.extend(hatch_prims);
                 }
             }
 
-            // 3. Emit classified HLR vector line segments in sheet mm and symbolic wall symbols.
-            let mut vp_min_y = f64::INFINITY;
-            let mut vp_min_x = f64::INFINITY;
-            let mut vp_max_x = f64::NEG_INFINITY;
             for seg in &drawing.segments {
                 let a_mm = world_2d_to_sheet_mm(seg.a, vp.scale, vp.sheet_origin_mm);
                 let b_mm = world_2d_to_sheet_mm(seg.b, vp.scale, vp.sheet_origin_mm);
-                vp_min_x = vp_min_x.min(a_mm[0]).min(b_mm[0]);
-                vp_max_x = vp_max_x.max(a_mm[0]).max(b_mm[0]);
-                vp_min_y = vp_min_y.min(a_mm[1]).min(b_mm[1]);
                 let layer = resolve_segment_layer(brep, seg, &vp.layer_by_solid);
-                primitives.push(SheetPrimitive::Line {
+                model_prims.push(SheetPrimitive::Line {
                     a: a_mm,
                     b: b_mm,
                     layer,
                 });
             }
-            for prim in &sym_prims {
+            model_prims.extend(sym_prims);
+
+            if let Some(ref poly) = crop_poly {
+                model_prims =
+                    clip_primitives_to_polygon(model_prims, poly, CropAnnotationMode::ClipAll);
+            }
+
+            let mut vp_min_y = f64::INFINITY;
+            let mut vp_min_x = f64::INFINITY;
+            let mut vp_max_x = f64::NEG_INFINITY;
+            for prim in &model_prims {
                 match prim {
                     SheetPrimitive::Line { a, b, .. } => {
                         vp_min_x = vp_min_x.min(a[0]).min(b[0]);
@@ -303,35 +363,85 @@ impl DrawingSheet {
                         vp_max_x = vp_max_x.max(center[0] + radius);
                         vp_min_y = vp_min_y.min(center[1] - radius);
                     }
+                    SheetPrimitive::Polygon { rings, .. } => {
+                        for ring in rings {
+                            for pt in ring {
+                                vp_min_x = vp_min_x.min(pt[0]);
+                                vp_max_x = vp_max_x.max(pt[0]);
+                                vp_min_y = vp_min_y.min(pt[1]);
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
-            primitives.extend(sym_prims);
 
-            // 4. Emit associative dimension chains bound to this viewport.
+            // 2. Collect viewport annotations (grid axes, resolved associative dimensions, caption).
+            let mut anno_prims = Vec::new();
+            if let Some(graph) = pig {
+                let grid_prims = project_grid_axes(
+                    graph,
+                    &vp.view,
+                    vp.scale,
+                    vp.sheet_origin_mm,
+                    drawable_bounds,
+                )?;
+                anno_prims.extend(grid_prims);
+            }
+
             for dim in &self.dimensions {
                 if dim.viewport_id == vp.id {
-                    let dim_prims = project_dimension_chain(
-                        &dim.chain,
-                        &vp.view,
-                        vp.scale,
-                        vp.sheet_origin_mm,
-                    )?;
-                    primitives.extend(dim_prims);
+                    let resolved = resolve_dimension_chain(&dim.chain, pig, &all_symbolic_walls);
+                    let dim_prims =
+                        project_dimension_chain(&resolved, &vp.view, vp.scale, vp.sheet_origin_mm)?;
+                    anno_prims.extend(dim_prims);
                 }
             }
 
-            // 5. Optional viewport caption placed cleanly beneath the projected model bounds.
             if !vp.title.trim().is_empty() && vp_min_x.is_finite() && vp_max_x.is_finite() {
                 let title_y = (vp_min_y - 12.0).max(14.0);
                 let title_x = 0.5 * (vp_min_x + vp_max_x);
-                primitives.push(SheetPrimitive::Text {
+                anno_prims.push(SheetPrimitive::Text {
                     pos: [title_x, title_y],
                     height_mm: 3.0,
                     content: format!("{} ({})", vp.title, vp.scale.label()),
                     layer: DrawingLayer::AnnoText,
                     align: TextAlign::Center,
                 });
+            }
+
+            // 3. Emit model primitives and annotations, recording SVG clip regions when cropped.
+            if let (Some(sb), Some(poly)) = (vp.scope_box.as_ref(), crop_poly) {
+                primitives.extend(model_prims);
+                let clip_end = match vp.crop_annotation_mode {
+                    CropAnnotationMode::KeepAnnotationsOutsideCrop => {
+                        let end = primitives.len();
+                        primitives.extend(anno_prims);
+                        end
+                    }
+                    CropAnnotationMode::ClipAll => {
+                        let clipped_annos = clip_primitives_to_polygon(
+                            anno_prims,
+                            &poly,
+                            CropAnnotationMode::ClipAll,
+                        );
+                        primitives.extend(clipped_annos);
+                        primitives.len()
+                    }
+                };
+                if clip_end > clip_start {
+                    clip_regions.push(ViewportClipRegion {
+                        clip_id: sanitize_clip_id(&vp.id),
+                        polygon_mm: poly.clone(),
+                        primitive_range: clip_start..clip_end,
+                    });
+                }
+                if sb.draw_boundary {
+                    primitives.extend(scope_box_boundary_primitives(&poly));
+                }
+            } else {
+                primitives.extend(anno_prims);
+                primitives.extend(model_prims);
             }
         }
 
@@ -364,6 +474,7 @@ impl DrawingSheet {
             title_block: self.title_block.clone(),
             primitives,
             revision,
+            clip_regions,
         };
         validate_evaluated_sheet(&evaluated)?;
         self.last_revision = Some(revision);
@@ -428,6 +539,51 @@ fn solid_for_edge(brep: &BrepModel, edge_id: cadr::brep::EdgeId) -> Option<Solid
     let ce = brep.coedges.get(ce_id)?;
     let loop_obj = brep.loops.get(ce.face_loop)?;
     solid_for_face(brep, loop_obj.face)
+}
+
+fn solid_world_aabb(brep: &BrepModel, solid_id: SolidId) -> Option<([f64; 3], [f64; 3])> {
+    let solid = brep.solids.get(solid_id)?;
+    let shell = brep.shells.get(solid.outer_shell)?;
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut count = 0_usize;
+    for &fid in &shell.faces {
+        let Some(face) = brep.faces.get(fid) else {
+            continue;
+        };
+        let Ok(coedges) = brep.loop_coedges(face.outer_loop) else {
+            continue;
+        };
+        for ce_id in coedges {
+            let Some(ce) = brep.coedges.get(ce_id) else {
+                continue;
+            };
+            let Some(edge) = brep.edges.get(ce.edge) else {
+                continue;
+            };
+            for vid in [edge.start, edge.end] {
+                if let Some(v) = brep.vertices.get(vid) {
+                    for axis in 0..3 {
+                        lo[axis] = lo[axis].min(v.point[axis]);
+                        hi[axis] = hi[axis].max(v.point[axis]);
+                    }
+                    count += 1;
+                }
+            }
+        }
+    }
+    (count > 0).then_some((lo, hi))
+}
+
+fn wall_world_aabb(wall: &WallSpec) -> ([f64; 3], [f64; 3]) {
+    let pad = 0.5 * wall.assembly.total_thickness_m().max(0.0);
+    let min_x = wall.start[0].min(wall.end[0]) - pad;
+    let max_x = wall.start[0].max(wall.end[0]) + pad;
+    let min_y = wall.start[1].min(wall.end[1]) - pad;
+    let max_y = wall.start[1].max(wall.end[1]) + pad;
+    let min_z = wall.base_elevation_m;
+    let max_z = wall.base_elevation_m + wall.height_m.max(0.0);
+    ([min_x, min_y, min_z], [max_x, max_y, max_z])
 }
 
 pub(crate) fn validate_evaluated_sheet(sheet: &EvaluatedSheet) -> Result<(), DrawError> {
@@ -662,6 +818,8 @@ mod tests {
             hatch_by_solid,
             layer_by_solid: BTreeMap::new(),
             walls: Vec::new(),
+            scope_box: None,
+            crop_annotation_mode: crate::scope_box::CropAnnotationMode::default(),
         });
 
         sheet.add_dimension(
@@ -673,11 +831,13 @@ mod tests {
                         label: None,
                         world_point: [0.0, 0.0, 0.0],
                         anchor: None,
+                        snap_target: None,
                     },
                     DimensionTick {
                         label: None,
                         world_point: [6.0, 0.0, 0.0],
                         anchor: None,
+                        snap_target: None,
                     },
                 ],
                 offset_mm: -12.0,
@@ -848,6 +1008,8 @@ mod tests {
                 hatch_by_solid: BTreeMap::new(),
                 layer_by_solid: BTreeMap::new(),
                 walls: Vec::new(),
+                scope_box: None,
+                crop_annotation_mode: crate::scope_box::CropAnnotationMode::default(),
             }
             .with_walls(vec![wall]),
         );
@@ -890,5 +1052,72 @@ mod tests {
         let model = BrepModel::new();
         let err = sheet.rebuild(&model, &[], None);
         assert!(matches!(err, Err(DrawError::EmptyDrawing)));
+    }
+
+    #[test]
+    fn scope_box_crops_3d_solids_2d_primitives_and_emits_svg_clip_path() -> Result<(), DrawError> {
+        use crate::scope_box::{CropAnnotationMode, ScopeBox};
+
+        let mut brep = BrepModel::new();
+        let inside = brep
+            .make_box([0.0, 0.0, 0.0], [6.0, 4.0, 3.0])
+            .map_err(cadr::hlr::HlrError::from)?;
+        let outside = brep
+            .make_box([50.0, 50.0, 0.0], [4.0, 4.0, 3.0])
+            .map_err(cadr::hlr::HlrError::from)?;
+
+        let mut sheet = DrawingSheet::new(
+            PaperSize::IsoA3,
+            PaperOrientation::Landscape,
+            DrawingScale::scale_1_100(),
+            TitleBlockSpec::default(),
+        );
+        sheet.add_viewport(
+            SheetViewport {
+                id: "vp-cropped".to_owned(),
+                title: "CROPPED PLAN".to_owned(),
+                view: ViewProjection::plan([0.0, 0.0, 0.0], 20.0)?,
+                section: Some(SectionVolume::half_space(SectionPlane::horizontal(1.5)?)),
+                hlr_config: HlrConfig::default(),
+                scale: DrawingScale::scale_1_100(),
+                sheet_origin_mm: [100.0, 100.0],
+                default_hatch: HatchPattern::Diagonal45 { spacing_mm: 3.0 },
+                hatch_by_solid: BTreeMap::new(),
+                layer_by_solid: BTreeMap::new(),
+                walls: Vec::new(),
+                scope_box: None,
+                crop_annotation_mode: CropAnnotationMode::KeepAnnotationsOutsideCrop,
+            }
+            .with_scope_box(ScopeBox {
+                id: "SB-1".to_owned(),
+                name: "West Half".to_owned(),
+                min_m: [0.0, 0.0, 0.0],
+                max_m: [3.0, 4.0, 3.0],
+                rotation_rad: 0.0,
+                draw_boundary: true,
+            }),
+        );
+
+        let evaluated = sheet.rebuild(&brep, &[inside, outside], None)?;
+        assert_eq!(evaluated.clip_regions.len(), 1);
+        assert_eq!(evaluated.clip_regions[0].clip_id, "clip-vp-cropped");
+        // Verify all model wall-cut lines are geometrically clipped to x <= 130 mm (origin 100 + 3m * 10mm/m).
+        for prim in &evaluated.primitives[evaluated.clip_regions[0].primitive_range.clone()] {
+            if let SheetPrimitive::Line {
+                a,
+                b,
+                layer: DrawingLayer::WallCut,
+            } = prim
+            {
+                assert!(a[0] <= 130.0 + 1e-4 && b[0] <= 130.0 + 1e-4);
+            }
+        }
+
+        let svg_bytes = sheet.export(&evaluated, SheetFormat::Svg)?;
+        let svg = std::str::from_utf8(&svg_bytes).map_err(|e| DrawError::Export(e.to_string()))?;
+        assert!(svg.contains("<defs>"));
+        assert!(svg.contains("<clipPath id=\"clip-vp-cropped\">"));
+        assert!(svg.contains("clip-path=\"url(#clip-vp-cropped)\""));
+        Ok(())
     }
 }

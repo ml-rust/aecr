@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::DrawError;
 use crate::paper::DrawingScale;
+use crate::scope_box::ScopeBox;
+use crate::sheet::{DrawingSheet, SheetViewport};
 
 /// Semantic architectural view type registered in [`ViewRegistry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -252,6 +254,9 @@ pub struct ViewSpec {
     pub filters: Vec<ViewFilterRule>,
     /// Optional name of the [`ViewTemplate`] bound to this view.
     pub template_name: Option<String>,
+    /// Optional [`ScopeBox::id`] synchronizing this view's 3D crop extents.
+    #[serde(default)]
+    pub scope_box_id: Option<String>,
 }
 
 /// Resolved element visibility and graphic presentation in a specific view.
@@ -269,11 +274,13 @@ pub struct ElementGraphicsOverride {
     pub range_band: Option<ViewRangeBand>,
 }
 
-/// Registry managing reusable [`ViewTemplate`]s and live [`ViewSpec`] definitions.
+/// Registry managing reusable [`ViewTemplate`]s, [`ScopeBox`]es, and live [`ViewSpec`] definitions.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ViewRegistry {
     templates: BTreeMap<String, ViewTemplate>,
     views: BTreeMap<String, ViewSpec>,
+    #[serde(default)]
+    scope_boxes: BTreeMap<String, ScopeBox>,
 }
 
 impl ViewRegistry {
@@ -327,6 +334,13 @@ impl ViewRegistry {
         }
         if let Some(underlay) = spec.underlay {
             underlay.validate()?;
+        }
+        if let Some(ref sb_id) = spec.scope_box_id
+            && !self.scope_boxes.contains_key(sb_id)
+        {
+            return Err(DrawError::InvalidSheet(format!(
+                "unknown scope box '{sb_id}'"
+            )));
         }
         if let Some(ref tpl_name) = spec.template_name {
             let tpl = self.templates.get(tpl_name).ok_or_else(|| {
@@ -441,6 +455,130 @@ impl ViewRegistry {
             override_hex,
             range_band,
         })
+    }
+
+    /// Registers or replaces a [`ScopeBox`] after validating its 3D extents and rotation.
+    pub fn register_scope_box(&mut self, scope_box: ScopeBox) -> Result<(), DrawError> {
+        scope_box.validate()?;
+        self.scope_boxes.insert(scope_box.id.clone(), scope_box);
+        Ok(())
+    }
+
+    /// Updates an existing [`ScopeBox`] in place so all assigned views share the revised crop volume.
+    pub fn update_scope_box(&mut self, scope_box: ScopeBox) -> Result<(), DrawError> {
+        scope_box.validate()?;
+        if !self.scope_boxes.contains_key(&scope_box.id) {
+            return Err(DrawError::InvalidSheet(format!(
+                "unknown scope box '{}'",
+                scope_box.id
+            )));
+        }
+        self.scope_boxes.insert(scope_box.id.clone(), scope_box);
+        Ok(())
+    }
+
+    /// Returns a registered [`ScopeBox`] by identifier.
+    #[must_use]
+    pub fn get_scope_box(&self, id: &str) -> Option<&ScopeBox> {
+        self.scope_boxes.get(id)
+    }
+
+    /// Returns all registered scope boxes ordered by identifier.
+    #[must_use]
+    pub fn scope_boxes(&self) -> &BTreeMap<String, ScopeBox> {
+        &self.scope_boxes
+    }
+
+    /// Assigns (or clears when `None`) a registered [`ScopeBox`] on an existing view.
+    pub fn assign_scope_box(
+        &mut self,
+        view_id: &str,
+        scope_box_id: Option<&str>,
+    ) -> Result<(), DrawError> {
+        if let Some(sb_id) = scope_box_id
+            && !self.scope_boxes.contains_key(sb_id)
+        {
+            return Err(DrawError::InvalidSheet(format!(
+                "unknown scope box '{sb_id}'"
+            )));
+        }
+        let view = self
+            .views
+            .get_mut(view_id)
+            .ok_or_else(|| DrawError::InvalidSheet(format!("unknown view '{view_id}'")))?;
+        view.scope_box_id = scope_box_id.map(str::to_owned);
+        Ok(())
+    }
+
+    /// Returns all views currently bound to `scope_box_id` in deterministic `view_id` order.
+    #[must_use]
+    pub fn views_using_scope_box(&self, scope_box_id: &str) -> Vec<&ViewSpec> {
+        self.views
+            .values()
+            .filter(|v| v.scope_box_id.as_deref() == Some(scope_box_id))
+            .collect()
+    }
+
+    /// Synchronizes `viewport.scope_box` from the [`ScopeBox`] assigned to `view_id`.
+    pub fn sync_viewport_scope_box(
+        &self,
+        view_id: &str,
+        viewport: &mut SheetViewport,
+    ) -> Result<(), DrawError> {
+        let view = self
+            .views
+            .get(view_id)
+            .ok_or_else(|| DrawError::InvalidSheet(format!("unknown view '{view_id}'")))?;
+        viewport.scope_box = match &view.scope_box_id {
+            Some(sb_id) => Some(
+                self.scope_boxes
+                    .get(sb_id)
+                    .ok_or_else(|| {
+                        DrawError::InvalidSheet(format!(
+                            "view '{view_id}' references unknown scope box '{sb_id}'"
+                        ))
+                    })?
+                    .clone(),
+            ),
+            None => None,
+        };
+        Ok(())
+    }
+
+    /// Synchronizes all viewports on `sheet` whose `id` maps to a registered view in `viewport_to_view`.
+    ///
+    /// Returns the number of viewports updated.
+    pub fn sync_sheet_scope_boxes(
+        &self,
+        sheet: &mut DrawingSheet,
+        viewport_to_view: &BTreeMap<String, String>,
+    ) -> Result<usize, DrawError> {
+        let mut synced = 0_usize;
+        for vp in &mut sheet.viewports {
+            if let Some(view_id) = viewport_to_view.get(&vp.id) {
+                self.sync_viewport_scope_box(view_id, vp)?;
+                synced += 1;
+            }
+        }
+        Ok(synced)
+    }
+
+    /// Synchronizes every viewport on `sheet` whose `vp.id` matches a registered `ViewSpec::view_id`.
+    ///
+    /// Returns the number of viewports updated.
+    pub fn sync_sheet_scope_boxes_by_id(
+        &self,
+        sheet: &mut DrawingSheet,
+    ) -> Result<usize, DrawError> {
+        let mut synced = 0_usize;
+        for vp in &mut sheet.viewports {
+            if self.views.contains_key(&vp.id) {
+                let vp_id = vp.id.clone();
+                self.sync_viewport_scope_box(&vp_id, vp)?;
+                synced += 1;
+            }
+        }
+        Ok(synced)
     }
 }
 
@@ -637,6 +775,7 @@ mod tests {
             }),
             filters: vec![],
             template_name: None,
+            scope_box_id: None,
         })?;
 
         reg.apply_template("L01-PLAN", "Arch Floor Plan")?;
@@ -724,6 +863,93 @@ mod tests {
         }];
         assert!(compile_area_plan(&bad_zone, None).is_err());
         assert!(compile_area_plan(&zones, Some(0.0)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn scope_box_registration_assignment_and_multi_view_sync() -> Result<(), DrawError> {
+        use cadr::hlr::{HlrConfig, ViewProjection};
+
+        use crate::hatch::HatchPattern;
+        use crate::paper::{PaperOrientation, PaperSize, TitleBlockSpec};
+        use crate::scope_box::{CropAnnotationMode, ScopeBox};
+        use crate::sheet::{DrawingSheet, SheetViewport};
+
+        let mut reg = ViewRegistry::new();
+        reg.register_scope_box(ScopeBox {
+            id: "SB-CORE".to_owned(),
+            name: "Core Zone".to_owned(),
+            min_m: [0.0, 0.0, 0.0],
+            max_m: [8.0, 6.0, 3.5],
+            rotation_rad: 0.0,
+            draw_boundary: true,
+        })?;
+
+        for (id, kind) in [
+            ("V-PLAN", ViewKind::FloorPlan),
+            ("V-RCP", ViewKind::ReflectedCeilingPlan),
+            ("V-SEC", ViewKind::Section),
+        ] {
+            reg.create_view(ViewSpec {
+                view_id: id.to_owned(),
+                name: id.to_owned(),
+                kind,
+                discipline: ViewDiscipline::Architecture,
+                scale: DrawingScale::scale_1_100(),
+                view_range: None,
+                underlay: None,
+                filters: Vec::new(),
+                template_name: None,
+                scope_box_id: None,
+            })?;
+            reg.assign_scope_box(id, Some("SB-CORE"))?;
+        }
+        assert_eq!(reg.views_using_scope_box("SB-CORE").len(), 3);
+
+        // Single scope box edit propagates to Plan, RCP, and Section viewports on sync.
+        reg.update_scope_box(ScopeBox {
+            id: "SB-CORE".to_owned(),
+            name: "Core Zone Expanded".to_owned(),
+            min_m: [0.0, 0.0, 0.0],
+            max_m: [12.0, 8.0, 4.0],
+            rotation_rad: 0.0,
+            draw_boundary: true,
+        })?;
+
+        let mut sheet = DrawingSheet::new(
+            PaperSize::IsoA3,
+            PaperOrientation::Landscape,
+            DrawingScale::scale_1_100(),
+            TitleBlockSpec::default(),
+        );
+        for id in ["V-PLAN", "V-RCP", "V-SEC"] {
+            sheet.add_viewport(SheetViewport {
+                id: id.to_owned(),
+                title: id.to_owned(),
+                view: ViewProjection::plan([0.0, 0.0, 0.0], 20.0)?,
+                section: None,
+                hlr_config: HlrConfig::default(),
+                scale: DrawingScale::scale_1_100(),
+                sheet_origin_mm: [80.0, 80.0],
+                default_hatch: HatchPattern::SolidFill,
+                hatch_by_solid: BTreeMap::new(),
+                layer_by_solid: BTreeMap::new(),
+                walls: Vec::new(),
+                scope_box: None,
+                crop_annotation_mode: CropAnnotationMode::default(),
+            });
+        }
+
+        let synced = reg.sync_sheet_scope_boxes_by_id(&mut sheet)?;
+        assert_eq!(synced, 3);
+        for vp in &sheet.viewports {
+            let sb = vp
+                .scope_box
+                .as_ref()
+                .ok_or_else(|| DrawError::InvalidSheet("expected synced scope_box".to_owned()))?;
+            assert!((sb.max_m[0] - 12.0).abs() < 1e-9);
+            assert!((sb.max_m[2] - 4.0).abs() < 1e-9);
+        }
         Ok(())
     }
 }

@@ -14,9 +14,12 @@ pub mod export_svg;
 pub mod hatch;
 pub mod keynote;
 pub mod layers;
+pub mod opening_schedule;
 pub mod paper;
 pub mod publisher;
 pub mod schedule;
+pub mod scope_box;
+pub mod sewerage_sheets;
 pub mod sheet;
 pub mod signing;
 pub mod symbolic;
@@ -32,8 +35,13 @@ pub use civil_sheets::{
     format_station,
 };
 pub use dimension::{
-    DimensionChain, DimensionTick, GridOptions, auto_dimension_chains, build_auto_dimension_chains,
-    project_dimension_chain, project_grid_axes, project_grid_axes_with_options,
+    AutoDimConfig, DimensionChain, DimensionSnapTarget, DimensionTick, GridOptions, OpeningDimMode,
+    TemporaryDimension, WallDimReference, WallLayerSide, WitnessHandle,
+    apply_temporary_dimension_value, auto_dimension_building_chains, auto_dimension_chains,
+    build_auto_dimension_chains, build_section_elevation_chains,
+    build_temporary_dimensions_for_node, cycle_witness_handle, project_dimension_chain,
+    project_grid_axes, project_grid_axes_with_options, promote_to_permanent,
+    resolve_chain_overlaps, resolve_dimension_chain, resolve_snap_target,
 };
 pub use error::DrawError;
 pub use export_dxf::{DxfVersion, to_dxf};
@@ -42,13 +50,18 @@ pub use export_pdf_a::{
     PdfA2bArtifact, PdfA2bOptions, compute_pdf_byterange_sha256, embed_signature_contents,
     to_pdf_a2b,
 };
-pub use export_svg::to_svg;
+pub use export_svg::{primitives_to_svg_fragment, to_svg};
 pub use hatch::{HatchPattern, hatch_cut_loops};
 pub use keynote::{
     Keynote, KeynoteDatabase, KeynoteEntry, KeynoteLegend, KeynoteTag,
     compile_sheet_keynote_legend, emit_keynote,
 };
 pub use layers::{DrawingLayer, LayerStyle, LineType, classify_segment_layer};
+pub use opening_schedule::{
+    CompiledOpeningSchedule, OpeningScheduleCategory, OpeningScheduleSheetLayout,
+    OpeningScheduleSpec, OpeningTypeThumbnail, build_opening_schedule_sheet,
+    compile_opening_schedule,
+};
 pub use paper::{
     DrawingScale, PaperOrientation, PaperSize, RevisionCloudMetadata, SheetPrimitive, TextAlign,
     TitleBlockSpec, generate_scale_bar, generate_title_block,
@@ -61,6 +74,16 @@ pub use publisher::{
 pub use schedule::{
     ScheduleColumn, ScheduleRow, ScheduleSpec, ScheduleTable, ScheduleValue,
     apply_schedule_cell_edit, compile_schedule, evaluate_formula,
+};
+pub use scope_box::{
+    CropAnnotationMode, ScopeBox, ViewportClipRegion, clip_polygon_to_convex_polygon,
+    clip_primitives_to_polygon, clip_segment_to_convex_polygon, convex_hull_ccw,
+    point_in_convex_polygon, scope_box_boundary_primitives,
+};
+pub use sewerage_sheets::{
+    SewerBackdropDrop, SewerLongSectionInput, SewerLongSectionSheetSpec, SewerManholeNode,
+    SewerManholeScheduleInput, SewerPipeSpan, build_sewer_long_section_sheet,
+    build_sewer_schedule_sheet,
 };
 pub use sheet::{DrawingSheet, EvaluatedSheet, SheetDimension, SheetFormat, SheetViewport};
 pub use signing::{

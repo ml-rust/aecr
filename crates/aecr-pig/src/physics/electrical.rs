@@ -1,6 +1,7 @@
 //! Electrical AC power flow, IEC 60909 short-circuit, and cable sizing verification (`electr`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use electr::core::{
     Branch, BranchId, BranchKind, Bus, BusId, BusKind, Generator, GeneratorId, Load, LoadId,
@@ -15,13 +16,14 @@ use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::dtype::DType;
 use numr::ops::{ScalarOps, TensorOps};
 use numr::runtime::Runtime;
+use serde::{Deserialize, Serialize};
 
 use crate::error::PigError;
 use crate::graph::PigSnapshot;
 use crate::ids::NodeId;
 use crate::physics::schema::{
-    ElectricalGeneratorSpec, ElectricalVoltageFactor, PigPhysicsSpec, collect_anchor_target_ids,
-    derive_cable_line_pu, parse_physics_spec,
+    ElectricalGeneratorSpec, ElectricalVoltageFactor, FinalCircuitSpec, PhaseAssignment,
+    PigPhysicsSpec, collect_anchor_target_ids, derive_cable_line_pu, parse_physics_spec,
 };
 use crate::verify::{Diagnostic, DiagnosticSeverity};
 
@@ -927,4 +929,462 @@ fn resolve_circuit_cable(
         return Ok(Some(found));
     }
     Ok(None)
+}
+
+const DEFAULT_PANEL_LINE_TO_LINE_V: f64 = 400.0;
+
+/// Three-phase load balancing summary across phases L1, L2, and L3 of a distribution panel.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PhaseBalanceReport {
+    /// Total demand apparent power assigned to phase L1 in volt-amperes (`VA`).
+    pub l1_va: f64,
+    /// Total demand apparent power assigned to phase L2 in volt-amperes (`VA`).
+    pub l2_va: f64,
+    /// Total demand apparent power assigned to phase L3 in volt-amperes (`VA`).
+    pub l3_va: f64,
+    /// Estimated phase L1 demand current in amperes (`A`).
+    pub l1_current_a: f64,
+    /// Estimated phase L2 demand current in amperes (`A`).
+    pub l2_current_a: f64,
+    /// Estimated phase L3 demand current in amperes (`A`).
+    pub l3_current_a: f64,
+    /// Current imbalance percentage `(max_i - min_i) / max_i * 100.0` (`0.0` when unloaded).
+    pub imbalance_pct: f64,
+    /// Maximum phase demand current across L1, L2, and L3 in amperes (`A`).
+    pub max_phase_current_a: f64,
+    /// Minimum phase demand current across L1, L2, and L3 in amperes (`A`).
+    pub min_phase_current_a: f64,
+}
+
+/// Evaluated final-circuit row in a compiled [`PanelSchedule`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PanelCircuitRow {
+    /// Unique circuit way identifier (e.g. `"C1"`).
+    pub circuit_id: String,
+    /// Human-readable circuit load description.
+    pub description: String,
+    /// Assigned phase (`L1`, `L2`, `L3`, or `ThreePhase`).
+    pub phase: PhaseAssignment,
+    /// Connected apparent power in volt-amperes (`VA`).
+    pub connected_va: f64,
+    /// Diversity-adjusted demand apparent power in volt-amperes (`VA`).
+    pub demand_va: f64,
+    /// Circuit design load current `I_B` in amperes (`A`).
+    pub design_current_a: f64,
+    /// Protective device nominal current rating `I_n` in amperes (`A`), if specified.
+    pub breaker_rating_a: Option<f64>,
+    /// Selected or evaluated cable catalog code.
+    pub cable_code: String,
+    /// Conductor cross-sectional area per run in `mm^2`.
+    pub cable_area_mm2: f64,
+    /// Total derated continuous ampacity `I_Z` across parallel runs in amperes (`A`).
+    pub derated_ampacity_a: f64,
+    /// Final-circuit voltage drop as a percentage of nominal circuit voltage.
+    pub circuit_v_drop_pct: f64,
+    /// Cumulative voltage drop `feeder_v_drop_pct + circuit_v_drop_pct` in percent.
+    pub cumulative_v_drop_pct: f64,
+    /// `true` when ampacity, breaker coordination, final-circuit, and cumulative drop checks pass.
+    pub passed: bool,
+}
+
+/// Complete electrical distribution board schedule with phase balance and cumulative voltage drop.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PanelSchedule {
+    /// Distribution board or panel designation (e.g. `"DB-L01"`).
+    pub panel_name: String,
+    /// Nominal three-phase line-to-line voltage in volts (`V`).
+    pub line_to_line_v: f64,
+    /// Upstream sub-main feeder voltage drop feeding this panel in percent.
+    pub feeder_v_drop_pct: f64,
+    /// Maximum allowable cumulative voltage drop (feeder + final circuit) in percent.
+    pub max_cumulative_v_drop_pct: f64,
+    /// Sum of connected apparent power across all circuits in volt-amperes (`VA`).
+    pub total_connected_va: f64,
+    /// Sum of diversity-adjusted demand apparent power across all circuits in volt-amperes (`VA`).
+    pub total_demand_va: f64,
+    /// Phase current balance metrics across L1, L2, and L3.
+    pub phase_balance: PhaseBalanceReport,
+    /// Evaluated per-circuit rows in input order.
+    pub rows: Vec<PanelCircuitRow>,
+    /// Maximum cumulative voltage drop observed across all evaluated final circuits in percent.
+    pub max_observed_cumulative_v_drop_pct: f64,
+    /// `true` when every circuit satisfies cable, breaker, and cumulative voltage-drop checks.
+    pub passed: bool,
+    /// Diagnostics emitted for any failing circuit.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl PanelSchedule {
+    /// Exports this panel schedule as deterministic RFC-4180 CSV text.
+    #[must_use]
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "panel,circuit_id,description,phase,connected_va,demand_va,design_current_a,\
+breaker_rating_a,cable_code,cable_area_mm2,derated_ampacity_a,circuit_v_drop_pct,\
+cumulative_v_drop_pct,status\n",
+        );
+        for row in &self.rows {
+            let breaker = match row.breaker_rating_a {
+                Some(v) => format!("{v:.1}"),
+                None => String::new(),
+            };
+            let status = if row.passed { "PASS" } else { "FAIL" };
+            let _ = writeln!(
+                out,
+                "{},{},{},{},{:.1},{:.1},{:.2},{},{},{:.1},{:.2},{:.3},{:.3},{}",
+                csv_escape(&self.panel_name),
+                csv_escape(&row.circuit_id),
+                csv_escape(&row.description),
+                row.phase.as_str(),
+                row.connected_va,
+                row.demand_va,
+                row.design_current_a,
+                breaker,
+                csv_escape(&row.cable_code),
+                row.cable_area_mm2,
+                row.derated_ampacity_a,
+                row.circuit_v_drop_pct,
+                row.cumulative_v_drop_pct,
+                status,
+            );
+        }
+        out
+    }
+}
+
+/// Balances single-phase circuits across L1, L2, and L3 using greedy Longest Processing Time (LPT)
+/// scheduling to minimize `(max - min) / max` phase current imbalance percentage.
+///
+/// Balanced [`PhaseAssignment::ThreePhase`] circuits remain three-phase and contribute one-third
+/// of their demand VA equally to each phase. Current values in the returned [`PhaseBalanceReport`]
+/// use the standard 400 V line-to-line reference (`230.94 V` line-to-neutral); call
+/// [`balance_panel_phases_at_voltage`] for a custom nominal panel voltage.
+pub fn balance_panel_phases(circuits: &mut [FinalCircuitSpec]) -> PhaseBalanceReport {
+    balance_panel_phases_at_voltage(circuits, DEFAULT_PANEL_LINE_TO_LINE_V)
+}
+
+/// Balances single-phase circuits across L1, L2, and L3 via greedy LPT and reports phase currents
+/// at `line_to_line_v` volts.
+pub fn balance_panel_phases_at_voltage(
+    circuits: &mut [FinalCircuitSpec],
+    line_to_line_v: f64,
+) -> PhaseBalanceReport {
+    let mut totals_va = [0.0_f64; 3];
+    let mut single_phase_indices: Vec<(usize, f64)> = Vec::new();
+
+    for (idx, circ) in circuits.iter().enumerate() {
+        let demand_va = effective_demand_va(circ);
+        if circ.phase.is_three_phase() {
+            let third = demand_va / 3.0;
+            totals_va[0] += third;
+            totals_va[1] += third;
+            totals_va[2] += third;
+        } else {
+            single_phase_indices.push((idx, demand_va));
+        }
+    }
+
+    // Greedy LPT: assign largest single-phase demand first to the lightest phase.
+    single_phase_indices.sort_by(|&(ia, va), &(ib, vb)| {
+        vb.total_cmp(&va)
+            .then_with(|| circuits[ia].circuit_id.cmp(&circuits[ib].circuit_id))
+            .then_with(|| ia.cmp(&ib))
+    });
+
+    for (idx, demand_va) in single_phase_indices {
+        let mut best_phase = 0_usize;
+        if totals_va[1] < totals_va[best_phase] {
+            best_phase = 1;
+        }
+        if totals_va[2] < totals_va[best_phase] {
+            best_phase = 2;
+        }
+        circuits[idx].phase = match best_phase {
+            0 => PhaseAssignment::L1,
+            1 => PhaseAssignment::L2,
+            _ => PhaseAssignment::L3,
+        };
+        totals_va[best_phase] += demand_va;
+    }
+
+    build_phase_balance_report(totals_va, line_to_line_v)
+}
+
+/// Evaluates a distribution panel's final circuits via [`electr::protect::evaluate_cable`],
+/// checking per-circuit ampacity, protective device coordination (`I_B <= I_n <= I_Z`),
+/// final-circuit voltage drop, and cumulative `feeder + final-circuit` voltage drop.
+pub fn evaluate_panel_schedule(
+    panel_name: impl Into<String>,
+    line_to_line_v: f64,
+    feeder_v_drop_pct: f64,
+    max_cumulative_v_drop_pct: f64,
+    circuits: &[FinalCircuitSpec],
+) -> Result<PanelSchedule, PigError> {
+    let panel_name = panel_name.into();
+    if panel_name.trim().is_empty() {
+        return Err(PigError::InvalidParameter(
+            "panel_name must not be empty".to_owned(),
+        ));
+    }
+    if !line_to_line_v.is_finite() || line_to_line_v <= 0.0 {
+        return Err(PigError::InvalidParameter(format!(
+            "line_to_line_v must be finite and > 0, got {line_to_line_v}"
+        )));
+    }
+    if !feeder_v_drop_pct.is_finite() || feeder_v_drop_pct < 0.0 {
+        return Err(PigError::InvalidParameter(format!(
+            "feeder_v_drop_pct must be finite and >= 0, got {feeder_v_drop_pct}"
+        )));
+    }
+    if !max_cumulative_v_drop_pct.is_finite()
+        || max_cumulative_v_drop_pct <= 0.0
+        || max_cumulative_v_drop_pct > 100.0
+    {
+        return Err(PigError::InvalidParameter(format!(
+            "max_cumulative_v_drop_pct must be in (0, 100], got {max_cumulative_v_drop_pct}"
+        )));
+    }
+
+    let mut catalog: Option<CableCatalog> = None;
+    let mut rows = Vec::with_capacity(circuits.len());
+    let mut diagnostics = Vec::new();
+    let mut total_connected_va = 0.0_f64;
+    let mut total_demand_va = 0.0_f64;
+    let mut phase_totals_va = [0.0_f64; 3];
+    let mut max_observed_cumulative_v_drop_pct = feeder_v_drop_pct;
+
+    for circ in circuits {
+        if circ.circuit_id.trim().is_empty() {
+            return Err(PigError::InvalidParameter(
+                "FinalCircuitSpec.circuit_id must not be empty".to_owned(),
+            ));
+        }
+        let demand_va = circ.demand_va()?;
+        let i_b_a = circ.design_current_a(line_to_line_v)?;
+        total_connected_va += circ.load_va;
+        total_demand_va += demand_va;
+
+        match circ.phase {
+            PhaseAssignment::L1 => phase_totals_va[0] += demand_va,
+            PhaseAssignment::L2 => phase_totals_va[1] += demand_va,
+            PhaseAssignment::L3 => phase_totals_va[2] += demand_va,
+            PhaseAssignment::ThreePhase => {
+                let third = demand_va / 3.0;
+                phase_totals_va[0] += third;
+                phase_totals_va[1] += third;
+                phase_totals_va[2] += third;
+            }
+        }
+
+        let spec = resolve_final_circuit_cable(circ, &mut catalog)?;
+        let is_three_phase = circ.phase.is_three_phase();
+        let v_circuit_v = if is_three_phase {
+            line_to_line_v
+        } else {
+            line_to_line_v / 3.0_f64.sqrt()
+        };
+
+        let (i_z_derated_a, circuit_v_drop_pct, cable_passed) = if i_b_a > 1.0e-9 {
+            let sizing_input = CableSizingInput {
+                i_b_a,
+                length_m: circ.length_m,
+                v_ll_v: v_circuit_v,
+                is_three_phase,
+                cos_phi: circ.power_factor,
+                k_temp: circ.k_temp,
+                k_group: circ.k_group,
+                max_v_drop_pct: circ.max_v_drop_pct,
+                i_sc_a: circ.i_sc_a,
+                t_clear_s: circ.t_clear_s,
+                material: Some(spec.material),
+                insulation: Some(spec.insulation),
+                installation: circ.installation,
+                max_parallel: circ.n_parallel,
+            };
+            let eval_res = evaluate_cable(&sizing_input, &spec, circ.n_parallel)?;
+            (eval_res.i_z_derated_a, eval_res.v_drop_pct, eval_res.passed)
+        } else {
+            let k_install = match spec.installation {
+                Some(_) => 1.0,
+                None => circ.installation.iec_reference_factor(),
+            };
+            let i_z =
+                (circ.n_parallel as f64) * spec.i_z_base_a * circ.k_temp * circ.k_group * k_install;
+            (i_z, 0.0, true)
+        };
+
+        let cumulative_v_drop_pct = feeder_v_drop_pct + circuit_v_drop_pct;
+        max_observed_cumulative_v_drop_pct =
+            max_observed_cumulative_v_drop_pct.max(cumulative_v_drop_pct);
+
+        let mut row_passed = cable_passed;
+        if !cable_passed {
+            diagnostics.push(Diagnostic {
+                node: None,
+                code: "ELECTR_PANEL_CABLE_FAIL".to_owned(),
+                message: format!(
+                    "panel '{}' circuit '{}' cable '{}' fails IEC 60364 check: I_b={:.2} A vs I_z={:.2} A, dV={:.2}% (limit {:.2}%)",
+                    panel_name,
+                    circ.circuit_id,
+                    spec.code,
+                    i_b_a,
+                    i_z_derated_a,
+                    circuit_v_drop_pct,
+                    circ.max_v_drop_pct
+                ),
+                severity: DiagnosticSeverity::Error,
+            });
+        }
+
+        if cumulative_v_drop_pct > max_cumulative_v_drop_pct + 1.0e-9 {
+            row_passed = false;
+            diagnostics.push(Diagnostic {
+                node: None,
+                code: "ELECTR_PANEL_CUMULATIVE_VDROP_EXCEEDED".to_owned(),
+                message: format!(
+                    "panel '{}' circuit '{}' cumulative voltage drop {:.2}% (feeder {:.2}% + circuit {:.2}%) exceeds limit {:.2}%",
+                    panel_name,
+                    circ.circuit_id,
+                    cumulative_v_drop_pct,
+                    feeder_v_drop_pct,
+                    circuit_v_drop_pct,
+                    max_cumulative_v_drop_pct
+                ),
+                severity: DiagnosticSeverity::Error,
+            });
+        }
+
+        if let Some(i_n) = circ.breaker_rating_a {
+            if !i_n.is_finite() || i_n <= 0.0 {
+                return Err(PigError::InvalidParameter(format!(
+                    "circuit '{}' breaker_rating_a must be finite and > 0, got {i_n}",
+                    circ.circuit_id
+                )));
+            }
+            if i_b_a > i_n + 1.0e-9 || i_n > i_z_derated_a + 1.0e-9 {
+                row_passed = false;
+                diagnostics.push(Diagnostic {
+                    node: None,
+                    code: "ELECTR_PANEL_BREAKER_COORD_FAIL".to_owned(),
+                    message: format!(
+                        "panel '{}' circuit '{}' violates IEC 60364-4-43 coordination I_b ({:.2} A) <= I_n ({:.2} A) <= I_z ({:.2} A)",
+                        panel_name, circ.circuit_id, i_b_a, i_n, i_z_derated_a
+                    ),
+                    severity: DiagnosticSeverity::Error,
+                });
+            }
+        }
+
+        rows.push(PanelCircuitRow {
+            circuit_id: circ.circuit_id.clone(),
+            description: circ.description.clone(),
+            phase: circ.phase,
+            connected_va: circ.load_va,
+            demand_va,
+            design_current_a: i_b_a,
+            breaker_rating_a: circ.breaker_rating_a,
+            cable_code: spec.code,
+            cable_area_mm2: spec.area_mm2,
+            derated_ampacity_a: i_z_derated_a,
+            circuit_v_drop_pct,
+            cumulative_v_drop_pct,
+            passed: row_passed,
+        });
+    }
+
+    let phase_balance = build_phase_balance_report(phase_totals_va, line_to_line_v);
+    let passed = !diagnostics
+        .iter()
+        .any(|d| d.severity == DiagnosticSeverity::Error);
+
+    Ok(PanelSchedule {
+        panel_name,
+        line_to_line_v,
+        feeder_v_drop_pct,
+        max_cumulative_v_drop_pct,
+        total_connected_va,
+        total_demand_va,
+        phase_balance,
+        rows,
+        max_observed_cumulative_v_drop_pct,
+        passed,
+        diagnostics,
+    })
+}
+
+fn effective_demand_va(circ: &FinalCircuitSpec) -> f64 {
+    if circ.load_va.is_finite()
+        && circ.load_va >= 0.0
+        && circ.demand_factor.is_finite()
+        && circ.demand_factor > 0.0
+    {
+        circ.load_va * circ.demand_factor
+    } else {
+        0.0
+    }
+}
+
+fn build_phase_balance_report(totals_va: [f64; 3], line_to_line_v: f64) -> PhaseBalanceReport {
+    let v_ll = if line_to_line_v.is_finite() && line_to_line_v > 0.0 {
+        line_to_line_v
+    } else {
+        DEFAULT_PANEL_LINE_TO_LINE_V
+    };
+    let v_ln = v_ll / 3.0_f64.sqrt();
+    let l1_current_a = totals_va[0] / v_ln;
+    let l2_current_a = totals_va[1] / v_ln;
+    let l3_current_a = totals_va[2] / v_ln;
+    let max_phase_current_a = l1_current_a.max(l2_current_a).max(l3_current_a);
+    let min_phase_current_a = l1_current_a.min(l2_current_a).min(l3_current_a);
+    let imbalance_pct = if max_phase_current_a > 1.0e-12 {
+        ((max_phase_current_a - min_phase_current_a) / max_phase_current_a) * 100.0
+    } else {
+        0.0
+    };
+    PhaseBalanceReport {
+        l1_va: totals_va[0],
+        l2_va: totals_va[1],
+        l3_va: totals_va[2],
+        l1_current_a,
+        l2_current_a,
+        l3_current_a,
+        imbalance_pct,
+        max_phase_current_a,
+        min_phase_current_a,
+    }
+}
+
+fn resolve_final_circuit_cable(
+    circ: &FinalCircuitSpec,
+    catalog: &mut Option<CableCatalog>,
+) -> Result<CableSpec, PigError> {
+    if let Some(spec) = &circ.cable_spec {
+        spec.validate()?;
+        return Ok(spec.clone());
+    }
+    let Some(code) = &circ.cable_code else {
+        return Err(PigError::InvalidParameter(format!(
+            "final circuit '{}' requires either cable_spec or cable_code",
+            circ.circuit_id
+        )));
+    };
+    let cat = catalog.get_or_insert_with(CableCatalog::iec_standard);
+    cat.as_slice()
+        .iter()
+        .find(|c| c.code == *code)
+        .cloned()
+        .ok_or_else(|| {
+            PigError::ElectrProtect(ProtectError::NoSuitableCable(format!(
+                "cable_code '{code}' not found in IEC standard catalog"
+            )))
+        })
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        let escaped = field.replace('"', "\"\"");
+        format!("\"{escaped}\"")
+    } else {
+        field.to_owned()
+    }
 }

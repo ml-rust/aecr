@@ -11,9 +11,9 @@ use aecr::cost::{
     WorkSection, from_pig_box_node,
 };
 use aecr::draw::{
-    DrawingScale, DrawingSheet, HatchPattern, PaperOrientation, PaperSize, RevisionEntry,
-    ScheduleColumn, ScheduleSpec, SheetFormat, SheetIssueRecord, SheetViewport, TitleBlockSpec,
-    compile_schedule, publish_sheet_set,
+    CropAnnotationMode, DrawingScale, DrawingSheet, HatchPattern, PaperOrientation, PaperSize,
+    RevisionEntry, ScheduleColumn, ScheduleSpec, SheetFormat, SheetIssueRecord, SheetViewport,
+    TitleBlockSpec, compile_schedule, publish_sheet_set,
 };
 use aecr::pig::{
     ActorId, Command, CommandBus, ContentHash, DatumAnchor, ElementGuid, FamilyCatalog,
@@ -195,6 +195,8 @@ fn build_tower_floor_sheet(
             hatch_by_solid: BTreeMap::new(),
             layer_by_solid: BTreeMap::new(),
             walls: Vec::new(),
+            scope_box: None,
+            crop_annotation_mode: CropAnnotationMode::default(),
         }
         .with_walls(walls),
     );

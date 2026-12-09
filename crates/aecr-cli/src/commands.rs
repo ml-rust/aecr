@@ -1198,6 +1198,8 @@ pub fn cmd_draw(
         hatch_by_solid: BTreeMap::new(),
         layer_by_solid: BTreeMap::<u32, DrawingLayer>::new(),
         walls: Vec::new(),
+        scope_box: None,
+        crop_annotation_mode: aecr::draw::CropAnnotationMode::default(),
     });
 
     let evaluated = sheet.rebuild(&geometry.brep, &geometry.solids, Some(graph))?;

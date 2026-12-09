@@ -599,6 +599,8 @@ fn build_tower_floor_sheet(
             hatch_by_solid: BTreeMap::new(),
             layer_by_solid: BTreeMap::new(),
             walls: Vec::new(),
+            scope_box: None,
+            crop_annotation_mode: aecr::draw::CropAnnotationMode::default(),
         }
         .with_walls(walls),
     );

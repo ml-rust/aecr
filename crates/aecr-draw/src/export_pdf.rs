@@ -411,6 +411,7 @@ mod tests {
                     },
                 ],
                 revision: RevisionId::new(2),
+                clip_regions: Vec::new(),
             };
 
             let pdf_a = to_pdf(&sheet)?;
@@ -514,6 +515,7 @@ mod tests {
                 layer: DrawingLayer::Grid,
             }],
             revision: RevisionId::new(3),
+            clip_regions: Vec::new(),
         };
 
         let pdf_a = to_pdf(&sheet)?;

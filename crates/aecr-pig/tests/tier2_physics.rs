@@ -1220,6 +1220,10 @@ fn mep_duct_tree_sizing_reports_pressure_fan_power_and_velocity_limits() -> Resu
             terminal_airflow_m3_s: 0.0,
             length_m: 12.0,
             local_loss_coeffs: vec![0.45],
+            fittings: Vec::new(),
+            aspect_ratio: None,
+            max_velocity_m_s: None,
+            terminal_pressure_drop_pa: 0.0,
         },
     )?;
     let branch_north = spec_node(
@@ -1234,6 +1238,10 @@ fn mep_duct_tree_sizing_reports_pressure_fan_power_and_velocity_limits() -> Resu
             terminal_airflow_m3_s: 0.6,
             length_m: 15.0,
             local_loss_coeffs: vec![0.35, 0.25],
+            fittings: Vec::new(),
+            aspect_ratio: None,
+            max_velocity_m_s: None,
+            terminal_pressure_drop_pa: 0.0,
         },
     )?;
     let branch_south = spec_node(
@@ -1248,6 +1256,10 @@ fn mep_duct_tree_sizing_reports_pressure_fan_power_and_velocity_limits() -> Resu
             terminal_airflow_m3_s: 0.4,
             length_m: 10.0,
             local_loss_coeffs: vec![0.30],
+            fittings: Vec::new(),
+            aspect_ratio: None,
+            max_velocity_m_s: None,
+            terminal_pressure_drop_pa: 0.0,
         },
     )?;
     let branch_north_end = spec_node(
@@ -1262,6 +1274,10 @@ fn mep_duct_tree_sizing_reports_pressure_fan_power_and_velocity_limits() -> Resu
             terminal_airflow_m3_s: 0.5,
             length_m: 8.0,
             local_loss_coeffs: vec![0.50],
+            fittings: Vec::new(),
+            aspect_ratio: None,
+            max_velocity_m_s: None,
+            terminal_pressure_drop_pa: 0.0,
         },
     )?;
 

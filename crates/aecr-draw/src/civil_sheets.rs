@@ -196,6 +196,7 @@ pub fn build_plan_profile_sheet(
         title_block: spec.title_block.clone(),
         primitives,
         revision: RevisionId::ZERO,
+        clip_regions: Vec::new(),
     };
     validate_evaluated_sheet(&evaluated)?;
     Ok(evaluated)
@@ -284,6 +285,7 @@ pub fn build_cross_section_sheet(
         title_block: spec.title_block.clone(),
         primitives,
         revision: RevisionId::ZERO,
+        clip_regions: Vec::new(),
     };
     validate_evaluated_sheet(&evaluated)?;
     Ok(evaluated)

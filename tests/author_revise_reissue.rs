@@ -15,11 +15,11 @@ use aecr::arch::{
 };
 use aecr::cost::WorkSection;
 use aecr::draw::{
-    AreaZone, AreaZoneKind, DrawingScale, DrawingSheet, HatchPattern, KeynoteDatabase,
-    KeynoteEntry, KeynoteTag, PaperOrientation, PaperSize, RevisionCloud, RevisionEntry,
-    ScheduleColumn, ScheduleSpec, ScheduleValue, SheetFormat, SheetIssueRecord, SheetViewport,
-    TitleBlockSpec, TransmittalMatrix, ViewDiscipline, ViewFilterRule, ViewKind, ViewRange,
-    ViewRangeBand, ViewRegistry, ViewSpec, ViewTemplate, apply_schedule_cell_edit,
+    AreaZone, AreaZoneKind, CropAnnotationMode, DrawingScale, DrawingSheet, HatchPattern,
+    KeynoteDatabase, KeynoteEntry, KeynoteTag, PaperOrientation, PaperSize, RevisionCloud,
+    RevisionEntry, ScheduleColumn, ScheduleSpec, ScheduleValue, SheetFormat, SheetIssueRecord,
+    SheetViewport, TitleBlockSpec, TransmittalMatrix, ViewDiscipline, ViewFilterRule, ViewKind,
+    ViewRange, ViewRangeBand, ViewRegistry, ViewSpec, ViewTemplate, apply_schedule_cell_edit,
     compile_area_plan, compile_schedule, compile_sheet_keynote_legend,
     publish_sheet_set_with_model,
 };
@@ -162,6 +162,8 @@ fn build_floor_plan_sheet(
             hatch_by_solid: BTreeMap::new(),
             layer_by_solid: BTreeMap::new(),
             walls: Vec::new(),
+            scope_box: None,
+            crop_annotation_mode: CropAnnotationMode::default(),
         }
         .with_walls(walls),
     );
@@ -613,6 +615,7 @@ fn author_issue_revise_reissue_two_storey_building() -> TestResult {
         underlay: None,
         filters: Vec::new(),
         template_name: Some("ARCH-FLOOR-PLAN-100".to_owned()),
+        scope_box_id: None,
     })?;
     view_registry.create_view(ViewSpec {
         view_id: "V-AP-GFA".to_owned(),
@@ -624,6 +627,7 @@ fn author_issue_revise_reissue_two_storey_building() -> TestResult {
         underlay: None,
         filters: Vec::new(),
         template_name: None,
+        scope_box_id: None,
     })?;
 
     let door_vis = view_registry.evaluate_element_visibility(

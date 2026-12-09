@@ -535,6 +535,516 @@ impl TryFrom<MepPipeLinkKindDto> for LinkKind {
     }
 }
 
+/// MEP service domain classification for typed equipment and fixture ports.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MepSystemKind {
+    /// Domestic cold potable water supply.
+    #[default]
+    DomesticColdWater,
+    /// Domestic hot potable water supply.
+    DomesticHotWater,
+    /// Gravity or pumped sanitary waste drainage.
+    SanitaryDrainage,
+    /// Rainwater or stormwater drainage.
+    StormDrainage,
+    /// Dedicated fire protection water supply.
+    FireWater,
+    /// HVAC chilled water supply.
+    ChilledWaterSupply,
+    /// HVAC chilled water return.
+    ChilledWaterReturn,
+    /// HVAC heating hot water supply.
+    HeatingHotWaterSupply,
+    /// HVAC heating hot water return.
+    HeatingHotWaterReturn,
+    /// Conditioned supply air ductwork.
+    SupplyAir,
+    /// Conditioned return air ductwork.
+    ReturnAir,
+    /// General or toilet exhaust air ductwork.
+    ExhaustAir,
+    /// Outdoor ventilation intake air ductwork.
+    OutsideAir,
+    /// Electrical power distribution connection.
+    ElectricalPower,
+    /// Low-voltage data or building management system connection.
+    ElectricalData,
+    /// Natural gas fuel supply piping.
+    NaturalGas,
+}
+
+impl MepSystemKind {
+    /// Returns the canonical snake_case identifier for this MEP service domain.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DomesticColdWater => "domestic_cold_water",
+            Self::DomesticHotWater => "domestic_hot_water",
+            Self::SanitaryDrainage => "sanitary_drainage",
+            Self::StormDrainage => "storm_drainage",
+            Self::FireWater => "fire_water",
+            Self::ChilledWaterSupply => "chilled_water_supply",
+            Self::ChilledWaterReturn => "chilled_water_return",
+            Self::HeatingHotWaterSupply => "heating_hot_water_supply",
+            Self::HeatingHotWaterReturn => "heating_hot_water_return",
+            Self::SupplyAir => "supply_air",
+            Self::ReturnAir => "return_air",
+            Self::ExhaustAir => "exhaust_air",
+            Self::OutsideAir => "outside_air",
+            Self::ElectricalPower => "electrical_power",
+            Self::ElectricalData => "electrical_data",
+            Self::NaturalGas => "natural_gas",
+        }
+    }
+
+    /// Returns `true` for pressurized or gravity piping systems.
+    #[inline]
+    #[must_use]
+    pub const fn is_piping(self) -> bool {
+        matches!(
+            self,
+            Self::DomesticColdWater
+                | Self::DomesticHotWater
+                | Self::SanitaryDrainage
+                | Self::StormDrainage
+                | Self::FireWater
+                | Self::ChilledWaterSupply
+                | Self::ChilledWaterReturn
+                | Self::HeatingHotWaterSupply
+                | Self::HeatingHotWaterReturn
+                | Self::NaturalGas
+        )
+    }
+
+    /// Returns `true` for air-handling ductwork systems.
+    #[inline]
+    #[must_use]
+    pub const fn is_air(self) -> bool {
+        matches!(
+            self,
+            Self::SupplyAir | Self::ReturnAir | Self::ExhaustAir | Self::OutsideAir
+        )
+    }
+}
+
+/// Flow or energy transfer direction relative to the owning MEP equipment or fixture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MepPortDirection {
+    /// Flow enters the equipment or fixture through this port.
+    Inlet,
+    /// Flow leaves the equipment or fixture through this port.
+    Outlet,
+    /// Flow can travel in either direction through this port.
+    Bidirectional,
+}
+
+/// Typed physical connection port declared on MEP equipment, panels, or fixtures.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MepPortSpec {
+    /// Unique port identifier within the owning equipment or fixture.
+    pub port_id: String,
+    /// MEP service domain carried by this port.
+    pub system: MepSystemKind,
+    /// Flow direction relative to the owning element.
+    pub direction: MepPortDirection,
+    /// Port center position `[x, y, z]` in element local meters.
+    #[serde(default)]
+    pub local_offset_m: [f64; 3],
+    /// Outward-pointing unit normal vector `[nx, ny, nz]` in element local coordinates.
+    #[serde(default)]
+    pub local_normal: [f64; 3],
+    /// Nominal pipe bore `DN` or circular duct diameter in millimeters (`> 0`).
+    #[serde(default)]
+    pub nominal_size_mm: Option<f64>,
+    /// Optional rectangular duct connection width in millimeters (`> 0`).
+    #[serde(default)]
+    pub width_mm: Option<f64>,
+    /// Optional rectangular duct connection height in millimeters (`> 0`).
+    #[serde(default)]
+    pub height_mm: Option<f64>,
+    /// Optional design volumetric fluid or air flow rate in `m^3/s` (`>= 0`).
+    #[serde(default)]
+    pub design_flow_m3_s: Option<f64>,
+    /// Optional electrical connected active power in kilowatts (`>= 0`).
+    #[serde(default)]
+    pub electrical_kw: Option<f64>,
+    /// Optional nominal electrical voltage in volts (`> 0`).
+    #[serde(default)]
+    pub voltage_v: Option<f64>,
+}
+
+impl MepPortSpec {
+    /// Checks port identifier, finite vectors, and physically valid dimensions and ratings.
+    pub fn validate(&self) -> Result<(), PigError> {
+        if self.port_id.trim().is_empty() {
+            return Err(PigError::InvalidParameter(
+                "MepPortSpec.port_id must not be empty".to_owned(),
+            ));
+        }
+        if !self.local_offset_m.iter().all(|v| v.is_finite()) {
+            return Err(PigError::InvalidParameter(format!(
+                "port '{}' local_offset_m must be finite",
+                self.port_id
+            )));
+        }
+        if !self.local_normal.iter().all(|v| v.is_finite()) {
+            return Err(PigError::InvalidParameter(format!(
+                "port '{}' local_normal must be finite",
+                self.port_id
+            )));
+        }
+        if let Some(dn) = self.nominal_size_mm
+            && (!dn.is_finite() || dn <= 0.0)
+        {
+            return Err(PigError::InvalidParameter(format!(
+                "port '{}' nominal_size_mm must be finite and > 0, got {dn}",
+                self.port_id
+            )));
+        }
+        if let Some(w) = self.width_mm
+            && (!w.is_finite() || w <= 0.0)
+        {
+            return Err(PigError::InvalidParameter(format!(
+                "port '{}' width_mm must be finite and > 0, got {w}",
+                self.port_id
+            )));
+        }
+        if let Some(h) = self.height_mm
+            && (!h.is_finite() || h <= 0.0)
+        {
+            return Err(PigError::InvalidParameter(format!(
+                "port '{}' height_mm must be finite and > 0, got {h}",
+                self.port_id
+            )));
+        }
+        if let Some(q) = self.design_flow_m3_s
+            && (!q.is_finite() || q < 0.0)
+        {
+            return Err(PigError::InvalidParameter(format!(
+                "port '{}' design_flow_m3_s must be finite and >= 0, got {q}",
+                self.port_id
+            )));
+        }
+        if let Some(kw) = self.electrical_kw
+            && (!kw.is_finite() || kw < 0.0)
+        {
+            return Err(PigError::InvalidParameter(format!(
+                "port '{}' electrical_kw must be finite and >= 0, got {kw}",
+                self.port_id
+            )));
+        }
+        if let Some(v) = self.voltage_v
+            && (!v.is_finite() || v <= 0.0)
+        {
+            return Err(PigError::InvalidParameter(format!(
+                "port '{}' voltage_v must be finite and > 0, got {v}",
+                self.port_id
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Directed port-to-port connection between two MEP PIG nodes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MepPortConnection {
+    /// Upstream or source PIG node identifier.
+    pub from_node: NodeId,
+    /// Port identifier on `from_node`.
+    pub from_port_id: String,
+    /// Downstream or target PIG node identifier.
+    pub to_node: NodeId,
+    /// Port identifier on `to_node`.
+    pub to_port_id: String,
+}
+
+/// Checks whether `source` and `target` MEP ports can be connected cleanly.
+///
+/// Rejects invalid port metadata, mismatched [`MepSystemKind`] domains, incompatible
+/// [`MepPortDirection`] pairings (`Inlet` to `Inlet` or `Outlet` to `Outlet`), and
+/// mismatched nominal electrical voltages exceeding 5%.
+pub fn check_port_compatibility(
+    source: &MepPortSpec,
+    target: &MepPortSpec,
+) -> Result<(), PigError> {
+    source.validate()?;
+    target.validate()?;
+
+    if source.system != target.system {
+        return Err(PigError::InvalidParameter(format!(
+            "incompatible MEP port systems: '{}' ({}) cannot connect to '{}' ({})",
+            source.port_id,
+            source.system.as_str(),
+            target.port_id,
+            target.system.as_str()
+        )));
+    }
+
+    let dir_ok = matches!(
+        (source.direction, target.direction),
+        (MepPortDirection::Outlet, MepPortDirection::Inlet)
+            | (MepPortDirection::Inlet, MepPortDirection::Outlet)
+            | (MepPortDirection::Bidirectional, _)
+            | (_, MepPortDirection::Bidirectional)
+    );
+    if !dir_ok {
+        return Err(PigError::InvalidParameter(format!(
+            "incompatible MEP port directions: '{}' ({:?}) cannot connect to '{}' ({:?})",
+            source.port_id, source.direction, target.port_id, target.direction
+        )));
+    }
+
+    if source.system == MepSystemKind::ElectricalPower
+        && let (Some(v_src), Some(v_dst)) = (source.voltage_v, target.voltage_v)
+    {
+        let rel_diff = (v_src - v_dst).abs() / v_src.max(v_dst);
+        if rel_diff > 0.05 {
+            return Err(PigError::InvalidParameter(format!(
+                "incompatible electrical port voltages: '{}' ({v_src:.1} V) vs '{}' ({v_dst:.1} V)",
+                source.port_id, target.port_id
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// Plumbing simultaneous-demand conversion standard mapping fixture/loading units to peak flow.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FixtureSizingStandard {
+    /// IPC 2024 Table E103.3(2) predominantly flush-tank WSFU curve.
+    #[default]
+    Ipc2024FlushTank,
+    /// IPC 2024 Table E103.3(2) predominantly flushometer-valve WSFU curve.
+    Ipc2024FlushValve,
+    /// EN 806-3 simplified loading-unit (LU) simultaneous flow curve.
+    En806_3,
+}
+
+/// Standard ASHRAE / EN 13779 HVAC duct fitting types with canonical local loss coefficients `zeta`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DuctFittingKind {
+    /// Smooth radiused 90-degree elbow (`r/D = 1.5`, `zeta = 0.22`).
+    Elbow90Smooth,
+    /// Mitered 90-degree elbow without turning vanes (`zeta = 1.20`).
+    Elbow90Mitered,
+    /// Mitered 90-degree elbow with turning vanes (`zeta = 0.33`).
+    Elbow90MiteredVaned,
+    /// Smooth radiused 45-degree elbow (`zeta = 0.14`).
+    Elbow45Smooth,
+    /// 90-degree branch takeoff from main trunk (`zeta = 0.90`).
+    TeeBranch90,
+    /// Straight-through pass at a duct tee (`zeta = 0.15`).
+    TeeStraight,
+    /// Converging duct transition / contraction (`zeta = 0.15`).
+    TransitionContraction,
+    /// Diverging duct transition / expansion (`zeta = 0.40`).
+    TransitionExpansion,
+    /// Opposed-blade volume balancing damper in open position (`zeta = 0.35`).
+    VolumeDamperOpen,
+    /// Fire damper in normal open position (`zeta = 0.25`).
+    FireDamperOpen,
+    /// Terminal diffuser or grille boot entry/exit (`zeta = 1.00`).
+    TerminalDiffuser,
+    /// User-supplied local loss coefficient via [`DuctFittingSpec::custom_zeta`].
+    Custom,
+}
+
+impl DuctFittingKind {
+    /// Returns the default ASHRAE / EN 13779 local loss coefficient `zeta`, or `None` for `Custom`.
+    #[inline]
+    #[must_use]
+    pub const fn default_zeta(self) -> Option<f64> {
+        match self {
+            Self::Elbow90Smooth => Some(0.22),
+            Self::Elbow90Mitered => Some(1.20),
+            Self::Elbow90MiteredVaned => Some(0.33),
+            Self::Elbow45Smooth => Some(0.14),
+            Self::TeeBranch90 => Some(0.90),
+            Self::TeeStraight => Some(0.15),
+            Self::TransitionContraction => Some(0.15),
+            Self::TransitionExpansion => Some(0.40),
+            Self::VolumeDamperOpen => Some(0.35),
+            Self::FireDamperOpen => Some(0.25),
+            Self::TerminalDiffuser => Some(1.00),
+            Self::Custom => None,
+        }
+    }
+}
+
+/// Duct fitting entry attached to a [`PigPhysicsSpec::MepDuctSection`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DuctFittingSpec {
+    /// Standard ASHRAE / EN 13779 fitting classification.
+    pub kind: DuctFittingKind,
+    /// Number of identical fittings in this duct section (default `1`).
+    #[serde(default = "default_one_usize")]
+    pub count: usize,
+    /// Optional explicit local loss coefficient `zeta` overriding the standard table value.
+    #[serde(default)]
+    pub custom_zeta: Option<f64>,
+}
+
+impl DuctFittingSpec {
+    /// Resolves the per-fitting dimensionless local loss coefficient `zeta` (`>= 0`).
+    pub fn resolved_zeta(&self) -> Result<f64, PigError> {
+        let zeta = match self.custom_zeta {
+            Some(z) => z,
+            None => self.kind.default_zeta().ok_or_else(|| {
+                PigError::InvalidParameter(
+                    "DuctFittingKind::Custom requires custom_zeta".to_owned(),
+                )
+            })?,
+        };
+        if !zeta.is_finite() || zeta < 0.0 {
+            return Err(PigError::InvalidParameter(format!(
+                "duct fitting zeta must be finite and >= 0, got {zeta}"
+            )));
+        }
+        Ok(zeta)
+    }
+
+    /// Returns the total summed local loss coefficient `count * resolved_zeta()`.
+    pub fn total_zeta(&self) -> Result<f64, PigError> {
+        Ok((self.count as f64) * self.resolved_zeta()?)
+    }
+}
+
+/// Phase assignment for a final electrical distribution board circuit.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PhaseAssignment {
+    /// Single-phase circuit connected to phase L1 (Red / Brown).
+    #[default]
+    L1,
+    /// Single-phase circuit connected to phase L2 (Yellow / Black).
+    L2,
+    /// Single-phase circuit connected to phase L3 (Blue / Grey).
+    L3,
+    /// Balanced three-phase circuit across L1, L2, and L3.
+    ThreePhase,
+}
+
+impl PhaseAssignment {
+    /// Returns the concise panel schedule phase label (`"L1"`, `"L2"`, `"L3"`, or `"3P"`).
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::L1 => "L1",
+            Self::L2 => "L2",
+            Self::L3 => "L3",
+            Self::ThreePhase => "3P",
+        }
+    }
+
+    /// Returns `true` when this circuit is balanced across all three phases.
+    #[inline]
+    #[must_use]
+    pub const fn is_three_phase(self) -> bool {
+        matches!(self, Self::ThreePhase)
+    }
+}
+
+/// Final distribution board circuit specification for phase balancing and panel schedule checks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FinalCircuitSpec {
+    /// Unique circuit way identifier on the distribution board (e.g. `"C1"`).
+    pub circuit_id: String,
+    /// Human-readable load description (e.g. `"Level 1 Office Lighting"`).
+    pub description: String,
+    /// Assigned phase (`L1`, `L2`, `L3`, or `ThreePhase`).
+    #[serde(default)]
+    pub phase: PhaseAssignment,
+    /// Connected apparent power load in volt-amperes (`VA`, `>= 0`).
+    pub load_va: f64,
+    /// Load power factor `cos(phi)` in `(0, 1]`.
+    #[serde(default = "default_cos_phi")]
+    pub power_factor: f64,
+    /// Diversity / demand multiplier in `(0, 1]`.
+    #[serde(default = "default_one")]
+    pub demand_factor: f64,
+    /// One-way final circuit cable length in meters (`>= 0`).
+    pub length_m: f64,
+    /// Optional explicit cable specification; overrides `cable_code`.
+    #[serde(default)]
+    pub cable_spec: Option<CableSpec>,
+    /// Optional cable code in [`electr::protect::CableCatalog::iec_standard`].
+    #[serde(default)]
+    pub cable_code: Option<String>,
+    /// Number of parallel cable runs per phase (`>= 1`).
+    #[serde(default = "default_one_usize")]
+    pub n_parallel: usize,
+    /// Reference IEC 60364-5-52 installation method.
+    #[serde(default)]
+    pub installation: InstallationMethod,
+    /// Ambient temperature correction factor `k_temp` (`> 0`).
+    #[serde(default = "default_one")]
+    pub k_temp: f64,
+    /// Grouping/bundling correction factor `k_group` in `(0, 1]`.
+    #[serde(default = "default_one")]
+    pub k_group: f64,
+    /// Maximum allowable final-circuit voltage drop in percent `(0, 100]`.
+    #[serde(default = "default_max_vdrop")]
+    pub max_v_drop_pct: f64,
+    /// Optional protective device nominal current rating `I_n` in amperes (`> 0`).
+    #[serde(default)]
+    pub breaker_rating_a: Option<f64>,
+    /// Optional prospective symmetrical short-circuit current at the panel in amperes (`> 0`).
+    #[serde(default)]
+    pub i_sc_a: Option<f64>,
+    /// Optional protective device fault-clearing time in seconds (`> 0`).
+    #[serde(default)]
+    pub t_clear_s: Option<f64>,
+}
+
+impl FinalCircuitSpec {
+    /// Returns demand apparent power `load_va * demand_factor` in volt-amperes (`VA`).
+    pub fn demand_va(&self) -> Result<f64, PigError> {
+        if !self.load_va.is_finite() || self.load_va < 0.0 {
+            return Err(PigError::InvalidParameter(format!(
+                "circuit '{}' load_va must be finite and >= 0, got {}",
+                self.circuit_id, self.load_va
+            )));
+        }
+        if !self.demand_factor.is_finite() || self.demand_factor <= 0.0 || self.demand_factor > 1.0
+        {
+            return Err(PigError::InvalidParameter(format!(
+                "circuit '{}' demand_factor must be in (0, 1], got {}",
+                self.circuit_id, self.demand_factor
+            )));
+        }
+        Ok(self.load_va * self.demand_factor)
+    }
+
+    /// Computes design load current `I_B` in amperes for a panel with line-to-line voltage `line_to_line_v`.
+    pub fn design_current_a(&self, line_to_line_v: f64) -> Result<f64, PigError> {
+        if !line_to_line_v.is_finite() || line_to_line_v <= 0.0 {
+            return Err(PigError::InvalidParameter(format!(
+                "line_to_line_v must be finite and > 0, got {line_to_line_v}"
+            )));
+        }
+        let demand_va = self.demand_va()?;
+        let denom = if self.phase.is_three_phase() {
+            3.0_f64.sqrt() * line_to_line_v
+        } else {
+            line_to_line_v / 3.0_f64.sqrt()
+        };
+        Ok(demand_va / denom)
+    }
+}
+
 /// Tagged engineering physics DTOs carried inside [`NodePayload::CustomJson`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "pig_domain", rename_all = "snake_case")]
@@ -926,9 +1436,65 @@ pub enum PigPhysicsSpec {
         terminal_airflow_m3_s: f64,
         /// Straight duct length in meters (`>= 0`).
         length_m: f64,
-        /// Local fitting loss coefficients `C_0` (`>= 0`).
+        /// Explicit local fitting loss coefficients `C_0` (`>= 0`).
         #[serde(default)]
         local_loss_coeffs: Vec<f64>,
+        /// Typed ASHRAE / EN 13779 duct fittings whose resolved `zeta` values sum into losses.
+        #[serde(default)]
+        fittings: Vec<DuctFittingSpec>,
+        /// Optional rectangular aspect ratio `width_m / height_m` (`None` sizes a circular duct).
+        #[serde(default)]
+        aspect_ratio: Option<f64>,
+        /// Optional section-specific maximum air velocity ceiling in `m/s`.
+        #[serde(default)]
+        max_velocity_m_s: Option<f64>,
+        /// Downstream terminal diffuser, grille, or VAV box static pressure drop in pascals (`>= 0`).
+        #[serde(default)]
+        terminal_pressure_drop_pa: f64,
+    },
+    /// Port-based MEP plant equipment (AHU, chiller, pump, boiler, switchgear) with typed ports.
+    MepEquipment {
+        /// Equipment tag unique within the project (e.g. `"AHU-01"`, `"CH-01"`).
+        equipment_tag: String,
+        /// Discipline equipment class label (e.g. `"ahu"`, `"chiller"`, `"pump"`, `"panel"`).
+        category: String,
+        /// Typed physical connection ports declared on this equipment.
+        #[serde(default)]
+        ports: Vec<MepPortSpec>,
+        /// Explicit port-to-port connections linking this equipment to adjacent PIG nodes.
+        #[serde(default)]
+        connections: Vec<MepPortConnection>,
+        /// Optional rated electrical input power in kilowatts (`>= 0`).
+        #[serde(default)]
+        rated_power_kw: Option<f64>,
+        /// Optional nominal design fluid or air volumetric flow rate in `m^3/s` (`>= 0`).
+        #[serde(default)]
+        design_flow_m3_s: Option<f64>,
+    },
+    /// Sanitary or domestic water plumbing fixture carrying WSFU / EN 806-3 loading units.
+    MepPlumbingFixture {
+        /// Fixture tag or mark (e.g. `"WC-01"`, `"LAV-02"`).
+        fixture_tag: String,
+        /// Optional connected [`PigPhysicsSpec::MepPipeNode`] [`NodeId`].
+        #[serde(default)]
+        pipe_node: Option<NodeId>,
+        /// Domestic water or drainage system served by this fixture.
+        #[serde(default)]
+        system: MepSystemKind,
+        /// Fixture loading value per unit (IPC 2024 WSFU or EN 806-3 LU, `>= 0`).
+        wsfu_or_lu: f64,
+        /// Governing fixture-unit simultaneous-demand conversion standard.
+        #[serde(default)]
+        standard: FixtureSizingStandard,
+        /// Number of identical fixtures grouped on this node (default `1`).
+        #[serde(default = "default_one_usize")]
+        quantity: usize,
+        /// Optional minimum required residual gauge pressure at the fixture inlet in pascals (`Pa`).
+        #[serde(default)]
+        min_pressure_pa: Option<f64>,
+        /// Typed physical connection ports on this fixture.
+        #[serde(default)]
+        ports: Vec<MepPortSpec>,
     },
 }
 

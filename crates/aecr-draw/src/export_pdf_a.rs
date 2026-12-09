@@ -944,6 +944,7 @@ mod tests {
                 },
             ],
             revision: RevisionId::new(4),
+            clip_regions: Vec::new(),
         }
     }
 
