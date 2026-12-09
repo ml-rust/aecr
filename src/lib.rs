@@ -6,6 +6,7 @@ pub mod civil_draw;
 pub mod coordination;
 pub mod ifc;
 pub mod revit_bridge;
+pub mod scan_to_bim;
 pub mod script;
 pub mod speckle;
 pub mod timeliner;
@@ -39,6 +40,10 @@ pub use revit_bridge::{
     AecrError, ElementDto, GridDto, LevelDto, ProjectInfo, REVIT_BRIDGE_SCHEMA_VERSION,
     RevitExchangePacket, RevitImportReport, SharedCoordinatesDto, UnmappedIntentWarning,
     export_revit_packet, import_revit_packet, revit_unique_id_to_guid,
+};
+pub use scan_to_bim::{
+    ScanToBimConfig, ScanToBimError, ScanToBimProposal, ScanToBimSummary,
+    extraction_to_proposal_batch,
 };
 pub use script::{
     DEFAULT_OUT_PORT, ScriptEdge, ScriptElementSpec, ScriptEngine, ScriptError, ScriptEvalResult,

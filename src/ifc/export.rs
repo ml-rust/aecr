@@ -6,7 +6,7 @@ use std::io::Write;
 use aecr_cost::rebar_cage::RebarCage3D;
 use aecr_pig::{
     DatumAnchor, ElementGuid, NodeId, NodeKind, NodePayload, PigNode, PigSnapshot,
-    parse_physics_spec,
+    SharedCoordinates, parse_physics_spec,
 };
 use ifcr::schema::{IfcGuid, IfcModelBuilder, IfcModelConfig, IfcSchemaVersion};
 use ifcr::step::StepValue;
@@ -123,6 +123,14 @@ pub(crate) fn init_spatial_root(
     cfg: &IfcExportConfig,
     file_stem: &str,
 ) -> Result<SpatialRoot, AecrIfcError> {
+    init_spatial_root_with_coords(cfg, file_stem, None)
+}
+
+pub(crate) fn init_spatial_root_with_coords(
+    cfg: &IfcExportConfig,
+    file_stem: &str,
+    shared_coords: Option<&SharedCoordinates>,
+) -> Result<SpatialRoot, AecrIfcError> {
     let (shift, scale) = cfg.validated_transform()?;
     let model_cfg = IfcModelConfig {
         schema: IfcSchemaVersion::Ifc4x3Add2,
@@ -136,7 +144,12 @@ pub(crate) fn init_spatial_root(
     };
     let mut builder = IfcModelBuilder::new(model_cfg)?;
 
-    if cfg.origin_shift_m.is_some() {
+    let has_epsg = shared_coords.and_then(|c| c.crs_epsg).is_some();
+    if has_epsg {
+        if let Some(coords) = shared_coords {
+            emit_shared_coords_georef(&mut builder, coords)?;
+        }
+    } else if cfg.origin_shift_m.is_some() {
         emit_origin_shift_georef(&mut builder, shift)?;
     }
 
@@ -169,7 +182,11 @@ fn build_ifc_model<'a>(
     snapshot: &'a PigSnapshot,
     cfg: &'a IfcExportConfig,
 ) -> Result<ExportCtx<'a>, AecrIfcError> {
-    let root = init_spatial_root(cfg, &cfg.project_name)?;
+    let root = init_spatial_root_with_coords(
+        cfg,
+        &cfg.project_name,
+        Some(&snapshot.bim_context.shared_coords),
+    )?;
     let placements = eval_pig_placements(snapshot)?;
     let mut ctx = ExportCtx {
         snapshot,
@@ -193,6 +210,53 @@ fn build_ifc_model<'a>(
     finalize_spatial_relations(&mut ctx)?;
 
     Ok(ctx)
+}
+
+fn emit_shared_coords_georef(
+    builder: &mut IfcModelBuilder,
+    coords: &SharedCoordinates,
+) -> Result<(), AecrIfcError> {
+    coords.validate()?;
+    let Some(epsg_code) = coords.crs_epsg else {
+        return Ok(());
+    };
+    let ctx_id = builder.geometric_context_id();
+    let metre_id = builder.document_mut().add_simple(
+        "IFCSIUNIT",
+        vec![
+            StepValue::Derived,
+            StepValue::Enum("LENGTHUNIT".to_owned()),
+            StepValue::Null,
+            StepValue::Enum("METRE".to_owned()),
+        ],
+    )?;
+    let crs_id = builder.document_mut().add_simple(
+        "IFCPROJECTEDCRS",
+        vec![
+            StepValue::String(format!("EPSG:{epsg_code}")),
+            StepValue::String("AECR Shared Coordinates".to_owned()),
+            StepValue::String("WGS84".to_owned()),
+            StepValue::Null,
+            StepValue::Null,
+            StepValue::Null,
+            StepValue::EntityRef(metre_id),
+        ],
+    )?;
+    let (sin_tn, cos_tn) = coords.true_north_rad.sin_cos();
+    let _ = builder.document_mut().add_simple(
+        "IFCMAPCONVERSION",
+        vec![
+            StepValue::EntityRef(ctx_id),
+            StepValue::EntityRef(crs_id),
+            StepValue::Real(coords.survey_point_m[0]),
+            StepValue::Real(coords.survey_point_m[1]),
+            StepValue::Real(coords.survey_point_m[2]),
+            StepValue::Real(cos_tn),
+            StepValue::Real(sin_tn),
+            StepValue::Real(1.0),
+        ],
+    )?;
+    Ok(())
 }
 
 fn emit_origin_shift_georef(

@@ -15,7 +15,7 @@ use aecr::pig::physics::resolve_node_position;
 use aecr::pig::physics::schema::{PigPhysicsSpec, StructuralMaterialSpec, StructuralSectionSpec};
 use aecr::pig::{
     ActorId, CommandBus, ContentHash, DatumAnchor, ElementGuid, NodeId, NodeKind, NodePayload,
-    PigGraph, PigNode, RevisionId, parse_physics_spec,
+    PigGraph, PigNode, RevisionId, SharedCoordinates, parse_physics_spec,
 };
 use aecr::{H10, H16, H20, H25, RebarCage3D, RebarSpec};
 use ifcr::geom::{TessellationConfig, tessellate_products_bytes};
@@ -1061,5 +1061,105 @@ fn pig_rebar_cage_export_and_ifcr_verification() -> Result<(), AecrIfcError> {
     let (_rt_graph, report) = import_ifc_bytes(step_a.as_bytes(), &IfcImportConfig::default())?;
     assert_eq!(report.columns, 1);
     assert_eq!(report.beams, 1);
+    Ok(())
+}
+
+#[test]
+fn shared_coordinates_epsg_32647_roundtrip() -> Result<(), AecrIfcError> {
+    let mut g = PigGraph::new();
+    let expected_coords = SharedCoordinates {
+        crs_epsg: Some(32647),
+        project_base_point_m: [0.0; 3],
+        survey_point_m: [668_123.456, 1_520_987.654, 12.75],
+        true_north_rad: 15.0_f64.to_radians(),
+    };
+    g.set_shared_coords(expected_coords)?;
+
+    let lvl_guid = ElementGuid::from_seed(b"georef-32647-lvl-01");
+    g.insert_node(PigNode {
+        id: NodeId(1),
+        guid: lvl_guid,
+        name: "Level 01".to_owned(),
+        kind: NodeKind::Datum,
+        inputs: Vec::new(),
+        anchors: Vec::new(),
+        payload: NodePayload::Level {
+            elevation_m: 0.0,
+            name: "Level 01".to_owned(),
+        },
+        content_hash: ContentHash::ZERO,
+    })?;
+
+    let wall = WallSpec {
+        id: "W-UTM-01".to_owned(),
+        guid: ElementGuid::from_seed(b"georef-32647-wall-01"),
+        start: [0.0, 0.0],
+        end: [8.0, 0.0],
+        base_anchor: DatumAnchor::LevelDatum {
+            level_id: NodeId(1),
+            elevation_offset_m: 0.0,
+        },
+        top_anchor: None,
+        start_grid: None,
+        end_grid: None,
+        base_elevation_m: 0.0,
+        height_m: 3.2,
+        assembly: WallAssembly {
+            name: "200mm RC Wall".to_owned(),
+            layers: vec![WallLayer::new("RC Core", LayerFunction::Core, 0.20, "C30")],
+        },
+        openings: Vec::new(),
+        work_section: WorkSection::BrickworkAndBlockwork,
+        rate_code: "ISO-BRK-DEFAULT".to_owned(),
+        phase: None,
+    };
+    g.insert_node(wall.to_pig_node(NodeId(2), vec![NodeId(1)])?)?;
+
+    let step = export_pig_to_ifc(&g.snapshot(), &IfcExportConfig::default())?;
+    assert!(step.contains("IFCPROJECTEDCRS"));
+    assert!(step.contains("EPSG:32647"));
+    assert!(step.contains("WGS84"));
+    assert!(step.contains("IFCMAPCONVERSION"));
+
+    let (rt_graph, report) = import_ifc_bytes(step.as_bytes(), &IfcImportConfig::default())?;
+    assert_eq!(report.storeys, 1);
+    assert_eq!(report.walls, 1);
+
+    let rt_coords = rt_graph.shared_coords();
+    assert_eq!(rt_coords.crs_epsg, Some(32647));
+    for axis in 0..3 {
+        let err = (rt_coords.survey_point_m[axis] - expected_coords.survey_point_m[axis]).abs();
+        assert!(
+            err < 1e-6,
+            "survey_point_m[{axis}] round-trip error {err} exceeded 1e-6 m"
+        );
+    }
+    let angle_err = (rt_coords.true_north_rad - expected_coords.true_north_rad).abs();
+    assert!(
+        angle_err < 1e-6,
+        "true_north_rad round-trip error {angle_err} exceeded 1e-6 rad"
+    );
+
+    // Also verify atomic CommandBus import preserves SharedCoordinates.
+    let mut bus = CommandBus::new();
+    let (_rec, bus_report) = import_ifc_into_bus(
+        step.as_bytes(),
+        &mut bus,
+        ActorId::new("georef-test"),
+        1_700_000_000,
+        &IfcImportConfig::default(),
+    )?;
+    assert_eq!(bus_report.walls, 1);
+    let bus_coords = bus.graph().shared_coords();
+    assert_eq!(bus_coords.crs_epsg, Some(32647));
+    for axis in 0..3 {
+        let err = (bus_coords.survey_point_m[axis] - expected_coords.survey_point_m[axis]).abs();
+        assert!(
+            err < 1e-6,
+            "bus survey_point_m[{axis}] round-trip error {err} exceeded 1e-6 m"
+        );
+    }
+    assert!((bus_coords.true_north_rad - expected_coords.true_north_rad).abs() < 1e-6);
+
     Ok(())
 }

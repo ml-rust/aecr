@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use aecr_pig::{
     ActorId, Command, CommandBus, CommandRecord, ContentHash, DatumAnchor, ElementGuid, NodeId,
-    NodeKind, NodePayload, PigGraph, PigNode,
+    NodeKind, NodePayload, PigGraph, PigNode, SharedCoordinates,
 };
 use ifcr::schema::{
     ElementProperties, Georeferencing, IfcSchemaVersion, PlacementTable, SpatialNodeKind,
@@ -151,8 +151,11 @@ pub fn import_ifc_bytes(
     bytes: &[u8],
     cfg: &IfcImportConfig,
 ) -> Result<(PigGraph, IfcImportReport), AecrIfcError> {
-    let (nodes, report) = extract_pig_nodes(bytes, 1, cfg)?;
+    let (nodes, shared_coords, report) = extract_pig_nodes(bytes, 1, cfg)?;
     let mut graph = PigGraph::new();
+    if let Some(coords) = shared_coords {
+        graph.set_shared_coords(coords)?;
+    }
     for node in nodes {
         graph.insert_node(node)?;
     }
@@ -176,16 +179,17 @@ pub fn import_ifc_into_bus(
         .keys()
         .next_back()
         .map_or(1, |id| id.0.saturating_add(1));
-    let (nodes, report) = extract_pig_nodes(bytes, start_id, cfg)?;
+    let (nodes, shared_coords, report) = extract_pig_nodes(bytes, start_id, cfg)?;
     if nodes.is_empty() {
         return Err(AecrIfcError::InvalidModel(
             "IFC file contains no importable storeys, spaces, or elements".to_owned(),
         ));
     }
-    let commands = nodes
-        .into_iter()
-        .map(|node| Command::UpsertNode { node })
-        .collect();
+    let mut commands = Vec::with_capacity(nodes.len() + usize::from(shared_coords.is_some()));
+    if let Some(coords) = shared_coords {
+        commands.push(Command::SetSharedCoordinates { coords });
+    }
+    commands.extend(nodes.into_iter().map(|node| Command::UpsertNode { node }));
     let record = bus.apply_batch(actor, timestamp_utc_ns, commands)?;
     Ok((record, report))
 }
@@ -194,7 +198,7 @@ fn extract_pig_nodes(
     bytes: &[u8],
     start_id: u64,
     cfg: &IfcImportConfig,
-) -> Result<(Vec<PigNode>, IfcImportReport), AecrIfcError> {
+) -> Result<(Vec<PigNode>, Option<SharedCoordinates>, IfcImportReport), AecrIfcError> {
     cfg.validate()?;
     let limits = ScanLimits::default();
     let header = parse_header(bytes, &limits)?;
@@ -249,7 +253,36 @@ fn extract_pig_nodes(
     import_spaces(&env, &mut ib)?;
     import_products(&env, &mut ib)?;
 
-    Ok((ib.ordered_nodes, ib.report))
+    let shared_coords = env.georef.as_ref().map(georef_to_shared_coords);
+    Ok((ib.ordered_nodes, shared_coords, ib.report))
+}
+
+fn georef_to_shared_coords(geo: &Georeferencing) -> SharedCoordinates {
+    let crs_epsg = geo.projected_crs.name.as_deref().and_then(parse_epsg_code);
+    let m_scale = geo.projected_crs.map_unit_to_meters;
+    let mc = &geo.map_conversion;
+    let survey_point_m = [
+        mc.eastings * m_scale,
+        mc.northings * m_scale,
+        mc.orthogonal_height * m_scale,
+    ];
+    let true_north_rad = mc.x_axis_ordinate.atan2(mc.x_axis_abscissa);
+    SharedCoordinates {
+        crs_epsg,
+        project_base_point_m: [0.0; 3],
+        survey_point_m,
+        true_north_rad,
+    }
+}
+
+fn parse_epsg_code(name: &str) -> Option<u32> {
+    let trimmed = name.trim();
+    let (prefix, code) = trimmed.split_once(':')?;
+    if prefix.trim().eq_ignore_ascii_case("EPSG") {
+        code.trim().parse::<u32>().ok()
+    } else {
+        None
+    }
 }
 
 fn collect_query_entity_ids(index: &EntityIndex, spatial: &SpatialTree) -> Vec<u64> {
