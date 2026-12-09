@@ -7,6 +7,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-09
+
+### Added
+
+- `aecr-civil`: add zero-`unsafe` LAZ 1.2/1.4 streaming reader (`laz::LazStreamReader` backed by `laz 0.14` with uncompressed LAS fallback across formats `0..=3` and `6..=8`), `OctreeTile` RGB retention, `AEOT` v1 binary tile codec (`write_tile_bin`/`read_tile_bin`), `OctreeTileSource` (`MemoryTileSource`, `DiskTileSource`), `TileGpuPayload`, and frustum-culled byte-budget LRU `OctreeTileCache` (`octree`).
+- `aecr`: add multi-model IFC4/IFC4.3 corpus stress test (`tests/ifc_corpus_stress.rs`) verifying deterministic `PigGraph::root_hash()` and zero silent drops.
+
+### Changed
+
+- `workspace`: upgrade `ifcr` from `0.5` to `0.6` (IFC2x3 support and 100-model multi-schema corpus).
+
 ## [0.21.0] - 2026-12-09
 
 ### Added
