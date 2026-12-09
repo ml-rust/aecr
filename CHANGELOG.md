@@ -7,6 +7,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-09
+
+### Added
+
+- `aecr-pig`: add iterative Tarjan SCC formula cycle detection (`detect_formula_cycles`, `evaluate_param_formula_set`), `ElementPhase` + `phases_overlap` demolition-aware opening slot checks, `starter_family_ids` + `purge_unused_types`, `view` cut-plane filtering + Shoelace room boundary extraction + per-view annotation isolation, and `.aecrt` `ProjectTemplate` save/load/instantiate (`template`).
+- `aecr-arch`: add `GableWallSpec` exact planar-polyhedron builder (`gable_wall`), `WinderStairSpec` (`LTurn90`, `UTurn180`) B-Rep and compliance solver (`stair`), `DormerRoofSpec` (`Gable`, `Shed`) B-Rep and takeoff (`roof`), and phase-filtered `WallSpec::build_brep_for_phase` (`wall`).
+
+### Changed
+
+- `aecr-pig`: preserve `NodeBimMeta` across `split_wall_at` and undo/redo via `apply_batch_with_meta`.
+- `aecr-arch`, `aecr-pig`: add optional `phase: Option<NodePhase>` to `WallSpec`, `OpeningSpec`, `FamilyInstance`, and `PlaceInstanceSpec`. Set `phase: None` on existing struct literals.
+
 ## [0.19.0] - 2026-12-08
 
 ### Added
