@@ -1,9 +1,12 @@
-//! 4D/5D construction simulation engine (CPM scheduling, MS Project XML / Primavera XER / CSV
-//! import, BIM auto-attach rules, 4D timeline state evaluation, and 5D cash-flow S-curves).
+//! 4D/5D construction simulation engine (CPM scheduling, Earned Value Management, Monte Carlo
+//! schedule risk analysis, MS Project XML / Primavera XER / CSV import, BIM auto-attach rules,
+//! 4D timeline state evaluation, and 5D cash-flow S-curves).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use aecr_pig::{ElementGuid, NodeKind};
+#[cfg(feature = "rayon")]
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -238,6 +241,145 @@ pub struct SCurvePoint {
     pub cumulative_cost: f64,
     /// Cumulative completion percentage of total planned cost (`0.0..=100.0`).
     pub percent_complete: f64,
+}
+
+/// Reported execution progress and actual cost incurred for a single schedule task.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskProgressRecord {
+    /// Identifier of the [`ScheduleTask`] this progress record applies to.
+    pub task_id: String,
+    /// Reported physical completion percentage within `0.0..=100.0`.
+    pub percent_complete: f64,
+    /// Actual cost incurred to date (`>= 0.0`).
+    pub actual_cost: f64,
+}
+
+/// Earned Value Management (EVM) performance snapshot evaluated at a given status day.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EvmSnapshot {
+    /// Status date in project days at which Planned Value (PV) was evaluated.
+    pub status_day: f64,
+    /// Budget at Completion: total planned cost summed across all schedule tasks.
+    pub bac: f64,
+    /// Planned Value (BCWS): cumulative planned cost accrued up to `status_day`.
+    pub pv: f64,
+    /// Earned Value (BCWP): sum of `planned_cost * (percent_complete / 100.0)`.
+    pub ev: f64,
+    /// Actual Cost (ACWP): total actual cost incurred across reported tasks.
+    pub ac: f64,
+    /// Schedule Variance (`EV - PV`).
+    pub sv: f64,
+    /// Cost Variance (`EV - AC`).
+    pub cv: f64,
+    /// Schedule Performance Index (`EV / PV`, or `1.0` when `PV == 0.0`).
+    pub spi: f64,
+    /// Cost Performance Index (`EV / AC`, or `1.0` when `AC == 0.0`).
+    pub cpi: f64,
+    /// Estimate at Completion (`BAC / CPI` when `CPI > 0.0`, else `AC + (BAC - EV)`).
+    pub eac: f64,
+    /// Estimate to Complete (`EAC - AC`).
+    pub etc: f64,
+    /// Variance at Completion (`BAC - EAC`).
+    pub vac: f64,
+}
+
+/// Probability distribution modeling task duration uncertainty in Monte Carlo simulation.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum DurationDistribution {
+    /// Deterministic fixed duration equal to the task's planned `duration_days`.
+    Fixed,
+    /// Three-point triangular distribution over `[min_days, max_days]` with peak at `mode_days`.
+    Triangular {
+        /// Optimistic minimum duration in days (`>= 0.0`).
+        min_days: f64,
+        /// Most-likely modal duration in days (`min_days <= mode_days <= max_days`).
+        mode_days: f64,
+        /// Pessimistic maximum duration in days (`>= mode_days`).
+        max_days: f64,
+    },
+    /// Modified PERT (Beta-PERT) distribution over `[min_days, max_days]` with mode `mode_days`
+    /// and peakedness weight `lambda` (standard PERT uses `lambda = 4.0`).
+    Pert {
+        /// Optimistic minimum duration in days (`>= 0.0`).
+        min_days: f64,
+        /// Most-likely modal duration in days (`min_days <= mode_days <= max_days`).
+        mode_days: f64,
+        /// Pessimistic maximum duration in days (`>= mode_days`).
+        max_days: f64,
+        /// PERT peakedness parameter (`> 0.0`, typically `4.0`).
+        lambda: f64,
+    },
+}
+
+/// Configuration for [`TimeLinerSchedule::simulate_monte_carlo`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MonteCarloConfig {
+    /// Deterministic 64-bit PRNG seed.
+    pub seed: u64,
+    /// Number of independent simulation trials (`>= 1`).
+    pub trials: usize,
+    /// Optional per-task duration distributions keyed by task identifier.
+    #[serde(default)]
+    pub task_distributions: BTreeMap<String, DurationDistribution>,
+    /// Fallback relative triangular spread `(min = d*(1-s), mode = d, max = d*(1+s))` for tasks
+    /// absent from `task_distributions` (`0.0` means fixed duration; must lie in `0.0..=1.0`).
+    #[serde(default)]
+    pub default_relative_spread: f64,
+}
+
+impl Default for MonteCarloConfig {
+    fn default() -> Self {
+        Self {
+            seed: 42,
+            trials: 1_000,
+            task_distributions: BTreeMap::new(),
+            default_relative_spread: 0.0,
+        }
+    }
+}
+
+/// Tornado sensitivity metrics quantifying a task's correlation with total project duration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskSensitivity {
+    /// Task identifier.
+    pub task_id: String,
+    /// Human-readable task name.
+    pub task_name: String,
+    /// Spearman rank correlation coefficient between sampled task duration and project duration.
+    pub spearman_rank_corr: f64,
+    /// Pearson linear correlation coefficient between sampled task duration and project duration.
+    pub pearson_corr: f64,
+    /// Absolute Spearman rank correlation (`|spearman_rank_corr|`) used for tornado ranking.
+    pub abs_rank_corr: f64,
+}
+
+/// Statistical summary and sensitivity ranking from [`TimeLinerSchedule::simulate_monte_carlo`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MonteCarloResult {
+    /// Number of simulated trials executed.
+    pub trials: usize,
+    /// Deterministic PRNG seed used for this simulation.
+    pub seed: u64,
+    /// Deterministic baseline CPM project duration in days.
+    pub deterministic_duration_days: f64,
+    /// Sample mean of simulated project durations in days.
+    pub mean_duration_days: f64,
+    /// Sample standard deviation of simulated project durations in days.
+    pub std_dev_days: f64,
+    /// Minimum simulated project duration in days.
+    pub min_duration_days: f64,
+    /// Maximum simulated project duration in days.
+    pub max_duration_days: f64,
+    /// 50th percentile (median) simulated project duration in days.
+    pub p50_days: f64,
+    /// 80th percentile simulated project duration in days.
+    pub p80_days: f64,
+    /// 95th percentile simulated project duration in days.
+    pub p95_days: f64,
+    /// Criticality index (`0.0..=1.0`) per task ID: fraction of trials where the task was critical.
+    pub critical_frequency: BTreeMap<String, f64>,
+    /// Tasks sorted descending by `abs_rank_corr` (tie-broken ascending by `task_id`).
+    pub tornado_sensitivity: Vec<TaskSensitivity>,
 }
 
 /// 4D/5D construction schedule holding tasks, precedence links, element attachments, and cost.
@@ -1306,6 +1448,841 @@ impl TimeLinerSchedule {
             })
             .sum()
     }
+
+    /// Computes an Earned Value Management ([`EvmSnapshot`]) at `status_day` from reported
+    /// [`TaskProgressRecord`]s.
+    ///
+    /// Rejects non-finite `status_day`, unknown or duplicate `task_id` entries, `percent_complete`
+    /// outside `0.0..=100.0`, and negative or non-finite `actual_cost`.
+    pub fn compute_evm(
+        &self,
+        status_day: f64,
+        progress: &[TaskProgressRecord],
+    ) -> Result<EvmSnapshot, TimeLinerError> {
+        if !status_day.is_finite() {
+            return Err(TimeLinerError::InvalidInput(format!(
+                "EVM status_day must be finite, got {status_day}"
+            )));
+        }
+
+        let mut task_by_id: BTreeMap<&str, &ScheduleTask> = BTreeMap::new();
+        for task in &self.tasks {
+            if !task.planned_cost.is_finite() {
+                return Err(TimeLinerError::InvalidInput(format!(
+                    "task '{}' planned_cost must be finite",
+                    task.id
+                )));
+            }
+            if task_by_id.insert(task.id.as_str(), task).is_some() {
+                return Err(TimeLinerError::DuplicateTaskId(task.id.clone()));
+            }
+        }
+
+        let mut seen_progress: BTreeSet<&str> = BTreeSet::new();
+        let mut ev = 0.0_f64;
+        let mut ac = 0.0_f64;
+
+        for rec in progress {
+            if !rec.percent_complete.is_finite() || !(0.0..=100.0).contains(&rec.percent_complete) {
+                return Err(TimeLinerError::InvalidInput(format!(
+                    "progress for task '{}' has invalid percent_complete {} (expected 0.0..=100.0)",
+                    rec.task_id, rec.percent_complete
+                )));
+            }
+            if !rec.actual_cost.is_finite() || rec.actual_cost < 0.0 {
+                return Err(TimeLinerError::InvalidInput(format!(
+                    "progress for task '{}' has invalid actual_cost {} (expected finite >= 0.0)",
+                    rec.task_id, rec.actual_cost
+                )));
+            }
+            if !seen_progress.insert(rec.task_id.as_str()) {
+                return Err(TimeLinerError::InvalidInput(format!(
+                    "duplicate progress record for task '{}'",
+                    rec.task_id
+                )));
+            }
+            let Some(task) = task_by_id.get(rec.task_id.as_str()) else {
+                return Err(TimeLinerError::InvalidInput(format!(
+                    "progress record references unknown task '{}'",
+                    rec.task_id
+                )));
+            };
+            ev += task.planned_cost * (rec.percent_complete / 100.0);
+            ac += rec.actual_cost;
+        }
+
+        let bac = self.total_planned_cost();
+        let pv = self.cumulative_cost_at(status_day);
+        let sv = ev - pv;
+        let cv = ev - ac;
+        let spi = if pv.abs() > 1e-12 { ev / pv } else { 1.0 };
+        let cpi = if ac.abs() > 1e-12 { ev / ac } else { 1.0 };
+        let eac = if cpi > 1e-12 {
+            bac / cpi
+        } else {
+            ac + (bac - ev)
+        };
+        let etc = eac - ac;
+        let vac = bac - eac;
+
+        Ok(EvmSnapshot {
+            status_day,
+            bac,
+            pv,
+            ev,
+            ac,
+            sv,
+            cv,
+            spi,
+            cpi,
+            eac,
+            etc,
+            vac,
+        })
+    }
+
+    /// Runs a deterministic Monte Carlo schedule risk simulation across `config.trials` trials.
+    ///
+    /// Precompiles the Kahn topological ordering and dense CSR predecessor/successor adjacency
+    /// once, then evaluates each trial with an independent per-trial SplitMix64 PRNG seeded by
+    /// `config.seed ^ (trial_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)` so parallel `rayon`
+    /// and sequential execution produce bit-identical results.
+    pub fn simulate_monte_carlo(
+        &self,
+        config: &MonteCarloConfig,
+    ) -> Result<MonteCarloResult, TimeLinerError> {
+        if config.trials == 0 {
+            return Err(TimeLinerError::InvalidInput(
+                "Monte Carlo trials must be >= 1".to_owned(),
+            ));
+        }
+        if !config.default_relative_spread.is_finite()
+            || !(0.0..=1.0).contains(&config.default_relative_spread)
+        {
+            return Err(TimeLinerError::InvalidInput(format!(
+                "default_relative_spread must be finite and within 0.0..=1.0, got {}",
+                config.default_relative_spread
+            )));
+        }
+
+        let compiled = self.compile_monte_carlo_graph(config)?;
+        let n = compiled.n;
+        let trials = config.trials;
+
+        if n == 0 {
+            return Ok(MonteCarloResult {
+                trials,
+                seed: config.seed,
+                deterministic_duration_days: 0.0,
+                mean_duration_days: 0.0,
+                std_dev_days: 0.0,
+                min_duration_days: 0.0,
+                max_duration_days: 0.0,
+                p50_days: 0.0,
+                p80_days: 0.0,
+                p95_days: 0.0,
+                critical_frequency: BTreeMap::new(),
+                tornado_sensitivity: Vec::new(),
+            });
+        }
+
+        // Deterministic baseline forward pass using planned durations.
+        let mut base_es = vec![0.0_f64; n];
+        let mut base_ef = vec![0.0_f64; n];
+        let deterministic_duration_days = forward_pass_dense(
+            &compiled,
+            &compiled.planned_durations,
+            &mut base_es,
+            &mut base_ef,
+        );
+
+        const CHUNK_SIZE: usize = 256;
+        let num_chunks = trials.div_ceil(CHUNK_SIZE);
+
+        let run_chunk = |chunk_idx: usize| -> MonteCarloChunkOut {
+            let t_start = chunk_idx * CHUNK_SIZE;
+            let t_end = (t_start + CHUNK_SIZE).min(trials);
+            let chunk_len = t_end - t_start;
+            let stoch_count = compiled.stochastic_count;
+
+            let mut durs = vec![0.0_f64; n];
+            let mut es = vec![0.0_f64; n];
+            let mut ef = vec![0.0_f64; n];
+            let mut lf = vec![0.0_f64; n];
+            let mut ls = vec![0.0_f64; n];
+            let mut crit_counts = vec![0_u32; n];
+            let mut proj_durs = Vec::with_capacity(chunk_len);
+            let mut stoch_durs = vec![0.0_f64; stoch_count * chunk_len];
+
+            for local_t in 0..chunk_len {
+                let trial_idx = t_start + local_t;
+                let trial_seed =
+                    config.seed ^ (trial_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let mut rng = SplitMix64::new(trial_seed);
+
+                for u in 0..n {
+                    let sampled = compiled.dists[u].sample(&mut rng);
+                    durs[u] = sampled;
+                    if let Some(slot) = compiled.task_to_stoch_slot[u] {
+                        stoch_durs[slot * chunk_len + local_t] = sampled;
+                    }
+                }
+
+                let proj_dur = forward_pass_dense(&compiled, &durs, &mut es, &mut ef);
+                proj_durs.push(proj_dur);
+                backward_pass_critical(
+                    &compiled,
+                    &durs,
+                    proj_dur,
+                    &es,
+                    &mut lf,
+                    &mut ls,
+                    &mut crit_counts,
+                );
+            }
+
+            MonteCarloChunkOut {
+                proj_durs,
+                crit_counts,
+                stoch_durs,
+                chunk_len,
+            }
+        };
+
+        #[cfg(feature = "rayon")]
+        let chunks: Vec<MonteCarloChunkOut> =
+            (0..num_chunks).into_par_iter().map(run_chunk).collect();
+        #[cfg(not(feature = "rayon"))]
+        let chunks: Vec<MonteCarloChunkOut> = (0..num_chunks).map(run_chunk).collect();
+
+        // Deterministically assemble chunk outputs in exact trial order.
+        let stoch_count = compiled.stochastic_count;
+        let mut project_durations = Vec::with_capacity(trials);
+        let mut crit_counts = vec![0_u32; n];
+        let mut stoch_samples: Vec<Vec<f64>> = (0..stoch_count)
+            .map(|_| Vec::with_capacity(trials))
+            .collect();
+
+        for chunk in chunks {
+            project_durations.extend_from_slice(&chunk.proj_durs);
+            for (acc, c) in crit_counts.iter_mut().zip(chunk.crit_counts.iter()) {
+                *acc += *c;
+            }
+            for (slot, dst) in stoch_samples.iter_mut().enumerate() {
+                let offset = slot * chunk.chunk_len;
+                dst.extend_from_slice(&chunk.stoch_durs[offset..offset + chunk.chunk_len]);
+            }
+        }
+
+        // Summary statistics over project_durations.
+        let sum_dur: f64 = project_durations.iter().sum();
+        let mean_duration_days = sum_dur / (trials as f64);
+        let std_dev_days = if trials > 1 {
+            let var_sum: f64 = project_durations
+                .iter()
+                .map(|&d| {
+                    let diff = d - mean_duration_days;
+                    diff * diff
+                })
+                .sum();
+            (var_sum / ((trials - 1) as f64)).sqrt()
+        } else {
+            0.0
+        };
+
+        let mut sorted_durs = project_durations.clone();
+        sorted_durs.sort_unstable_by(f64::total_cmp);
+        let min_duration_days = sorted_durs.first().copied().unwrap_or(0.0);
+        let max_duration_days = sorted_durs.last().copied().unwrap_or(0.0);
+        let p50_days = linear_percentile(&sorted_durs, 0.50);
+        let p80_days = linear_percentile(&sorted_durs, 0.80);
+        let p95_days = linear_percentile(&sorted_durs, 0.95);
+
+        let mut critical_frequency = BTreeMap::new();
+        for (u, task) in self.tasks.iter().enumerate() {
+            critical_frequency.insert(task.id.clone(), (crit_counts[u] as f64) / (trials as f64));
+        }
+
+        // Tornado sensitivity: Spearman rank and Pearson correlation per task.
+        let proj_stats = SeriesStats::from_slice(&project_durations);
+        let proj_ranks = average_ranks(&project_durations);
+        let proj_rank_stats = SeriesStats::from_slice(&proj_ranks);
+
+        let compute_task_sens = |u: usize| -> TaskSensitivity {
+            let task = &self.tasks[u];
+            let Some(slot) = compiled.task_to_stoch_slot[u] else {
+                return TaskSensitivity {
+                    task_id: task.id.clone(),
+                    task_name: task.name.clone(),
+                    spearman_rank_corr: 0.0,
+                    pearson_corr: 0.0,
+                    abs_rank_corr: 0.0,
+                };
+            };
+            let samples = &stoch_samples[slot];
+            let pearson_corr = pearson_with_stats(samples, &project_durations, &proj_stats);
+            let task_ranks = average_ranks(samples);
+            let spearman_rank_corr = pearson_with_stats(&task_ranks, &proj_ranks, &proj_rank_stats);
+            TaskSensitivity {
+                task_id: task.id.clone(),
+                task_name: task.name.clone(),
+                spearman_rank_corr,
+                pearson_corr,
+                abs_rank_corr: spearman_rank_corr.abs(),
+            }
+        };
+
+        #[cfg(feature = "rayon")]
+        let mut tornado_sensitivity: Vec<TaskSensitivity> =
+            (0..n).into_par_iter().map(compute_task_sens).collect();
+        #[cfg(not(feature = "rayon"))]
+        let mut tornado_sensitivity: Vec<TaskSensitivity> = (0..n).map(compute_task_sens).collect();
+
+        tornado_sensitivity.sort_by(|a, b| {
+            b.abs_rank_corr
+                .total_cmp(&a.abs_rank_corr)
+                .then_with(|| a.task_id.cmp(&b.task_id))
+        });
+
+        Ok(MonteCarloResult {
+            trials,
+            seed: config.seed,
+            deterministic_duration_days,
+            mean_duration_days,
+            std_dev_days,
+            min_duration_days,
+            max_duration_days,
+            p50_days,
+            p80_days,
+            p95_days,
+            critical_frequency,
+            tornado_sensitivity,
+        })
+    }
+
+    fn compile_monte_carlo_graph(
+        &self,
+        config: &MonteCarloConfig,
+    ) -> Result<CompiledMonteCarloGraph, TimeLinerError> {
+        let n = self.tasks.len();
+        let mut id_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut planned_durations = Vec::with_capacity(n);
+
+        for (idx, task) in self.tasks.iter().enumerate() {
+            if task.id.trim().is_empty() {
+                return Err(TimeLinerError::InvalidInput(
+                    "task id must not be empty".to_owned(),
+                ));
+            }
+            if !task.duration_days.is_finite() || task.duration_days < 0.0 {
+                return Err(TimeLinerError::InvalidInput(format!(
+                    "task '{}' has invalid duration {}",
+                    task.id, task.duration_days
+                )));
+            }
+            if id_to_idx.insert(task.id.as_str(), idx).is_some() {
+                return Err(TimeLinerError::DuplicateTaskId(task.id.clone()));
+            }
+            planned_durations.push(task.duration_days);
+        }
+
+        for task_id in config.task_distributions.keys() {
+            if !id_to_idx.contains_key(task_id.as_str()) {
+                return Err(TimeLinerError::InvalidInput(format!(
+                    "task_distributions references unknown task '{task_id}'"
+                )));
+            }
+        }
+
+        let mut in_degree = vec![0_usize; n];
+        let mut succ_lists: Vec<Vec<(usize, DependencyKind, f64)>> = vec![Vec::new(); n];
+        let mut pred_lists: Vec<Vec<(usize, DependencyKind, f64)>> = vec![Vec::new(); n];
+
+        for (succ_idx, task) in self.tasks.iter().enumerate() {
+            for dep in &task.dependencies {
+                if !dep.lag_days.is_finite() {
+                    return Err(TimeLinerError::InvalidInput(format!(
+                        "task '{}' dependency on '{}' has non-finite lag",
+                        task.id, dep.predecessor_id
+                    )));
+                }
+                let Some(&pred_idx) = id_to_idx.get(dep.predecessor_id.as_str()) else {
+                    return Err(TimeLinerError::UnknownPredecessor {
+                        task_id: task.id.clone(),
+                        predecessor_id: dep.predecessor_id.clone(),
+                    });
+                };
+                in_degree[succ_idx] += 1;
+                succ_lists[pred_idx].push((succ_idx, dep.kind, dep.lag_days));
+                pred_lists[succ_idx].push((pred_idx, dep.kind, dep.lag_days));
+            }
+        }
+
+        let mut ready: BTreeSet<usize> = BTreeSet::new();
+        for (idx, &deg) in in_degree.iter().enumerate() {
+            if deg == 0 {
+                ready.insert(idx);
+            }
+        }
+        let mut topo_indices = Vec::with_capacity(n);
+        while let Some(u) = ready.pop_first() {
+            topo_indices.push(u);
+            for &(v, _, _) in &succ_lists[u] {
+                in_degree[v] -= 1;
+                if in_degree[v] == 0 {
+                    ready.insert(v);
+                }
+            }
+        }
+
+        if topo_indices.len() != n {
+            let mut cycle_tasks: Vec<String> = (0..n)
+                .filter(|&i| in_degree[i] > 0)
+                .map(|i| self.tasks[i].id.clone())
+                .collect();
+            cycle_tasks.sort();
+            return Err(TimeLinerError::CyclicDependency { cycle_tasks });
+        }
+
+        let mut pred_offsets = Vec::with_capacity(n + 1);
+        let mut pred_edges = Vec::new();
+        pred_offsets.push(0);
+        for list in &pred_lists {
+            pred_edges.extend_from_slice(list);
+            pred_offsets.push(pred_edges.len());
+        }
+
+        let mut succ_offsets = Vec::with_capacity(n + 1);
+        let mut succ_edges = Vec::new();
+        succ_offsets.push(0);
+        for list in &succ_lists {
+            succ_edges.extend_from_slice(list);
+            succ_offsets.push(succ_edges.len());
+        }
+
+        let mut dists = Vec::with_capacity(n);
+        let mut stochastic_count = 0_usize;
+        let mut task_to_stoch_slot = vec![None; n];
+
+        for (u, task) in self.tasks.iter().enumerate() {
+            let raw_dist = if let Some(&d) = config.task_distributions.get(&task.id) {
+                d
+            } else if config.default_relative_spread > 0.0 && task.duration_days > 0.0 {
+                let s = config.default_relative_spread;
+                DurationDistribution::Triangular {
+                    min_days: (task.duration_days * (1.0 - s)).max(0.0),
+                    mode_days: task.duration_days,
+                    max_days: task.duration_days * (1.0 + s),
+                }
+            } else {
+                DurationDistribution::Fixed
+            };
+            let compiled_dist = compile_distribution(&task.id, task.duration_days, raw_dist)?;
+            if !matches!(compiled_dist, CompiledDist::Fixed(_)) {
+                let slot = stochastic_count;
+                stochastic_count += 1;
+                task_to_stoch_slot[u] = Some(slot);
+            }
+            dists.push(compiled_dist);
+        }
+
+        Ok(CompiledMonteCarloGraph {
+            n,
+            topo_indices,
+            pred_offsets,
+            pred_edges,
+            succ_offsets,
+            succ_edges,
+            planned_durations,
+            dists,
+            stochastic_count,
+            task_to_stoch_slot,
+        })
+    }
+}
+
+struct CompiledMonteCarloGraph {
+    n: usize,
+    topo_indices: Vec<usize>,
+    pred_offsets: Vec<usize>,
+    pred_edges: Vec<(usize, DependencyKind, f64)>,
+    succ_offsets: Vec<usize>,
+    succ_edges: Vec<(usize, DependencyKind, f64)>,
+    planned_durations: Vec<f64>,
+    dists: Vec<CompiledDist>,
+    stochastic_count: usize,
+    task_to_stoch_slot: Vec<Option<usize>>,
+}
+
+struct MonteCarloChunkOut {
+    proj_durs: Vec<f64>,
+    crit_counts: Vec<u32>,
+    stoch_durs: Vec<f64>,
+    chunk_len: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GammaParams {
+    d: f64,
+    c: f64,
+}
+
+impl GammaParams {
+    fn from_shape_ge_one(shape: f64) -> Self {
+        let d = shape - (1.0 / 3.0);
+        let c = 1.0 / (9.0 * d).sqrt();
+        Self { d, c }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CompiledDist {
+    Fixed(f64),
+    Triangular {
+        min: f64,
+        max: f64,
+        fc: f64,
+        left_scale: f64,
+        right_scale: f64,
+    },
+    Pert {
+        min: f64,
+        range: f64,
+        alpha: GammaParams,
+        beta: GammaParams,
+    },
+}
+
+impl CompiledDist {
+    fn sample(&self, rng: &mut SplitMix64) -> f64 {
+        match *self {
+            Self::Fixed(d) => d,
+            Self::Triangular {
+                min,
+                max,
+                fc,
+                left_scale,
+                right_scale,
+            } => {
+                let u = rng.next_unit_f64();
+                if u < fc {
+                    min + (u * left_scale).sqrt()
+                } else {
+                    max - ((1.0 - u) * right_scale).sqrt()
+                }
+            }
+            Self::Pert {
+                min,
+                range,
+                alpha,
+                beta,
+            } => {
+                let gx = sample_gamma_mt(rng, alpha);
+                let gy = sample_gamma_mt(rng, beta);
+                let denom = gx + gy;
+                let frac = if denom > 0.0 { gx / denom } else { 0.5 };
+                min + range * frac.clamp(0.0, 1.0)
+            }
+        }
+    }
+}
+
+fn compile_distribution(
+    task_id: &str,
+    planned_duration: f64,
+    dist: DurationDistribution,
+) -> Result<CompiledDist, TimeLinerError> {
+    match dist {
+        DurationDistribution::Fixed => Ok(CompiledDist::Fixed(planned_duration)),
+        DurationDistribution::Triangular {
+            min_days,
+            mode_days,
+            max_days,
+        } => {
+            if !min_days.is_finite()
+                || !mode_days.is_finite()
+                || !max_days.is_finite()
+                || min_days < 0.0
+                || min_days > mode_days
+                || mode_days > max_days
+            {
+                return Err(TimeLinerError::InvalidInput(format!(
+                    "task '{task_id}' invalid Triangular({min_days}, {mode_days}, {max_days})"
+                )));
+            }
+            let range = max_days - min_days;
+            if range <= 1e-12 {
+                return Ok(CompiledDist::Fixed(mode_days));
+            }
+            Ok(CompiledDist::Triangular {
+                min: min_days,
+                max: max_days,
+                fc: (mode_days - min_days) / range,
+                left_scale: range * (mode_days - min_days),
+                right_scale: range * (max_days - mode_days),
+            })
+        }
+        DurationDistribution::Pert {
+            min_days,
+            mode_days,
+            max_days,
+            lambda,
+        } => {
+            if !min_days.is_finite()
+                || !mode_days.is_finite()
+                || !max_days.is_finite()
+                || !lambda.is_finite()
+                || min_days < 0.0
+                || min_days > mode_days
+                || mode_days > max_days
+                || lambda <= 0.0
+            {
+                return Err(TimeLinerError::InvalidInput(format!(
+                    "task '{task_id}' invalid Pert({min_days}, {mode_days}, {max_days}, lambda={lambda})"
+                )));
+            }
+            let range = max_days - min_days;
+            if range <= 1e-12 {
+                return Ok(CompiledDist::Fixed(mode_days));
+            }
+            let alpha_shape = 1.0 + lambda * (mode_days - min_days) / range;
+            let beta_shape = 1.0 + lambda * (max_days - mode_days) / range;
+            Ok(CompiledDist::Pert {
+                min: min_days,
+                range,
+                alpha: GammaParams::from_shape_ge_one(alpha_shape),
+                beta: GammaParams::from_shape_ge_one(beta_shape),
+            })
+        }
+    }
+}
+
+struct SplitMix64 {
+    state: u64,
+    spare_normal: Option<f64>,
+}
+
+impl SplitMix64 {
+    const fn new(seed: u64) -> Self {
+        Self {
+            state: seed,
+            spare_normal: None,
+        }
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    fn next_unit_f64(&mut self) -> f64 {
+        const SCALE: f64 = 1.0 / ((1_u64 << 53) as f64);
+        ((self.next_u64() >> 11) as f64) * SCALE
+    }
+
+    #[inline]
+    fn next_open_unit_f64(&mut self) -> f64 {
+        const SCALE: f64 = 1.0 / (((1_u64 << 53) + 1) as f64);
+        (((self.next_u64() >> 11) + 1) as f64) * SCALE
+    }
+
+    fn next_standard_normal(&mut self) -> f64 {
+        if let Some(spare) = self.spare_normal.take() {
+            return spare;
+        }
+        let u1 = self.next_open_unit_f64();
+        let u2 = self.next_unit_f64();
+        let r = (-2.0 * u1.ln()).sqrt();
+        let theta = std::f64::consts::TAU * u2;
+        let z0 = r * theta.cos();
+        let z1 = r * theta.sin();
+        self.spare_normal = Some(z1);
+        z0
+    }
+}
+
+fn sample_gamma_mt(rng: &mut SplitMix64, params: GammaParams) -> f64 {
+    for _ in 0..10_000 {
+        let x = rng.next_standard_normal();
+        let v_root = 1.0 + params.c * x;
+        if v_root <= 0.0 {
+            continue;
+        }
+        let v = v_root * v_root * v_root;
+        let u = rng.next_open_unit_f64();
+        let x2 = x * x;
+        if u < 1.0 - 0.0331 * x2 * x2 {
+            return params.d * v;
+        }
+        if u.ln() < 0.5 * x2 + params.d * (1.0 - v + v.ln()) {
+            return params.d * v;
+        }
+    }
+    params.d
+}
+
+fn forward_pass_dense(
+    graph: &CompiledMonteCarloGraph,
+    durs: &[f64],
+    es: &mut [f64],
+    ef: &mut [f64],
+) -> f64 {
+    let mut proj_dur = 0.0_f64;
+    for &u in &graph.topo_indices {
+        let dur = durs[u];
+        let mut start = 0.0_f64;
+        let p_start = graph.pred_offsets[u];
+        let p_end = graph.pred_offsets[u + 1];
+        for &(p, kind, lag) in &graph.pred_edges[p_start..p_end] {
+            let candidate = match kind {
+                DependencyKind::FS => ef[p] + lag,
+                DependencyKind::SS => es[p] + lag,
+                DependencyKind::FF => ef[p] + lag - dur,
+                DependencyKind::SF => es[p] + lag - dur,
+            };
+            if candidate > start {
+                start = candidate;
+            }
+        }
+        let finish = start + dur;
+        es[u] = start;
+        ef[u] = finish;
+        if finish > proj_dur {
+            proj_dur = finish;
+        }
+    }
+    proj_dur
+}
+
+fn backward_pass_critical(
+    graph: &CompiledMonteCarloGraph,
+    durs: &[f64],
+    proj_dur: f64,
+    es: &[f64],
+    lf: &mut [f64],
+    ls: &mut [f64],
+    crit_counts: &mut [u32],
+) {
+    for &u in graph.topo_indices.iter().rev() {
+        let dur = durs[u];
+        let mut finish = proj_dur;
+        let s_start = graph.succ_offsets[u];
+        let s_end = graph.succ_offsets[u + 1];
+        for &(s, kind, lag) in &graph.succ_edges[s_start..s_end] {
+            let bound = match kind {
+                DependencyKind::FS => ls[s] - lag,
+                DependencyKind::SS => ls[s] - lag + dur,
+                DependencyKind::FF => lf[s] - lag,
+                DependencyKind::SF => lf[s] - lag + dur,
+            };
+            if bound < finish {
+                finish = bound;
+            }
+        }
+        let start = finish - dur;
+        lf[u] = finish;
+        ls[u] = start;
+        if (start - es[u]).abs() <= CRITICAL_FLOAT_TOL_DAYS {
+            crit_counts[u] += 1;
+        }
+    }
+}
+
+fn linear_percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let pos = p.clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(sorted.len() - 1);
+    let frac = pos - (lo as f64);
+    sorted[lo] + frac * (sorted[hi] - sorted[lo])
+}
+
+struct SeriesStats {
+    mean: f64,
+    norm: f64,
+}
+
+impl SeriesStats {
+    fn from_slice(values: &[f64]) -> Self {
+        if values.len() < 2 {
+            return Self {
+                mean: values.first().copied().unwrap_or(0.0),
+                norm: 0.0,
+            };
+        }
+        let mean = values.iter().sum::<f64>() / (values.len() as f64);
+        let ss: f64 = values
+            .iter()
+            .map(|&v| {
+                let d = v - mean;
+                d * d
+            })
+            .sum();
+        Self {
+            mean,
+            norm: ss.sqrt(),
+        }
+    }
+}
+
+fn pearson_with_stats(xs: &[f64], ys: &[f64], y_stats: &SeriesStats) -> f64 {
+    if xs.len() != ys.len() || xs.len() < 2 || y_stats.norm <= 1e-12 {
+        return 0.0;
+    }
+    let x_mean = xs.iter().sum::<f64>() / (xs.len() as f64);
+    let mut cov = 0.0_f64;
+    let mut x_ss = 0.0_f64;
+    for (&x, &y) in xs.iter().zip(ys.iter()) {
+        let dx = x - x_mean;
+        let dy = y - y_stats.mean;
+        cov += dx * dy;
+        x_ss += dx * dx;
+    }
+    let x_norm = x_ss.sqrt();
+    if x_norm <= 1e-12 {
+        return 0.0;
+    }
+    (cov / (x_norm * y_stats.norm)).clamp(-1.0, 1.0)
+}
+
+fn average_ranks(values: &[f64]) -> Vec<f64> {
+    let n = values.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut indexed: Vec<(f64, usize)> = values
+        .iter()
+        .enumerate()
+        .map(|(idx, &v)| (v, idx))
+        .collect();
+    indexed.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut ranks = vec![0.0_f64; n];
+    let mut i = 0_usize;
+    while i < n {
+        let val = indexed[i].0;
+        let mut j = i + 1;
+        while j < n && indexed[j].0 == val {
+            j += 1;
+        }
+        // 1-based average rank across tied group [i..j).
+        let avg_rank = 0.5 * ((i + 1 + j) as f64);
+        for item in &indexed[i..j] {
+            ranks[item.1] = avg_rank;
+        }
+        i = j;
+    }
+    ranks
 }
 
 fn task_window(task: &ScheduleTask) -> (f64, f64, f64) {
@@ -1853,8 +2830,9 @@ mod tests {
     use aecr_pig::{ElementGuid, NodeKind, SharedCoordinates};
 
     use super::{
-        AutoAttachRule, DependencyKind, ElementTimelineState, ScheduleTask, TaskDependency,
-        TaskKind, TimeLinerError, TimeLinerSchedule,
+        AutoAttachRule, DependencyKind, DurationDistribution, ElementTimelineState,
+        MonteCarloConfig, ScheduleTask, TaskDependency, TaskKind, TaskProgressRecord,
+        TimeLinerError, TimeLinerSchedule,
     };
     use crate::coordination::{
         DisciplineTag, LinkedElement, LinkedModel, NarrowGeometry, OrientedBox,
@@ -2432,6 +3410,246 @@ B,Two,2,A,Construct,100,
         assert_eq!(ms_curve.len(), 1);
         assert!((ms_curve[0].cumulative_cost - 5_000.0).abs() <= 1e-6);
         assert!((ms_curve[0].period_cost - 5_000.0).abs() <= 1e-6);
+
+        Ok(())
+    }
+
+    #[test]
+    fn evm_algebraic_identities_and_input_validation() -> Result<(), TimeLinerError> {
+        let mut sched = TimeLinerSchedule::new("EVM Test");
+        sched.add_task(ScheduleTask {
+            id: "T1".to_owned(),
+            name: "Foundations".to_owned(),
+            duration_days: 10.0,
+            planned_cost: 100_000.0,
+            ..ScheduleTask::default()
+        })?;
+        sched.add_task(ScheduleTask {
+            id: "T2".to_owned(),
+            name: "Structure".to_owned(),
+            duration_days: 10.0,
+            dependencies: vec![TaskDependency {
+                predecessor_id: "T1".to_owned(),
+                kind: DependencyKind::FS,
+                lag_days: 0.0,
+            }],
+            planned_cost: 200_000.0,
+            ..ScheduleTask::default()
+        })?;
+        let _ = sched.apply_cpm()?;
+
+        // At status_day = 15.0: T1 is 100% planned (100k), T2 is 50% planned (100k) -> PV = 200k.
+        // Actual progress: T1 100% (100k EV, 110k AC), T2 25% (50k EV, 90k AC) -> EV = 150k, AC = 200k.
+        let snap = sched.compute_evm(
+            15.0,
+            &[
+                TaskProgressRecord {
+                    task_id: "T1".to_owned(),
+                    percent_complete: 100.0,
+                    actual_cost: 110_000.0,
+                },
+                TaskProgressRecord {
+                    task_id: "T2".to_owned(),
+                    percent_complete: 25.0,
+                    actual_cost: 90_000.0,
+                },
+            ],
+        )?;
+
+        assert!((snap.status_day - 15.0).abs() < 1e-9);
+        assert!((snap.bac - 300_000.0).abs() < 1e-6);
+        assert!((snap.pv - 200_000.0).abs() < 1e-6);
+        assert!((snap.ev - 150_000.0).abs() < 1e-6);
+        assert!((snap.ac - 200_000.0).abs() < 1e-6);
+
+        // Verify all algebraic EVM identities.
+        assert!((snap.sv - (snap.ev - snap.pv)).abs() < 1e-9);
+        assert!((snap.cv - (snap.ev - snap.ac)).abs() < 1e-9);
+        assert!((snap.spi - (snap.ev / snap.pv)).abs() < 1e-9);
+        assert!((snap.cpi - (snap.ev / snap.ac)).abs() < 1e-9);
+        assert!((snap.eac - (snap.bac / snap.cpi)).abs() < 1e-6);
+        assert!((snap.etc - (snap.eac - snap.ac)).abs() < 1e-6);
+        assert!((snap.vac - (snap.bac - snap.eac)).abs() < 1e-6);
+
+        // Reject invalid EVM inputs cleanly.
+        assert!(sched.compute_evm(f64::NAN, &[]).is_err());
+        assert!(
+            sched
+                .compute_evm(
+                    5.0,
+                    &[TaskProgressRecord {
+                        task_id: "T1".to_owned(),
+                        percent_complete: 105.0,
+                        actual_cost: 100.0,
+                    }]
+                )
+                .is_err()
+        );
+        assert!(
+            sched
+                .compute_evm(
+                    5.0,
+                    &[TaskProgressRecord {
+                        task_id: "T1".to_owned(),
+                        percent_complete: 50.0,
+                        actual_cost: -1.0,
+                    }]
+                )
+                .is_err()
+        );
+        assert!(
+            sched
+                .compute_evm(
+                    5.0,
+                    &[TaskProgressRecord {
+                        task_id: "UNKNOWN".to_owned(),
+                        percent_complete: 50.0,
+                        actual_cost: 10.0,
+                    }]
+                )
+                .is_err()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn monte_carlo_tornado_sensitivity_and_500_task_10k_trial_determinism()
+    -> Result<(), TimeLinerError> {
+        // 1. Small network verifying PERT + Triangular tornado sensitivity ranking.
+        let mut small = TimeLinerSchedule::new("Tornado Check");
+        small.add_task(ScheduleTask {
+            id: "CRIT_BIG".to_owned(),
+            name: "Dominant Critical Task".to_owned(),
+            duration_days: 20.0,
+            ..ScheduleTask::default()
+        })?;
+        small.add_task(ScheduleTask {
+            id: "CRIT_SMALL".to_owned(),
+            name: "Minor Critical Task".to_owned(),
+            duration_days: 5.0,
+            dependencies: vec![TaskDependency {
+                predecessor_id: "CRIT_BIG".to_owned(),
+                kind: DependencyKind::FS,
+                lag_days: 0.0,
+            }],
+            ..ScheduleTask::default()
+        })?;
+        small.add_task(ScheduleTask {
+            id: "SLACK_BRANCH".to_owned(),
+            name: "Parallel High-Float Task".to_owned(),
+            duration_days: 3.0,
+            ..ScheduleTask::default()
+        })?;
+
+        let mut dists = std::collections::BTreeMap::new();
+        dists.insert(
+            "CRIT_BIG".to_owned(),
+            DurationDistribution::Pert {
+                min_days: 10.0,
+                mode_days: 20.0,
+                max_days: 40.0,
+                lambda: 4.0,
+            },
+        );
+        dists.insert(
+            "CRIT_SMALL".to_owned(),
+            DurationDistribution::Triangular {
+                min_days: 4.5,
+                mode_days: 5.0,
+                max_days: 5.5,
+            },
+        );
+        dists.insert(
+            "SLACK_BRANCH".to_owned(),
+            DurationDistribution::Triangular {
+                min_days: 1.0,
+                mode_days: 3.0,
+                max_days: 5.0,
+            },
+        );
+
+        let small_cfg = MonteCarloConfig {
+            seed: 12345,
+            trials: 2_000,
+            task_distributions: dists,
+            default_relative_spread: 0.0,
+        };
+        let small_res = small.simulate_monte_carlo(&small_cfg)?;
+        assert!((small_res.deterministic_duration_days - 25.0).abs() < 1e-9);
+        assert!(small_res.min_duration_days <= small_res.p50_days);
+        assert!(small_res.p50_days <= small_res.p80_days);
+        assert!(small_res.p80_days <= small_res.p95_days);
+        assert!(small_res.p95_days <= small_res.max_duration_days);
+        let top = small_res
+            .tornado_sensitivity
+            .first()
+            .ok_or_else(|| test_err("expected non-empty tornado sensitivity"))?;
+        assert_eq!(top.task_id, "CRIT_BIG");
+        assert!(top.spearman_rank_corr > 0.95);
+        assert!(
+            small_res
+                .critical_frequency
+                .get("CRIT_BIG")
+                .copied()
+                .unwrap_or(0.0)
+                > 0.99
+        );
+        assert!(
+            small_res
+                .critical_frequency
+                .get("SLACK_BRANCH")
+                .copied()
+                .unwrap_or(1.0)
+                < 0.01
+        );
+
+        // 2. 500-task x 10,000-trial determinism and latency verification.
+        let mut big = TimeLinerSchedule::new("Tower 500");
+        for i in 0..500_usize {
+            let mut deps = Vec::new();
+            if i > 0 {
+                deps.push(TaskDependency {
+                    predecessor_id: format!("T{:03}", i - 1),
+                    kind: DependencyKind::FS,
+                    lag_days: 0.0,
+                });
+            }
+            if i >= 5 && i % 5 == 0 {
+                deps.push(TaskDependency {
+                    predecessor_id: format!("T{:03}", i - 5),
+                    kind: DependencyKind::SS,
+                    lag_days: 1.0,
+                });
+            }
+            big.add_task(ScheduleTask {
+                id: format!("T{i:03}"),
+                name: format!("Activity {i}"),
+                duration_days: 2.0 + ((i % 7) as f64),
+                dependencies: deps,
+                planned_cost: 1_000.0,
+                ..ScheduleTask::default()
+            })?;
+        }
+
+        let big_cfg = MonteCarloConfig {
+            seed: 2026_0500,
+            trials: 10_000,
+            task_distributions: std::collections::BTreeMap::new(),
+            default_relative_spread: 0.2,
+        };
+        let t0 = std::time::Instant::now();
+        let res_a = big.simulate_monte_carlo(&big_cfg)?;
+        let elapsed_ms = t0.elapsed().as_millis();
+        let res_b = big.simulate_monte_carlo(&big_cfg)?;
+
+        assert_eq!(res_a, res_b);
+        assert_eq!(res_a.trials, 10_000);
+        assert_eq!(res_a.tornado_sensitivity.len(), 500);
+        assert!(
+            elapsed_ms < 500,
+            "500-task x 10,000-trial simulation took {elapsed_ms} ms"
+        );
 
         Ok(())
     }
