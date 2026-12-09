@@ -3,15 +3,20 @@
 
 pub mod alignment;
 pub mod corridor;
+pub mod crs;
+pub mod csf;
+pub mod deviation;
 pub mod e57;
 pub mod earthworks;
 pub mod error;
 pub mod grading;
+pub mod icp;
 pub mod landxml;
 pub mod las;
 pub mod laz;
 pub mod octree;
 pub mod pipe_network;
+pub mod ransac;
 pub mod sewerage;
 pub mod shortcut;
 pub mod stormwater;
@@ -28,6 +33,19 @@ pub use corridor::{
     Assembly, CorridorEngine, CorridorResult, CorridorSection, CorridorSpec, Subassembly,
     SuperelevationSchedule, SuperelevationStation,
 };
+pub use crs::{
+    CrsAlignment, CrsDefinition, GEOKEY_GEOGRAPHIC_TYPE, GEOKEY_PROJECTED_CS_TYPE,
+    GEOTIFF_KEY_DIRECTORY_RECORD_ID, HelmertTransform, UTM_FALSE_EASTING_M, UTM_SCALE_FACTOR,
+    UTM_SOUTH_FALSE_NORTHING_M, WGS84_A_M, WGS84_F, WGS84_INV_F, extract_epsg_from_las_vlrs,
+};
+pub use csf::{
+    CSF_OFF_GROUND_CLASS, CsfConfig, CsfResult, build_ground_tin_from_csf, classify_ground_csf,
+};
+pub use deviation::{
+    DeviationBand, DeviationConfig, DeviationReport, DeviationSample, DeviationSummary,
+    DeviationTolerance, ElementProgressBox, ElementProgressReport, ModelTriangle, ProgressStatus,
+    compare_scans_for_4d_progress, compute_cloud_to_model_deviation,
+};
 pub use e57::{
     E57_DEFAULT_PAGE_SIZE, E57_FILE_SIGNATURE, E57_HEADER_SIZE, E57Data3DMetadata, E57FieldKind,
     E57Header, E57Metadata, E57PointField, E57StreamReader, compute_e57_crc32c,
@@ -38,6 +56,10 @@ pub use earthworks::{EarthworkSummary, compute_cut_fill_tin, earthwork_to_cost_i
 pub use error::CivilError;
 pub use grading::{
     FeatureLine3D, GradingEngine, GradingResult, GradingSide, GradingSpec, GradingTarget,
+};
+pub use icp::{
+    IcpConfig, IcpReport, RigidTransform3D, register_icp_point_to_plane,
+    register_icp_point_to_plane_xyz,
 };
 pub use landxml::{
     DisconnectedSegmentDiagnostic, LandXmlAlignment, LandXmlDocument, LandXmlSurface,
@@ -57,6 +79,10 @@ pub use octree::{
 pub use pipe_network::{
     GravityPipe, Manhole, PipeCheckRule, PipeHydraulicResult, PipeNetwork, PipeNetworkReport,
     PipeViolation, PipeViolationKind,
+};
+pub use ransac::{
+    ExtractedCylinder, ExtractedPlane, RansacConfig, ScanToBimExtraction,
+    extract_primitives_from_tiles,
 };
 pub use sewerage::{
     ManholeInflow, ManholeScheduleRow, PeakFlowFormula, PumpingStationReport, PumpingStationSpec,

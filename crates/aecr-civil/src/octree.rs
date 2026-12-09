@@ -241,6 +241,44 @@ impl OutOfCoreOctreeBuilder {
 
     /// Runs Pass 1 bucket partitioning and Pass 2 Morton sort + tile emission, then removes all scratch files.
     pub fn finish(mut self) -> Result<Vec<OctreeTile>, CivilError> {
+        if !self.partition_spool_to_buckets()? {
+            self.guard.cleanup()?;
+            return Ok(Vec::new());
+        }
+
+        let mut tiles = Vec::new();
+        process_buckets_with(&self.guard.run_dir, &self.config, &mut |tile| {
+            tiles.push(tile);
+            Ok(())
+        })?;
+        self.guard.cleanup()?;
+        Ok(tiles)
+    }
+
+    /// Runs Pass 1 bucket partitioning and Pass 2 Morton sort, streaming each emitted [`OctreeTile`]
+    /// directly to [`DiskTileSource`] (`.aeot` v1) and registering its [`OctreeLodEntry`] in
+    /// [`OctreeLodIndex`] without retaining all tile payloads simultaneously in RAM.
+    pub fn finish_to_disk(
+        mut self,
+        dir: &Path,
+    ) -> Result<(OctreeLodIndex, DiskTileSource), CivilError> {
+        let source = DiskTileSource::new(dir)?;
+        let mut index = OctreeLodIndex::new(256);
+        if !self.partition_spool_to_buckets()? {
+            self.guard.cleanup()?;
+            return Ok((index, source));
+        }
+
+        process_buckets_with(&self.guard.run_dir, &self.config, &mut |tile| {
+            source.write_tile(&tile)?;
+            index.insert_tile(&tile);
+            Ok(())
+        })?;
+        self.guard.cleanup()?;
+        Ok((index, source))
+    }
+
+    fn partition_spool_to_buckets(&mut self) -> Result<bool, CivilError> {
         if let Some(mut writer) = self.spool_writer.take() {
             writer.flush().map_err(|err| {
                 CivilError::InvalidTerrain(format!("failed flushing octree spool file: {err}"))
@@ -248,8 +286,7 @@ impl OutOfCoreOctreeBuilder {
         }
 
         if self.point_count == 0 {
-            self.guard.cleanup()?;
-            return Ok(Vec::new());
+            return Ok(false);
         }
 
         let spans = compute_spans(self.aabb_min_m, self.aabb_max_m);
@@ -295,10 +332,7 @@ impl OutOfCoreOctreeBuilder {
                 self.spool_path.display()
             ))
         })?;
-
-        let tiles = process_buckets(&self.guard.run_dir, &self.config)?;
-        self.guard.cleanup()?;
-        Ok(tiles)
+        Ok(true)
     }
 
     /// Executes a true 2-pass build directly from a replayable chunk stream factory.
@@ -787,7 +821,7 @@ pub fn read_tile_bin<R: Read>(reader: &mut R) -> Result<OctreeTile, CivilError> 
 }
 
 /// Abstract backing store for loading [`OctreeTile`] payloads on demand by `tile_id`.
-pub trait OctreeTileSource {
+pub trait OctreeTileSource: Send + Sync {
     /// Loads and returns the [`OctreeTile`] identified by `tile_id`.
     fn load_tile(&self, tile_id: u64) -> Result<OctreeTile, CivilError>;
 }
@@ -1291,6 +1325,21 @@ fn process_buckets(
     config: &OctreeBuildConfig,
 ) -> Result<Vec<OctreeTile>, CivilError> {
     let mut tiles = Vec::new();
+    process_buckets_with(run_dir, config, &mut |tile| {
+        tiles.push(tile);
+        Ok(())
+    })?;
+    Ok(tiles)
+}
+
+fn process_buckets_with<F>(
+    run_dir: &Path,
+    config: &OctreeBuildConfig,
+    on_tile: &mut F,
+) -> Result<(), CivilError>
+where
+    F: FnMut(OctreeTile) -> Result<(), CivilError>,
+{
     let mut next_tile_id = 0u64;
 
     for bucket_idx in 0..config.bucket_count {
@@ -1303,10 +1352,10 @@ fn process_buckets(
             continue;
         }
         entries.sort_unstable_by_key(|e| e.morton);
-        split_bucket_into_tiles(&entries, 0, 0, config, &mut next_tile_id, &mut tiles);
+        split_bucket_into_tiles_with(&entries, 0, 0, config, &mut next_tile_id, on_tile)?;
     }
 
-    Ok(tiles)
+    Ok(())
 }
 
 fn read_and_delete_bucket(path: &Path) -> Result<Vec<MortonEntry>, CivilError> {
@@ -1363,16 +1412,19 @@ fn read_and_delete_bucket(path: &Path) -> Result<Vec<MortonEntry>, CivilError> {
     Ok(entries)
 }
 
-fn split_bucket_into_tiles(
+fn split_bucket_into_tiles_with<F>(
     entries: &[MortonEntry],
     depth: u8,
     prefix: u64,
     config: &OctreeBuildConfig,
     next_tile_id: &mut u64,
-    out: &mut Vec<OctreeTile>,
-) {
+    on_tile: &mut F,
+) -> Result<(), CivilError>
+where
+    F: FnMut(OctreeTile) -> Result<(), CivilError>,
+{
     if entries.is_empty() {
-        return;
+        return Ok(());
     }
     if entries.len() <= config.max_points_per_tile
         || depth >= config.max_depth
@@ -1381,9 +1433,9 @@ fn split_bucket_into_tiles(
         for chunk in entries.chunks(config.max_points_per_tile) {
             let tile_id = *next_tile_id;
             *next_tile_id += 1;
-            out.push(build_tile(tile_id, prefix, depth, chunk));
+            on_tile(build_tile(tile_id, prefix, depth, chunk))?;
         }
-        return;
+        return Ok(());
     }
 
     let shift = 63 - 3 * usize::from(depth + 1);
@@ -1395,16 +1447,17 @@ fn split_bucket_into_tiles(
             end += 1;
         }
         let child_prefix = (prefix << 3) | u64::from(octant);
-        split_bucket_into_tiles(
+        split_bucket_into_tiles_with(
             &entries[start..end],
             depth + 1,
             child_prefix,
             config,
             next_tile_id,
-            out,
-        );
+            on_tile,
+        )?;
         start = end;
     }
+    Ok(())
 }
 
 fn build_tile(tile_id: u64, morton_prefix: u64, depth: u8, entries: &[MortonEntry]) -> OctreeTile {
@@ -2005,6 +2058,61 @@ mod tests {
         cache.clear();
         assert_eq!(cache.stats().resident_bytes, 0);
         assert_eq!(cache.stats().resident_tiles, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn finish_to_disk_streams_tiles_to_aeot_and_builds_lod_index() -> Result<(), CivilError> {
+        let scratch_dir = temp_scratch_dir("finish_disk_scratch");
+        let tile_dir = temp_scratch_dir("finish_disk_tiles");
+        let config = OctreeBuildConfig {
+            max_points_per_tile: 24,
+            max_depth: 8,
+            bucket_count: 4,
+            scratch_dir: scratch_dir.clone(),
+        };
+
+        let mut samples = Vec::with_capacity(96);
+        for i in 0..96usize {
+            samples.push(PointSample {
+                xyz_m: [
+                    500_000.0 + (i % 12) as f64 * 2.0,
+                    5_000_000.0 + (i / 12) as f64 * 2.0,
+                    15.0 + (i as f64) * 0.05,
+                ],
+                intensity: 100 + i as u16,
+                classification: 2,
+                rgb: [50, 100, 150],
+            });
+        }
+
+        let mut builder = OutOfCoreOctreeBuilder::new(config)?;
+        builder.push_chunk(&samples)?;
+        let (index, disk) = builder.finish_to_disk(&tile_dir)?;
+
+        let leftovers = fs::read_dir(&scratch_dir)
+            .map_err(|err| CivilError::InvalidTerrain(format!("read_dir failed: {err}")))?
+            .count();
+        assert_eq!(leftovers, 0);
+        let _ = fs::remove_dir_all(&scratch_dir);
+
+        assert!(index.len() >= 4);
+        let mut total_points = 0usize;
+        for entry in index.entries() {
+            let loaded = disk.load_tile(entry.tile_id)?;
+            assert_eq!(loaded.len(), entry.point_count);
+            assert_eq!(loaded.aabb_min_m, entry.aabb_min_m);
+            assert_eq!(loaded.aabb_max_m, entry.aabb_max_m);
+            total_points += loaded.len();
+        }
+        assert_eq!(total_points, samples.len());
+
+        // Verify OctreeTileSource is Send + Sync.
+        fn assert_send_sync<T: OctreeTileSource>() {}
+        assert_send_sync::<DiskTileSource>();
+        assert_send_sync::<MemoryTileSource>();
+
+        let _ = fs::remove_dir_all(&tile_dir);
         Ok(())
     }
 }
