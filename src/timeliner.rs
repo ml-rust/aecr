@@ -3646,9 +3646,10 @@ B,Two,2,A,Construct,100,
         assert_eq!(res_a, res_b);
         assert_eq!(res_a.trials, 10_000);
         assert_eq!(res_a.tornado_sensitivity.len(), 500);
+        let budget_ms: u128 = if cfg!(debug_assertions) { 5_000 } else { 500 };
         assert!(
-            elapsed_ms < 500,
-            "500-task x 10,000-trial simulation took {elapsed_ms} ms"
+            elapsed_ms < budget_ms,
+            "500-task x 10,000-trial simulation took {elapsed_ms} ms (budget {budget_ms} ms)"
         );
 
         Ok(())
