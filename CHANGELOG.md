@@ -7,6 +7,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-09
+
+### Added
+
+- `aecr-civil`: add streaming `OutOfCoreOctreeBuilder::finish_to_disk` (`Send + Sync` `OctreeTileSource`), Karney/Krüger Transverse Mercator + Helmert + LAS GeoTIFF VLR `crs` manager, point-to-plane `icp` registration, Cloth Simulation Filter `csf` ground-to-TIN classification, Cloud-to-Model signed `deviation` + 4D progress comparison, and tile-local normal-guided `ransac` Scan-to-BIM extraction with cross-tile merging.
+- `aecr-view`: add exact `f64` branch-and-bound `ClosestSurfaceHit` and `closest_point` queries on `SceneBvh` and `TwoLevelBvh` (`picking`).
+- `aecr-pig`: add `SnapKind::PointCloud` and `SnapMask::point_cloud` (`snap`).
+- `aecr`: wire `SharedCoordinates` (`crs_epsg`, `survey_point_m`, `true_north_rad`) into `IFCPROJECTEDCRS`/`IFCMAPCONVERSION` export and import (`ifc`), add `scan_to_bim::extraction_to_proposal_batch`, and publish `10M`/`100M`-point octree and `1,800 MiB` streamed IFC4.3 verification benchmarks (`docs/verification/scale-benchmarks.md`, `tests/scale_benchmarks.rs`).
+
 ## [0.23.0] - 2026-12-09
 
 ### Added
