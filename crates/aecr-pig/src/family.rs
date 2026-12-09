@@ -1,6 +1,7 @@
 //! Typed parametric family catalog, type-driven propagation, reusable element groups, and multi-storey copy.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +12,10 @@ use crate::error::PigError;
 use crate::graph::{NodeKind, NodePayload, PigNode};
 use crate::ids::{ActorId, ContentHash, ElementGuid, NodeId, RevisionId};
 use crate::physics::schema::{MepPortDirection, MepPortSpec, MepSystemKind};
+use crate::sketch_family::{ConstraintSketch2D, SketchFormOp};
+
+/// Current supported schema version for `.aecrf` parametric family packages.
+pub const CURRENT_AECRF_SCHEMA_VERSION: u32 = 1;
 
 /// BIM discipline category for a parametric [`FamilyDefinition`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -418,6 +423,9 @@ pub struct FamilyInstance {
     pub phase: Option<NodePhase>,
     /// Per-instance parameter overrides taking precedence over type values.
     pub instance_overrides: BTreeMap<String, FamilyParamValue>,
+    /// Ordered 3D adaptive placement control points `[x, y, z]` in world meters.
+    #[serde(default)]
+    pub adaptive_points: Vec<[f64; 3]>,
 }
 
 /// Input specification for placing a new [`FamilyInstance`] via [`FamilyCatalog::place_instance`].
@@ -446,6 +454,84 @@ pub struct PlaceInstanceSpec {
     pub phase: Option<NodePhase>,
     /// Optional per-instance parameter overrides.
     pub instance_overrides: BTreeMap<String, FamilyParamValue>,
+    /// Ordered 3D adaptive placement control points `[x, y, z]` in world meters.
+    #[serde(default)]
+    pub adaptive_points: Vec<[f64; 3]>,
+}
+
+/// Portable `.aecrf` parametric family package bundling schema, optional 2D constraint sketch,
+/// optional 3D solid form generator, and adaptive placement point labels.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AecrfPackage {
+    /// Package envelope schema version (currently [`CURRENT_AECRF_SCHEMA_VERSION`]).
+    pub schema_version: u32,
+    /// Typed parametric family definition, formulas, and named types.
+    pub definition: FamilyDefinition,
+    /// Optional parametric 2D constraint sketch driving the family profile.
+    #[serde(default)]
+    pub sketch: Option<ConstraintSketch2D>,
+    /// Optional 3D solid form generator applied to the solved sketch profile.
+    #[serde(default)]
+    pub form_op: Option<SketchFormOp>,
+    /// Ordered semantic labels for adaptive 3D placement control points.
+    #[serde(default)]
+    pub adaptive_point_labels: Vec<String>,
+}
+
+impl AecrfPackage {
+    /// Checks schema version, family definition validity, and adaptive point labels.
+    pub fn validate(&self) -> Result<(), PigError> {
+        if self.schema_version == 0 || self.schema_version > CURRENT_AECRF_SCHEMA_VERSION {
+            return Err(PigError::InvalidParameter(format!(
+                "unsupported .aecrf schema_version {} (supported: 1..={CURRENT_AECRF_SCHEMA_VERSION})",
+                self.schema_version
+            )));
+        }
+        self.definition.validate()?;
+        for (idx, label) in self.adaptive_point_labels.iter().enumerate() {
+            if label.trim().is_empty() {
+                return Err(PigError::InvalidParameter(format!(
+                    "AecrfPackage adaptive_point_labels[{idx}] must not be empty"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Serializes this validated family package into UTF-8 `.aecrf` bytes.
+    pub fn to_aecrf_bytes(&self) -> Result<Vec<u8>, PigError> {
+        self.validate()?;
+        Ok(serde_json::to_vec_pretty(self)?)
+    }
+
+    /// Parses and validates an [`AecrfPackage`] from `.aecrf` bytes.
+    pub fn from_aecrf_bytes(bytes: &[u8]) -> Result<Self, PigError> {
+        let pkg: Self = serde_json::from_slice(bytes)?;
+        pkg.validate()?;
+        Ok(pkg)
+    }
+
+    /// Writes this validated family package to `path` on disk.
+    pub fn save_aecrf(&self, path: &Path) -> Result<(), PigError> {
+        let bytes = self.to_aecrf_bytes()?;
+        std::fs::write(path, bytes).map_err(|err| {
+            PigError::InvalidParameter(format!(
+                "failed to write .aecrf package '{}': {err}",
+                path.display()
+            ))
+        })
+    }
+
+    /// Reads, parses, and validates an [`AecrfPackage`] from `path` on disk.
+    pub fn load_aecrf(path: &Path) -> Result<Self, PigError> {
+        let bytes = std::fs::read(path).map_err(|err| {
+            PigError::InvalidParameter(format!(
+                "failed to read .aecrf package '{}': {err}",
+                path.display()
+            ))
+        })?;
+        Self::from_aecrf_bytes(&bytes)
+    }
 }
 
 /// Summary report returned by [`FamilyCatalog::purge_unused_types`].
@@ -1094,6 +1180,9 @@ impl FamilyCatalog {
     ) -> Result<(CommandRecord, FamilyInstance), PigError> {
         check_finite_vec3(instance_spec.origin, "PlaceInstanceSpec.origin")?;
         check_finite(instance_spec.rotation_rad, "PlaceInstanceSpec.rotation_rad")?;
+        for &pt in &instance_spec.adaptive_points {
+            check_finite_vec3(pt, "PlaceInstanceSpec.adaptive_points")?;
+        }
 
         let Some(family) = self.families.get(&instance_spec.family_id) else {
             return Err(PigError::InvalidParameter(format!(
@@ -1151,6 +1240,7 @@ impl FamilyCatalog {
             flipped: instance_spec.flipped,
             phase: instance_spec.phase,
             instance_overrides: instance_spec.instance_overrides,
+            adaptive_points: instance_spec.adaptive_points,
         };
 
         let effective =
@@ -1642,6 +1732,11 @@ impl FamilyCatalog {
                 let mut cloned_inst = src_inst.clone();
                 cloned_inst.node_id = new_id;
                 cloned_inst.origin = add_vec3(src_inst.origin, delta);
+                cloned_inst.adaptive_points = src_inst
+                    .adaptive_points
+                    .iter()
+                    .map(|pt| add_vec3(*pt, delta))
+                    .collect();
                 cloned_inst.host_node_id = src_inst
                     .host_node_id
                     .map(|hid| remap.get(&hid).copied().unwrap_or(hid));
@@ -1745,6 +1840,11 @@ impl FamilyCatalog {
                 cloned_inst.node_id = new_id;
                 cloned_inst.level_id = Some(to_level_id);
                 cloned_inst.origin = add_vec3(src_inst.origin, delta);
+                cloned_inst.adaptive_points = src_inst
+                    .adaptive_points
+                    .iter()
+                    .map(|pt| add_vec3(*pt, delta))
+                    .collect();
                 cloned_inst.host_node_id = src_inst
                     .host_node_id
                     .map(|hid| remap.get(&hid).copied().unwrap_or(hid));
@@ -3538,6 +3638,7 @@ mod tests {
                 flipped: false,
                 phase: None,
                 instance_overrides: BTreeMap::new(),
+                adaptive_points: Vec::new(),
             },
             actor,
             100,
@@ -3575,6 +3676,7 @@ mod tests {
                     "length_m".to_owned(),
                     FamilyParamValue::LengthM(8.0),
                 )]),
+                adaptive_points: Vec::new(),
             },
             actor.clone(),
             30,
@@ -3596,6 +3698,7 @@ mod tests {
                     "length_m".to_owned(),
                     FamilyParamValue::LengthM(6.0),
                 )]),
+                adaptive_points: Vec::new(),
             },
             actor.clone(),
             40,
@@ -3619,6 +3722,7 @@ mod tests {
                     "mark".to_owned(),
                     FamilyParamValue::Text("D-101".to_owned()),
                 )]),
+                adaptive_points: Vec::new(),
             },
             actor.clone(),
             50,
@@ -3640,6 +3744,7 @@ mod tests {
                     "mark".to_owned(),
                     FamilyParamValue::Text("D-201".to_owned()),
                 )]),
+                adaptive_points: Vec::new(),
             },
             actor.clone(),
             60,
@@ -3658,6 +3763,7 @@ mod tests {
                 flipped: false,
                 phase: None,
                 instance_overrides: BTreeMap::new(),
+                adaptive_points: Vec::new(),
             },
             actor.clone(),
             70,
@@ -3678,6 +3784,7 @@ mod tests {
                 flipped: false,
                 phase: None,
                 instance_overrides: BTreeMap::new(),
+                adaptive_points: Vec::new(),
             },
             actor.clone(),
             80,
@@ -3696,6 +3803,7 @@ mod tests {
                 flipped: false,
                 phase: None,
                 instance_overrides: BTreeMap::new(),
+                adaptive_points: Vec::new(),
             },
             actor.clone(),
             90,
@@ -3797,6 +3905,7 @@ mod tests {
                 flipped: false,
                 phase: None,
                 instance_overrides: BTreeMap::new(),
+                adaptive_points: Vec::new(),
             },
             actor.clone(),
             30,
@@ -3815,6 +3924,7 @@ mod tests {
                 flipped: false,
                 phase: None,
                 instance_overrides: BTreeMap::new(),
+                adaptive_points: Vec::new(),
             },
             actor.clone(),
             40,
@@ -3833,6 +3943,7 @@ mod tests {
                 flipped: false,
                 phase: None,
                 instance_overrides: BTreeMap::new(),
+                adaptive_points: Vec::new(),
             },
             actor.clone(),
             50,
@@ -3984,6 +4095,7 @@ mod tests {
                 flipped: false,
                 phase: None,
                 instance_overrides: BTreeMap::new(),
+                adaptive_points: Vec::new(),
             },
             actor.clone(),
             2,
@@ -4016,6 +4128,7 @@ mod tests {
                     flipped: false,
                     phase: None,
                     instance_overrides: BTreeMap::new(),
+                    adaptive_points: Vec::new(),
                 },
                 actor.clone(),
                 10 + (idx as u64),
@@ -4435,6 +4548,121 @@ mod tests {
         assert!(custom_kept.types.contains_key("protected-unused"));
         assert!(!custom_kept.types.contains_key("dead-type"));
         assert!(catalog.family("custom-orphan-sign").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn roundtrips_parametric_revolve_family_with_formulas_and_adaptive_points_through_aecrf()
+    -> Result<(), PigError> {
+        use std::f64::consts::TAU;
+
+        use super::{AecrfPackage, CURRENT_AECRF_SCHEMA_VERSION};
+        use crate::sketch_family::{ConstraintSketch2D, SketchConstraint, SketchFormOp};
+
+        let mut sketch = ConstraintSketch2D::new("Fluted Pedestal", 2.0);
+        let p0 = sketch.add_fixed_point(0.25, 0.0);
+        let p1 = sketch.add_fixed_point(0.45, 0.0);
+        let _p2 = sketch.add_fixed_point(0.40, 2.0);
+        let _p3 = sketch.add_fixed_point(0.25, 2.0);
+        sketch.add_constraint(SketchConstraint::Distance {
+            p0,
+            p1,
+            distance_m: 0.20,
+        });
+
+        let definition = FamilyDefinition {
+            family_id: "custom-revolved-pedestal".to_owned(),
+            name: "Revolved Parametric Pedestal".to_owned(),
+            category: FamilyCategory::Column,
+            hosted: false,
+            parameter_specs: vec![
+                FamilyParamSpec {
+                    name: "diameter_m".to_owned(),
+                    kind: FamilyParamKind::LengthM,
+                    is_type_parameter: true,
+                    default_value: FamilyParamValue::LengthM(0.90),
+                    formula: None,
+                },
+                FamilyParamSpec {
+                    name: "height_m".to_owned(),
+                    kind: FamilyParamKind::LengthM,
+                    is_type_parameter: false,
+                    default_value: FamilyParamValue::LengthM(2.0),
+                    formula: Some("diameter_m * 2.5".to_owned()),
+                },
+            ],
+            types: BTreeMap::from([(
+                "std-900".to_owned(),
+                FamilyType {
+                    type_id: "std-900".to_owned(),
+                    name: "900mm Pedestal".to_owned(),
+                    parameters: BTreeMap::from([(
+                        "diameter_m".to_owned(),
+                        FamilyParamValue::LengthM(0.90),
+                    )]),
+                },
+            )]),
+        };
+
+        let form_op = SketchFormOp::Revolve {
+            axis_origin: [0.0, 0.0, 0.0],
+            axis_dir: [0.0, 0.0, 1.0],
+            angle_rad: TAU,
+        };
+
+        let pkg = AecrfPackage {
+            schema_version: CURRENT_AECRF_SCHEMA_VERSION,
+            definition,
+            sketch: Some(sketch),
+            form_op: Some(form_op),
+            adaptive_point_labels: vec![
+                "Base_Anchor".to_owned(),
+                "Top_Cap_Anchor".to_owned(),
+                "Reference_Direction".to_owned(),
+            ],
+        };
+
+        // Round-trip through in-memory bytes.
+        let bytes = pkg.to_aecrf_bytes()?;
+        let decoded_mem = AecrfPackage::from_aecrf_bytes(&bytes)?;
+        assert_eq!(decoded_mem, pkg);
+
+        // Round-trip through disk.
+        let tmp_path = std::env::temp_dir().join("aecr_pig_revolve_family_roundtrip_test.aecrf");
+        pkg.save_aecrf(&tmp_path)?;
+        let decoded_disk = AecrfPackage::load_aecrf(&tmp_path)?;
+        let _ = std::fs::remove_file(&tmp_path);
+        assert_eq!(decoded_disk, pkg);
+
+        // Verify adaptive points survive placement and solved revolve form builds valid manifold B-Rep.
+        let mut catalog = FamilyCatalog::new();
+        catalog.register_family(decoded_disk.definition.clone())?;
+        let mut bus = CommandBus::new();
+        let adaptive_pts = vec![[1.0, 2.0, 0.0], [1.0, 2.0, 2.25], [2.0, 2.0, 0.0]];
+        let (_, inst) = catalog.place_instance(
+            &mut bus,
+            PlaceInstanceSpec {
+                family_id: "custom-revolved-pedestal".to_owned(),
+                type_id: "std-900".to_owned(),
+                origin: [1.0, 2.0, 0.0],
+                adaptive_points: adaptive_pts.clone(),
+                ..PlaceInstanceSpec::default()
+            },
+            ActorId::new("family-author"),
+            1,
+        )?;
+        assert_eq!(inst.adaptive_points, adaptive_pts);
+
+        if let (Some(sk), Some(op)) = (&decoded_disk.sketch, &decoded_disk.form_op) {
+            let solved = sk.solve()?;
+            let built = solved.build_form_brep(op)?;
+            assert!(built.is_euler_manifold);
+            assert!(built.volume_m3 > 0.0);
+        } else {
+            return Err(PigError::InvalidParameter(
+                "decoded .aecrf package missing sketch or form_op".to_owned(),
+            ));
+        }
         Ok(())
     }
 }

@@ -44,9 +44,10 @@ pub use error::PigError;
 #[cfg(feature = "store")]
 pub use error::PigStoreError;
 pub use family::{
-    ElementGroup, FamilyCatalog, FamilyCategory, FamilyDefinition, FamilyInstance, FamilyParamKind,
-    FamilyParamSpec, FamilyParamValue, FamilyType, GroupInstance, PlaceInstanceSpec, PurgeReport,
-    TypePropagationReport, starter_family_ids,
+    AecrfPackage, CURRENT_AECRF_SCHEMA_VERSION, ElementGroup, FamilyCatalog, FamilyCategory,
+    FamilyDefinition, FamilyInstance, FamilyParamKind, FamilyParamSpec, FamilyParamValue,
+    FamilyType, GroupInstance, PlaceInstanceSpec, PurgeReport, TypePropagationReport,
+    starter_family_ids,
 };
 pub use formula::{detect_formula_cycles, evaluate_param_formula, evaluate_param_formula_set};
 pub use graph::{
@@ -71,7 +72,10 @@ pub use physics::{
     parse_physics_spec, register_and_run_tier2, register_and_run_tier2_cpu, verify_mep_duct_tree,
     verify_snapshot_tier2, verify_snapshot_tier2_cpu, verify_structural,
 };
-pub use sketch_family::{ConstraintSketch2D, SketchConstraint, SketchPoint2D, SolvedFamilyProfile};
+pub use sketch_family::{
+    BuiltFamilyForm, ConstraintSketch2D, SketchConstraint, SketchDofReport, SketchFormOp,
+    SketchPoint2D, SolvedFamilyProfile,
+};
 pub use snap::{
     MeasureResult, SnapCandidate, SnapEngine, SnapKind, SnapMask, SnapQuery, measure_angle_deg,
     measure_between,
