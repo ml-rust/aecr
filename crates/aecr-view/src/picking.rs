@@ -158,6 +158,92 @@ impl Blas {
         );
         best
     }
+
+    fn closest_point_world(
+        &self,
+        point: [f64; 3],
+        model_to_world: Mat4,
+        node_id: NodeId,
+        best_dist_sq: &mut f64,
+        best_hit: &mut Option<ClosestSurfaceHit>,
+    ) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let root_aabb = transform_aabb_f64(model_to_world, self.nodes[0].aabb);
+        let root_dist_sq = aabb_distance_sq(&root_aabb, point);
+        let root_ok = if best_hit.is_some() {
+            root_dist_sq < *best_dist_sq
+        } else {
+            root_dist_sq <= *best_dist_sq
+        };
+        if !root_ok {
+            return;
+        }
+
+        let mut stack = TraversalStack::new((0usize, root_dist_sq));
+        while let Some((b_idx, b_dist_sq)) = stack.pop() {
+            if best_hit.is_some() {
+                if b_dist_sq >= *best_dist_sq {
+                    continue;
+                }
+            } else if b_dist_sq > *best_dist_sq {
+                continue;
+            }
+
+            let b_node = self.nodes[b_idx];
+            if b_node.count > 0 {
+                let start = b_node.right_or_first as usize;
+                let end = start + b_node.count as usize;
+                for tri in &self.triangles[start..end] {
+                    let w0 = transform_point3_f64(model_to_world, tri.v0);
+                    let w1 = transform_point3_f64(model_to_world, tri.v1);
+                    let w2 = transform_point3_f64(model_to_world, tri.v2);
+                    evaluate_triangle_closest(
+                        point,
+                        w0,
+                        w1,
+                        w2,
+                        node_id,
+                        tri.triangle_index,
+                        best_dist_sq,
+                        best_hit,
+                    );
+                }
+            } else {
+                let left = b_idx + 1;
+                let right = b_node.right_or_first as usize;
+                let left_aabb = transform_aabb_f64(model_to_world, self.nodes[left].aabb);
+                let right_aabb = transform_aabb_f64(model_to_world, self.nodes[right].aabb);
+                let dl = aabb_distance_sq(&left_aabb, point);
+                let dr = aabb_distance_sq(&right_aabb, point);
+                let keep_l = if best_hit.is_some() {
+                    dl < *best_dist_sq
+                } else {
+                    dl <= *best_dist_sq
+                };
+                let keep_r = if best_hit.is_some() {
+                    dr < *best_dist_sq
+                } else {
+                    dr <= *best_dist_sq
+                };
+                match (keep_l, keep_r) {
+                    (true, true) => {
+                        if dl <= dr {
+                            stack.push((right, dr));
+                            stack.push((left, dl));
+                        } else {
+                            stack.push((left, dl));
+                            stack.push((right, dr));
+                        }
+                    }
+                    (true, false) => stack.push((left, dl)),
+                    (false, true) => stack.push((right, dr)),
+                    (false, false) => {}
+                }
+            }
+        }
+    }
 }
 
 /// World-space instance entry referencing a shared [`Blas`] in [`TwoLevelBvh::blas_pool`].
@@ -504,6 +590,87 @@ impl TwoLevelBvh {
 
         visible
     }
+
+    /// Finds the closest visible surface point within `max_dist` meters of `point` using
+    /// branch-and-bound traversal over [`Self::tlas`] and world-transformed [`Blas`] triangles.
+    pub fn closest_point(
+        &self,
+        point: [f64; 3],
+        max_dist: f64,
+        visibility: Option<&VisibilityMode>,
+    ) -> Option<ClosestSurfaceHit> {
+        if self.tlas.nodes.is_empty() || !is_finite3(point) || max_dist.is_nan() || max_dist < 0.0 {
+            return None;
+        }
+        if let Some(VisibilityMode::AllowList(allowed)) = visibility
+            && allowed.is_empty()
+        {
+            return None;
+        }
+
+        let max_dist_sq = if max_dist.is_infinite() {
+            f64::INFINITY
+        } else {
+            max_dist * max_dist
+        };
+        let mut best_hit: Option<ClosestSurfaceHit> = None;
+
+        traverse_closest_bvh(
+            &self.tlas.nodes,
+            point,
+            max_dist_sq,
+            |start, end, best_dist_sq, found| {
+                for leaf in &self.tlas.leaves[start..end] {
+                    if let Some(vis) = visibility
+                        && !vis.is_visible(leaf.node_id)
+                    {
+                        continue;
+                    }
+                    let leaf_dist_sq = aabb_distance_sq(&leaf.aabb, point);
+                    if *found {
+                        if leaf_dist_sq >= *best_dist_sq {
+                            continue;
+                        }
+                    } else if leaf_dist_sq > *best_dist_sq {
+                        continue;
+                    }
+                    let Some(inst) = self.tlas.instances.get(leaf.orig_idx as usize) else {
+                        continue;
+                    };
+                    let Some(blas) = self.blas_pool.get(inst.blas_idx as usize) else {
+                        continue;
+                    };
+                    blas.closest_point_world(
+                        point,
+                        inst.model_to_world,
+                        inst.node_id,
+                        best_dist_sq,
+                        &mut best_hit,
+                    );
+                    *found = best_hit.is_some();
+                }
+            },
+        );
+
+        best_hit
+    }
+}
+
+/// World-space closest-point surface query result.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClosestSurfaceHit {
+    /// Identifier of the owning PIG node or IFC element.
+    pub node_id: NodeId,
+    /// Zero-based triangle index in the scene mesh or prototype.
+    pub triangle_index: u32,
+    /// Exact closest point `[x, y, z]` on the triangle in world meters.
+    pub closest_point: [f64; 3],
+    /// Signed distance in meters (`+` on the outward normal side, `-` on the inward side).
+    pub signed_distance_m: f64,
+    /// Non-negative Euclidean distance from the query point to `closest_point` in meters.
+    pub unsigned_distance_m: f64,
+    /// Unit outward triangle normal `[nx, ny, nz]` in world space (`[0.0, 0.0, 0.0]` if degenerate).
+    pub normal: [f64; 3],
 }
 
 /// World-space ray picking intersection result.
@@ -828,6 +995,59 @@ impl SceneBvh {
         let ray = camera.screen_to_world_ray(screen_x, screen_y, viewport_w, viewport_h)?;
         Ok(self.pick_filtered(&ray, section, visibility))
     }
+
+    /// Finds the closest visible surface point within `max_dist` meters of `point` using
+    /// branch-and-bound BVH traversal (nearer child first, pruning subtrees at or beyond best).
+    pub fn closest_point(
+        &self,
+        point: [f64; 3],
+        max_dist: f64,
+        visibility: Option<&VisibilityMode>,
+    ) -> Option<ClosestSurfaceHit> {
+        if self.nodes.is_empty() || !is_finite3(point) || max_dist.is_nan() || max_dist < 0.0 {
+            return None;
+        }
+        if let Some(VisibilityMode::AllowList(allowed)) = visibility
+            && allowed.is_empty()
+        {
+            return None;
+        }
+
+        let max_dist_sq = if max_dist.is_infinite() {
+            f64::INFINITY
+        } else {
+            max_dist * max_dist
+        };
+        let mut best_hit: Option<ClosestSurfaceHit> = None;
+
+        traverse_closest_bvh(
+            &self.nodes,
+            point,
+            max_dist_sq,
+            |start, end, best_dist_sq, found| {
+                for tri in &self.triangles[start..end] {
+                    if let Some(vis) = visibility
+                        && !vis.is_visible(tri.node_id)
+                    {
+                        continue;
+                    }
+                    evaluate_triangle_closest(
+                        point,
+                        tri.v0,
+                        tri.v1,
+                        tri.v2,
+                        tri.node_id,
+                        tri.triangle_index,
+                        best_dist_sq,
+                        &mut best_hit,
+                    );
+                    *found = best_hit.is_some();
+                }
+            },
+        );
+
+        best_hit
+    }
 }
 
 trait BvhItem {
@@ -1019,6 +1239,227 @@ fn traverse_ray_bvh(
             }
         }
     }
+}
+
+/// Computes the exact squared Euclidean distance from point `p` to `aabb` (`0.0` when inside or on
+/// the boundary, `f64::INFINITY` when `aabb` is empty).
+#[inline]
+pub fn aabb_distance_sq(aabb: &Aabb3, p: [f64; 3]) -> f64 {
+    if aabb.is_empty() {
+        return f64::INFINITY;
+    }
+    let dx = if p[0] < aabb.min[0] {
+        aabb.min[0] - p[0]
+    } else if p[0] > aabb.max[0] {
+        p[0] - aabb.max[0]
+    } else {
+        0.0
+    };
+    let dy = if p[1] < aabb.min[1] {
+        aabb.min[1] - p[1]
+    } else if p[1] > aabb.max[1] {
+        p[1] - aabb.max[1]
+    } else {
+        0.0
+    };
+    let dz = if p[2] < aabb.min[2] {
+        aabb.min[2] - p[2]
+    } else if p[2] > aabb.max[2] {
+        p[2] - aabb.max[2]
+    } else {
+        0.0
+    };
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Computes the exact closest point on triangle `(a, b, c)` to query point `p` using Ericson's
+/// Voronoi region classification in `f64`.
+#[inline]
+pub fn closest_point_on_triangle(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
+    let ab = sub3(b, a);
+    let ac = sub3(c, a);
+    let ap = sub3(p, a);
+    let d1 = dot3(ab, ap);
+    let d2 = dot3(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+
+    let bp = sub3(p, b);
+    let d3 = dot3(ab, bp);
+    let d4 = dot3(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let denom = d1 - d3;
+        if denom > 0.0 {
+            let v = d1 / denom;
+            return [a[0] + v * ab[0], a[1] + v * ab[1], a[2] + v * ab[2]];
+        }
+        return a;
+    }
+
+    let cp = sub3(p, c);
+    let d5 = dot3(ab, cp);
+    let d6 = dot3(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let denom = d2 - d6;
+        if denom > 0.0 {
+            let w = d2 / denom;
+            return [a[0] + w * ac[0], a[1] + w * ac[1], a[2] + w * ac[2]];
+        }
+        return a;
+    }
+
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let denom = (d4 - d3) + (d5 - d6);
+        if denom > 0.0 {
+            let w = (d4 - d3) / denom;
+            return [
+                b[0] + w * (c[0] - b[0]),
+                b[1] + w * (c[1] - b[1]),
+                b[2] + w * (c[2] - b[2]),
+            ];
+        }
+        return b;
+    }
+
+    let denom_sum = va + vb + vc;
+    if denom_sum > 0.0 {
+        let denom = 1.0 / denom_sum;
+        let v = vb * denom;
+        let w = vc * denom;
+        [
+            a[0] + v * ab[0] + w * ac[0],
+            a[1] + v * ab[1] + w * ac[1],
+            a[2] + v * ab[2] + w * ac[2],
+        ]
+    } else {
+        a
+    }
+}
+
+fn traverse_closest_bvh(
+    nodes: &[BvhNode],
+    point: [f64; 3],
+    max_dist_sq: f64,
+    mut on_leaf: impl FnMut(usize, usize, &mut f64, &mut bool),
+) {
+    if nodes.is_empty() {
+        return;
+    }
+    let root_dist_sq = aabb_distance_sq(&nodes[0].aabb, point);
+    if root_dist_sq > max_dist_sq {
+        return;
+    }
+
+    let mut best_dist_sq = max_dist_sq;
+    let mut found = false;
+    let mut stack = TraversalStack::new((0usize, root_dist_sq));
+
+    while let Some((node_idx, node_dist_sq)) = stack.pop() {
+        if found {
+            if node_dist_sq >= best_dist_sq {
+                continue;
+            }
+        } else if node_dist_sq > best_dist_sq {
+            continue;
+        }
+
+        let node = nodes[node_idx];
+        if node.count > 0 {
+            let start = node.right_or_first as usize;
+            let end = start + node.count as usize;
+            on_leaf(start, end, &mut best_dist_sq, &mut found);
+        } else {
+            let left = node_idx + 1;
+            let right = node.right_or_first as usize;
+            let dl = aabb_distance_sq(&nodes[left].aabb, point);
+            let dr = aabb_distance_sq(&nodes[right].aabb, point);
+            let keep_l = if found {
+                dl < best_dist_sq
+            } else {
+                dl <= best_dist_sq
+            };
+            let keep_r = if found {
+                dr < best_dist_sq
+            } else {
+                dr <= best_dist_sq
+            };
+            match (keep_l, keep_r) {
+                (true, true) => {
+                    if dl <= dr {
+                        stack.push((right, dr));
+                        stack.push((left, dl));
+                    } else {
+                        stack.push((left, dl));
+                        stack.push((right, dr));
+                    }
+                }
+                (true, false) => stack.push((left, dl)),
+                (false, true) => stack.push((right, dr)),
+                (false, false) => {}
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn evaluate_triangle_closest(
+    point: [f64; 3],
+    v0: [f64; 3],
+    v1: [f64; 3],
+    v2: [f64; 3],
+    node_id: NodeId,
+    triangle_index: u32,
+    best_dist_sq: &mut f64,
+    best_hit: &mut Option<ClosestSurfaceHit>,
+) {
+    let cp = closest_point_on_triangle(point, v0, v1, v2);
+    let diff = sub3(point, cp);
+    let dist_sq = norm_sq3(diff);
+    let is_better = if best_hit.is_some() {
+        dist_sq < *best_dist_sq
+    } else {
+        dist_sq <= *best_dist_sq
+    };
+    if !is_better {
+        return;
+    }
+
+    let raw_n = cross3(sub3(v1, v0), sub3(v2, v0));
+    let n_len = norm3(raw_n);
+    let normal = if n_len > 1e-18 {
+        [raw_n[0] / n_len, raw_n[1] / n_len, raw_n[2] / n_len]
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+    let unsigned_distance_m = dist_sq.sqrt();
+    let signed_distance_m = if dot3(diff, normal) < 0.0 {
+        -unsigned_distance_m
+    } else {
+        unsigned_distance_m
+    };
+
+    *best_dist_sq = dist_sq;
+    *best_hit = Some(ClosestSurfaceHit {
+        node_id,
+        triangle_index,
+        closest_point: cp,
+        signed_distance_m,
+        unsigned_distance_m,
+        normal,
+    });
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1251,9 +1692,11 @@ mod tests {
 
     use super::{
         LocalTriangle, MeshProto, MeshProtoId, SceneBvh, SceneTriangle, TlasInstance, TwoLevelBvh,
+        aabb_distance_sq, closest_point_on_triangle,
     };
     use crate::camera::{OrbitCamera, ProjectionMode, Ray3};
     use crate::error::ViewError;
+    use crate::math::transform_point3_f64;
     use crate::scene::VisibilityMode;
     use crate::section::{FACE_MAX_Z, SectionBox};
 
@@ -1560,6 +2003,184 @@ mod tests {
         let deny = VisibilityMode::DenyList(HashSet::from([NodeId(30)]));
         let visible_filtered = bvh.cull_frustum(&planes, Some(&deny));
         assert_eq!(visible_filtered, vec![0]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn closest_point_analytical_slab_and_signed_inside_outside() -> Result<(), ViewError> {
+        let mut tris = Vec::new();
+        push_box_tris(&mut tris, [0.0, 0.0, 0.0], [10.0, 10.0, 2.0], NodeId(10));
+        let bvh = SceneBvh::build(tris);
+
+        // Direct AABB distance check.
+        let slab_aabb = Aabb3 {
+            min: [0.0, 0.0, 0.0],
+            max: [10.0, 10.0, 2.0],
+        };
+        assert!(aabb_distance_sq(&slab_aabb, [5.0, 5.0, 1.0]).abs() < 1e-12);
+        assert!((aabb_distance_sq(&slab_aabb, [13.0, 14.0, 2.0]) - 25.0).abs() < 1e-12);
+        assert!(aabb_distance_sq(&Aabb3::EMPTY, [0.0, 0.0, 0.0]).is_infinite());
+
+        // Direct triangle Voronoi check (face interior and vertex).
+        let cp_face = closest_point_on_triangle(
+            [0.25, 0.25, 3.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        );
+        assert!((cp_face[0] - 0.25).abs() < 1e-12);
+        assert!((cp_face[1] - 0.25).abs() < 1e-12);
+        assert!(cp_face[2].abs() < 1e-12);
+
+        // Above top face: positive signed distance, +Z outward normal.
+        let above = bvh
+            .closest_point([5.0, 5.0, 5.5], 10.0, None)
+            .ok_or_else(|| ViewError::InvalidScene("expected hit above slab".to_owned()))?;
+        assert_eq!(above.node_id, NodeId(10));
+        assert!((above.closest_point[0] - 5.0).abs() < 1e-12);
+        assert!((above.closest_point[1] - 5.0).abs() < 1e-12);
+        assert!((above.closest_point[2] - 2.0).abs() < 1e-12);
+        assert!((above.unsigned_distance_m - 3.5).abs() < 1e-12);
+        assert!((above.signed_distance_m - 3.5).abs() < 1e-12);
+        assert!(above.normal[0].abs() < 1e-12);
+        assert!(above.normal[1].abs() < 1e-12);
+        assert!((above.normal[2] - 1.0).abs() < 1e-12);
+
+        // Off corner (13, 14, 2) -> distance 5.0 to corner (10, 10, 2).
+        let corner = bvh
+            .closest_point([13.0, 14.0, 2.0], 10.0, None)
+            .ok_or_else(|| ViewError::InvalidScene("expected corner hit".to_owned()))?;
+        assert!((corner.closest_point[0] - 10.0).abs() < 1e-12);
+        assert!((corner.closest_point[1] - 10.0).abs() < 1e-12);
+        assert!((corner.closest_point[2] - 2.0).abs() < 1e-12);
+        assert!((corner.unsigned_distance_m - 5.0).abs() < 1e-12);
+        assert!((corner.signed_distance_m - 5.0).abs() < 1e-12);
+
+        // Inside slab at z = 1.75 (0.25 m below top face): negative signed distance.
+        let inside = bvh
+            .closest_point([5.0, 5.0, 1.75], 10.0, None)
+            .ok_or_else(|| ViewError::InvalidScene("expected inside hit".to_owned()))?;
+        assert!((inside.closest_point[2] - 2.0).abs() < 1e-12);
+        assert!((inside.unsigned_distance_m - 0.25).abs() < 1e-12);
+        assert!((inside.signed_distance_m + 0.25).abs() < 1e-12);
+        assert!((inside.normal[2] - 1.0).abs() < 1e-12);
+
+        // Exact surface contact with max_dist = 0.0.
+        let on_surf = bvh
+            .closest_point([5.0, 5.0, 2.0], 0.0, None)
+            .ok_or_else(|| ViewError::InvalidScene("expected surface contact".to_owned()))?;
+        assert!(on_surf.unsigned_distance_m.abs() < 1e-12);
+        assert!(on_surf.signed_distance_m.abs() < 1e-12);
+
+        // Beyond max_dist returns None.
+        assert!(bvh.closest_point([5.0, 5.0, 5.5], 3.0, None).is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn closest_point_respects_allow_and_deny_visibility() -> Result<(), ViewError> {
+        let mut tris = Vec::new();
+        push_box_tris(&mut tris, [0.0, 0.0, 0.0], [2.0, 2.0, 2.0], NodeId(100));
+        push_box_tris(&mut tris, [5.0, 0.0, 0.0], [7.0, 2.0, 2.0], NodeId(200));
+        let bvh = SceneBvh::build(tris);
+
+        let query = [3.0, 1.0, 1.0];
+        let unfiltered = bvh
+            .closest_point(query, 10.0, None)
+            .ok_or_else(|| ViewError::InvalidScene("expected unfiltered hit".to_owned()))?;
+        assert_eq!(unfiltered.node_id, NodeId(100));
+        assert!((unfiltered.unsigned_distance_m - 1.0).abs() < 1e-12);
+
+        let deny = VisibilityMode::DenyList(HashSet::from([NodeId(100)]));
+        let denied = bvh
+            .closest_point(query, 10.0, Some(&deny))
+            .ok_or_else(|| ViewError::InvalidScene("expected denied fallback hit".to_owned()))?;
+        assert_eq!(denied.node_id, NodeId(200));
+        assert!((denied.unsigned_distance_m - 2.0).abs() < 1e-12);
+
+        let allow = VisibilityMode::AllowList(HashSet::from([NodeId(200)]));
+        let allowed = bvh
+            .closest_point(query, 10.0, Some(&allow))
+            .ok_or_else(|| ViewError::InvalidScene("expected allow-list hit".to_owned()))?;
+        assert_eq!(allowed.node_id, NodeId(200));
+        assert!((allowed.unsigned_distance_m - 2.0).abs() < 1e-12);
+
+        let empty_allow = VisibilityMode::AllowList(HashSet::new());
+        assert!(bvh.closest_point(query, 10.0, Some(&empty_allow)).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn two_level_bvh_closest_point_rotated_scaled_matches_scene_bvh() -> Result<(), ViewError> {
+        let local_tris = box_local_tris([-0.5, -0.5, 0.0], [0.5, 0.5, 1.0]);
+        let proto = MeshProto::new(MeshProtoId(9), local_tris.clone());
+        let local_aabb = proto.local_aabb();
+
+        // Rotated 45 deg around Z, non-uniformly scaled (2, 3, 4), translated to (10, -5, 2).
+        let (s, c) = FRAC_PI_4.sin_cos();
+        let xform_a = [
+            [2.0 * c, 2.0 * s, 0.0, 0.0],
+            [-3.0 * s, 3.0 * c, 0.0, 0.0],
+            [0.0, 0.0, 4.0, 0.0],
+            [10.0, -5.0, 2.0, 1.0],
+        ];
+        let xform_b = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [-10.0, 0.0, 0.0, 1.0],
+        ];
+
+        let inst_a = TlasInstance::from_transform(NodeId(10), 0, xform_a, local_aabb)?;
+        let inst_b = TlasInstance::from_transform(NodeId(20), 0, xform_b, local_aabb)?;
+        let two_level = TwoLevelBvh::build(&[proto], vec![inst_a, inst_b]);
+
+        // Build exact world-space SceneBvh reference from transformed triangles.
+        let mut world_tris = Vec::with_capacity(local_tris.len() * 2);
+        for (node_id, xform) in [(NodeId(10), xform_a), (NodeId(20), xform_b)] {
+            for tri in &local_tris {
+                world_tris.push(SceneTriangle::new(
+                    transform_point3_f64(xform, tri.v0),
+                    transform_point3_f64(xform, tri.v1),
+                    transform_point3_f64(xform, tri.v2),
+                    node_id,
+                    tri.triangle_index,
+                ));
+            }
+        }
+        let scene_bvh = SceneBvh::build(world_tris);
+
+        let queries = [
+            [12.5, -3.2, 4.0],  // outside rotated/scaled side face
+            [10.0, -5.0, 8.25], // above top face
+            [10.1, -4.9, 5.6],  // inside rotated/scaled box
+            [14.0, -1.0, 9.0],  // outside corner
+        ];
+        for q in queries {
+            let ref_hit = scene_bvh
+                .closest_point(q, 25.0, None)
+                .ok_or_else(|| ViewError::InvalidScene("expected SceneBvh hit".to_owned()))?;
+            let inst_hit = two_level
+                .closest_point(q, 25.0, None)
+                .ok_or_else(|| ViewError::InvalidScene("expected TwoLevelBvh hit".to_owned()))?;
+
+            assert_eq!(inst_hit.node_id, ref_hit.node_id);
+            assert!((inst_hit.unsigned_distance_m - ref_hit.unsigned_distance_m).abs() < 1e-9);
+            assert!((inst_hit.signed_distance_m - ref_hit.signed_distance_m).abs() < 1e-9);
+            for axis in 0..3 {
+                assert!((inst_hit.closest_point[axis] - ref_hit.closest_point[axis]).abs() < 1e-9);
+                assert!((inst_hit.normal[axis] - ref_hit.normal[axis]).abs() < 1e-9);
+            }
+        }
+
+        // VisibilityMode::DenyList skips NodeId(10) and finds NodeId(20).
+        let deny = VisibilityMode::DenyList(HashSet::from([NodeId(10)]));
+        let fallback = two_level
+            .closest_point([10.0, -5.0, 4.0], 50.0, Some(&deny))
+            .ok_or_else(|| ViewError::InvalidScene("expected fallback instance hit".to_owned()))?;
+        assert_eq!(fallback.node_id, NodeId(20));
 
         Ok(())
     }

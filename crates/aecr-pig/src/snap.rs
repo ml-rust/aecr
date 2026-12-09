@@ -26,6 +26,8 @@ pub enum SnapKind {
     Center,
     /// Foot of perpendicular from cursor onto a segment or level plane.
     Perpendicular,
+    /// Point sampled from a registered point cloud.
+    PointCloud,
     /// Nearest clamped point on a segment or level plane.
     Nearest,
 }
@@ -41,7 +43,8 @@ impl SnapKind {
             Self::Midpoint => 3,
             Self::Center => 4,
             Self::Perpendicular => 5,
-            Self::Nearest => 6,
+            Self::PointCloud => 6,
+            Self::Nearest => 7,
         }
     }
 }
@@ -59,6 +62,8 @@ pub struct SnapMask {
     pub intersection: bool,
     /// Enable [`SnapKind::Perpendicular`] candidates.
     pub perpendicular: bool,
+    /// Enable [`SnapKind::PointCloud`] candidates.
+    pub point_cloud: bool,
     /// Enable [`SnapKind::Nearest`] candidates.
     pub nearest: bool,
     /// Enable [`SnapKind::GridIntersection`] candidates.
@@ -75,6 +80,7 @@ impl SnapMask {
             center: true,
             intersection: true,
             perpendicular: true,
+            point_cloud: true,
             nearest: true,
             grid_intersection: true,
         }
@@ -89,6 +95,7 @@ impl SnapMask {
             center: false,
             intersection: false,
             perpendicular: false,
+            point_cloud: false,
             nearest: false,
             grid_intersection: false,
         }
@@ -103,6 +110,7 @@ impl SnapMask {
             SnapKind::Center => self.center,
             SnapKind::Intersection => self.intersection,
             SnapKind::Perpendicular => self.perpendicular,
+            SnapKind::PointCloud => self.point_cloud,
             SnapKind::Nearest => self.nearest,
             SnapKind::GridIntersection => self.grid_intersection,
         }
@@ -1022,5 +1030,26 @@ mod tests {
         assert!(measure_between([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0]).is_err());
         assert!(measure_angle_deg([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn point_cloud_snap_kind_priority_and_mask_toggle() {
+        assert!(SnapKind::Endpoint.priority() < SnapKind::PointCloud.priority());
+        assert!(SnapKind::Perpendicular.priority() < SnapKind::PointCloud.priority());
+        assert!(SnapKind::PointCloud.priority() < SnapKind::Nearest.priority());
+
+        let default_mask = SnapMask::default();
+        assert!(default_mask.point_cloud);
+        assert!(default_mask.allows(SnapKind::PointCloud));
+
+        let mut mask = SnapMask::all();
+        assert!(mask.allows(SnapKind::PointCloud));
+        mask.point_cloud = false;
+        assert!(!mask.allows(SnapKind::PointCloud));
+
+        let mut none_mask = SnapMask::none();
+        assert!(!none_mask.allows(SnapKind::PointCloud));
+        none_mask.point_cloud = true;
+        assert!(none_mask.allows(SnapKind::PointCloud));
     }
 }

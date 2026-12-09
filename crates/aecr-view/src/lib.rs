@@ -18,8 +18,8 @@ pub use lighting::{
     evaluate_pcf3x3_shadow, evaluate_ssao_factor,
 };
 pub use picking::{
-    Blas, LocalTriangle, MeshProto, MeshProtoId, PickHit, SceneBvh, SceneTriangle, Tlas,
-    TlasInstance, TwoLevelBvh,
+    Blas, ClosestSurfaceHit, LocalTriangle, MeshProto, MeshProtoId, PickHit, SceneBvh,
+    SceneTriangle, Tlas, TlasInstance, TwoLevelBvh,
 };
 #[cfg(feature = "wgpu")]
 pub use renderer::{
