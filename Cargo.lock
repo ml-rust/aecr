@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aecr"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "aecr-ai",
  "aecr-arch",
@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-ai"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "aecr-codes",
  "aecr-cost",
@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-arch"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "aecr-codes",
  "aecr-cost",
@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-axp"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "aecr",
  "aecr-ai",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-civil"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "aecr-cost",
  "aecr-pig",
@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-cli"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "aecr",
  "aecr-ai",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-codes"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "aecr-pig",
  "serde",
@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-cost"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "aecr-pig",
  "matlr",
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-draw"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "aecr-arch",
  "aecr-cost",
@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-pig"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "cadr",
  "electr",
@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-sync"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "aecr-pig",
  "axum",
@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-view"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "aecr-ai",
  "aecr-pig",
@@ -1285,9 +1285,9 @@ dependencies = [
 
 [[package]]
 name = "femr"
-version = "0.2.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e61f2ebe3db65de6919cfd590f8d9226400cb6f04fd6c8eba40977e2d61e68b"
+checksum = "63a5b09e3da7b09902745f61ebd8cc4a849d9e87bfca2bb92ae8ae31c7300dda"
 dependencies = [
  "femr-core",
  "femr-design",
@@ -1297,9 +1297,9 @@ dependencies = [
 
 [[package]]
 name = "femr-core"
-version = "0.2.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09584649de8dbc8949863aaba7b1624bfd2c9035c6f3d17a7dd8365174fced2b"
+checksum = "74d9ada337ae59e6a4e1a67cdf7e05a641d6232815ed1847479640fe7abae05b"
 dependencies = [
  "serde",
  "serde_json",
@@ -1308,9 +1308,9 @@ dependencies = [
 
 [[package]]
 name = "femr-design"
-version = "0.2.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2265f71273b1261f0a9911a38deb5e3238f36a6fd8ffa2c62731ae11bb66b9cb"
+checksum = "4d4e58bacf27905d18895ba14a28450ba76b0029f2b2589bbe96630f3afe11d7"
 dependencies = [
  "femr-core",
  "serde",
@@ -1320,9 +1320,9 @@ dependencies = [
 
 [[package]]
 name = "femr-elements"
-version = "0.2.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d0f85f410d4fdd2e0006e1e2e631073b2959615a4807de1fc172bf5ded8768e"
+checksum = "1795be946b75275a568bf00a059eeeb15fd9d8d76fcfc2b59f6aa1701b0aeaf9"
 dependencies = [
  "femr-core",
  "thiserror",
@@ -1330,9 +1330,9 @@ dependencies = [
 
 [[package]]
 name = "femr-solver"
-version = "0.2.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e3b00db7d43e3dadda0c6ed5c51300654b962bef2d87fe7245ef59cd2bc0a9b"
+checksum = "d2425973ce82028f9ce3e84ced2d89a34dafaa37a7d0a912f6581806b65a1037"
 dependencies = [
  "femr-core",
  "femr-elements",
@@ -2409,10 +2409,11 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "mepr"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0737b5e2b5a62b95470ba098b3776af885de1fd564404cbf8115ac5d15fc4e2"
+checksum = "23fd1e5216b435708ae14fbc0ca1a47a699e36d15cd6e7b411266162a0163dca"
 dependencies = [
+ "mepr-acoustics",
  "mepr-core",
  "mepr-fire",
  "mepr-fluid",
@@ -2420,10 +2421,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "mepr-core"
-version = "0.2.0"
+name = "mepr-acoustics"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a85702a2ae623cc3512369dfe8df6496f042cc0c4781fa613ea74b96d463f5d5"
+checksum = "9bc910d8e2fff5bbae7ae81c79a7fe124e7ebff70918b86eab8bdb4f1ec6170d"
+dependencies = [
+ "mepr-core",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "mepr-core"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a8485d7e17fdfe1cff2c2384bd3e229cfb2f4102796517e2f4cbaa3a4fa37f8c"
 dependencies = [
  "serde",
  "serde_json",
@@ -2432,9 +2444,9 @@ dependencies = [
 
 [[package]]
 name = "mepr-fire"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3563bf088888ab347457cdedf76de1687462fd950d1116420499342dbf7dc61"
+checksum = "ca4972cef948b2a07bc33e7a866e73b1b854536270bc7715c987e53c34fe1d9b"
 dependencies = [
  "mepr-core",
  "mepr-fluid",
@@ -2446,9 +2458,9 @@ dependencies = [
 
 [[package]]
 name = "mepr-fluid"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80e77756990c0ec9d5617c3153a32d01eacfe11a17e392c45fdc6c5e064b949d"
+checksum = "eed6cd3cfc41f3064cf0872e4046f2c506ddbdf7cd7d18a8f67c07fa6f173f54"
 dependencies = [
  "mepr-core",
  "numr",
@@ -2457,9 +2469,9 @@ dependencies = [
 
 [[package]]
 name = "mepr-thermal"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "288dc17bfaaa3ae667f94bc686100a0691d2206ce5df6cc55cc8ca7000b8bbbb"
+checksum = "642d7a5b435a1c262d9cbf593164becb3b0cf8504558fef15f3090bb6fb737ab"
 dependencies = [
  "mepr-core",
  "serde",
@@ -3689,10 +3701,11 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "simd_cesu8"
-version = "1.2.1"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51d61a816cde498a2e06c57cadc42c3f2f149eadcaf9e18ab388d4190d683873"
+checksum = "11031e251abf8611c80f460e19dbdeb54a66db918e49c65a7065b46ac7aec520"
 dependencies = [
+ "rustc_version",
  "simdutf8",
 ]
 

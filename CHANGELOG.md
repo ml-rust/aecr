@@ -7,6 +7,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-09
+
+### Added
+
+- `aecr-pig`: wire `femr 0.5` seismic response-spectrum analysis (Eurocode 8 / ASCE 7, CQC/SRSS), inelastic plastic-hinge pushover + N2 performance point, and shallow footing / pile group foundation design checks (`StructuralResponseSpectrum`, `StructuralPushover`, `StructuralShallowFoundation`, `StructuralPileFoundation` in `physics::schema` and `physics::structural_advanced`).
+- `aecr-pig`: wire `mepr 0.3` ISO 52016-1 8760-hour annual energy (EPW / TMY3 / synthetic BESTEST weather), Perez daylight autonomy (`sDA`/`ASE`), and ISO 3382 room acoustics (`MepAnnualThermalConfig`, `MepDaylightZone`, `MepAcousticRoom`, `verify_mep_acoustics`, `CheckKind::MepAcoustics`).
+
+### Changed
+
+- `deps`: upgrade `femr` to `0.5` and `mepr` to `0.3`.
+- `aecr-pig`: require `numr::algorithm::iterative::IterativeSolvers<R>` on `verify_structural`, `verify_snapshot_tier2`, and `register_and_run_tier2` to match `femr 0.5`; add `mep_acoustics` and `mep_acoustics_summary` to `Tier2Report`.
+
 ## [0.27.0] - 2026-12-09
 
 ### Added
