@@ -124,6 +124,9 @@ pub struct NodePhase {
     pub demolished: Option<PhaseId>,
 }
 
+/// Alias for [`NodePhase`] representing an element's construction/demolition lifecycle.
+pub type ElementPhase = NodePhase;
+
 impl Default for NodePhase {
     fn default() -> Self {
         Self {
@@ -138,6 +141,26 @@ fn phase_sequence(id: PhaseId, phases: &[PhaseDefinition]) -> u32 {
         .iter()
         .find(|def| def.id == id)
         .map_or(id.0, |def| def.sequence)
+}
+
+/// Returns `true` when two element lifecycles overlap in construction timeline `phases`.
+///
+/// Returns `false` when `a` is demolished at or before `b` is created, or when `b` is demolished
+/// at or before `a` is created.
+pub fn phases_overlap(a: &NodePhase, b: &NodePhase, phases: &[PhaseDefinition]) -> bool {
+    let a_created = phase_sequence(a.created, phases);
+    let b_created = phase_sequence(b.created, phases);
+    if let Some(a_demo) = a.demolished
+        && phase_sequence(a_demo, phases) <= b_created
+    {
+        return false;
+    }
+    if let Some(b_demo) = b.demolished
+        && phase_sequence(b_demo, phases) <= a_created
+    {
+        return false;
+    }
+    true
 }
 
 /// Evaluates the [`PhaseGraphicStatus`] of an element in `view_phase` under `filter`.
@@ -588,9 +611,10 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::{
-        DesignOption, DesignOptionFilter, DesignOptionId, DesignOptionSetId, NodePhase,
-        PhaseDefinition, PhaseFilter, PhaseGraphicStatus, PhaseId, SharedCoordinates,
+        DesignOption, DesignOptionFilter, DesignOptionId, DesignOptionSetId, ElementPhase,
+        NodePhase, PhaseDefinition, PhaseFilter, PhaseGraphicStatus, PhaseId, SharedCoordinates,
         WorksetDefinition, WorksetId, WorksetLoadFilter, default_phases, evaluate_phase_status,
+        phases_overlap,
     };
     use crate::error::PigError;
     use crate::ids::ActorId;
@@ -893,5 +917,47 @@ mod tests {
         };
         assert!(matches!(bad.validate(), Err(PigError::InvalidParameter(_))));
         Ok(())
+    }
+
+    #[test]
+    fn phases_overlap_detects_demolition_void_freeing_and_concurrent_conflicts() {
+        let mut phases = default_phases();
+        phases.push(PhaseDefinition {
+            id: PhaseId(2),
+            name: "Renovation".to_owned(),
+            sequence: 2,
+        });
+
+        let existing_standing = ElementPhase {
+            created: PhaseId::EXISTING,
+            demolished: None,
+        };
+        let existing_demo_in_new = ElementPhase {
+            created: PhaseId::EXISTING,
+            demolished: Some(PhaseId::NEW_CONSTRUCTION),
+        };
+        let new_elem = ElementPhase {
+            created: PhaseId::NEW_CONSTRUCTION,
+            demolished: None,
+        };
+        let future_elem = ElementPhase {
+            created: PhaseId(2),
+            demolished: None,
+        };
+
+        assert!(phases_overlap(&existing_standing, &new_elem, &phases));
+        assert!(phases_overlap(&new_elem, &new_elem, &phases));
+        assert!(!phases_overlap(&existing_demo_in_new, &new_elem, &phases));
+        assert!(!phases_overlap(&new_elem, &existing_demo_in_new, &phases));
+        assert!(!phases_overlap(
+            &existing_demo_in_new,
+            &future_elem,
+            &phases
+        ));
+        assert!(phases_overlap(
+            &existing_demo_in_new,
+            &existing_standing,
+            &phases
+        ));
     }
 }

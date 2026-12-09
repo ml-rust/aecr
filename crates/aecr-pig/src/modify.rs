@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::bim_context::NodeBimMeta;
 use crate::command::{Command, CommandBus, CommandRecord};
 use crate::error::PigError;
 use crate::graph::{NodePayload, PigNode};
@@ -460,6 +461,7 @@ pub fn split_wall_at(
     pins.assert_unlocked(&[wall_id])?;
 
     let src = get_node(bus, wall_id)?;
+    let wall_meta = bus.graph().node_bim_meta(wall_id);
     let (wall, mut map_a) = parse_wall_payload(&src.payload)?;
     let mut map_b = map_a.clone();
 
@@ -497,15 +499,17 @@ pub fn split_wall_at(
         1,
     );
 
-    let record = bus.apply_batch(
-        actor,
-        ts,
-        vec![
-            Command::RemoveNode { id: wall_id },
-            Command::UpsertNode { node: node_a },
-            Command::UpsertNode { node: node_b },
-        ],
-    )?;
+    let commands = vec![
+        Command::RemoveNode { id: wall_id },
+        Command::UpsertNode { node: node_a },
+        Command::UpsertNode { node: node_b },
+    ];
+    let meta_updates = if wall_meta == NodeBimMeta::default() {
+        Vec::new()
+    } else {
+        vec![(id_a, wall_meta), (id_b, wall_meta)]
+    };
+    let record = bus.apply_batch_with_meta(actor, ts, commands, meta_updates)?;
     Ok((record, [id_a, id_b]))
 }
 
@@ -1689,6 +1693,49 @@ mod tests {
         for id in &cloned_ids {
             assert!(bus.graph().get(*id).is_none());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn split_wall_at_preserves_node_bim_meta_across_split_and_undo_redo() -> Result<(), PigError> {
+        use crate::bim_context::{DesignOptionId, NodeBimMeta, NodePhase, PhaseId, WorksetId};
+        use crate::graph::PigGraph;
+
+        let mut graph = PigGraph::new();
+        graph.upsert_node(wall_node(10, [0.0, 0.0], [10.0, 0.0], 3.0, 0.2))?;
+        let meta = NodeBimMeta {
+            phase: NodePhase {
+                created: PhaseId::EXISTING,
+                demolished: Some(PhaseId::NEW_CONSTRUCTION),
+            },
+            design_option: Some(DesignOptionId(7)),
+            workset: WorksetId(3),
+        };
+        graph.set_node_bim_meta(NodeId(10), meta)?;
+
+        let mut bus = CommandBus::with_graph(graph);
+        let root_before = bus.graph().root_hash();
+        let pins = PinRegistry::new();
+
+        let (rec, [seg_a, seg_b]) = split_wall_at(&mut bus, &pins, NodeId(10), 0.4, actor(), 500)?;
+        assert_eq!(bus.graph().root_hash(), rec.post_root_hash);
+        assert_eq!(bus.graph().node_bim_meta(seg_a), meta);
+        assert_eq!(bus.graph().node_bim_meta(seg_b), meta);
+        assert_eq!(
+            bus.graph().node_bim_meta(NodeId(10)),
+            NodeBimMeta::default()
+        );
+
+        let _ = bus.undo()?;
+        assert_eq!(bus.graph().root_hash(), root_before);
+        assert_eq!(bus.graph().node_bim_meta(NodeId(10)), meta);
+        assert!(bus.graph().get(seg_a).is_none());
+        assert!(bus.graph().get(seg_b).is_none());
+
+        let _ = bus.redo()?;
+        assert_eq!(bus.graph().root_hash(), rec.post_root_hash);
+        assert_eq!(bus.graph().node_bim_meta(seg_a), meta);
+        assert_eq!(bus.graph().node_bim_meta(seg_b), meta);
         Ok(())
     }
 }

@@ -11,6 +11,7 @@ use crate::bim_context::{
 use crate::datum::{DatumAnchor, FaceSignatureRef, SurfaceKindRef};
 use crate::error::PigError;
 use crate::ids::{ContentHash, ElementGuid, NodeId, RevisionId, Sha256Hasher};
+use crate::view::{LevelCutPlaneFilter, node_z_interval};
 
 /// Semantic category of a node in a [`PigGraph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -605,6 +606,27 @@ impl PigGraph {
             }
         }
         visible
+    }
+
+    /// Filters graph nodes by BIM context (`filter`) and horizontal cut-plane range (`cut`).
+    ///
+    /// Returns visible [`NodeId`]s in deterministic ascending order, excluding elements whose
+    /// vertical `[z_min, z_max]` interval does not intersect `cut`.
+    pub fn filter_nodes_for_view_with_cut_plane(
+        &self,
+        filter: &ViewBimFilter,
+        cut: &LevelCutPlaneFilter,
+    ) -> Vec<NodeId> {
+        self.filter_nodes_for_view(filter)
+            .into_iter()
+            .filter_map(|(id, _)| {
+                let node = self.nodes.get(&id)?;
+                match node_z_interval(node) {
+                    Some((z_min, z_max)) if !cut.includes_z_interval(z_min, z_max) => None,
+                    _ => Some(id),
+                }
+            })
+            .collect()
     }
 
     /// Computes a deterministic Kahn topological evaluation order restricted to `dirty_nodes`.
@@ -1804,6 +1826,74 @@ mod tests {
         // Remove branch 3 in diamond -> 4 and 5 recompute cleanly.
         let _ = graph.remove_node(NodeId(3))?;
         assert_parity(&graph)?;
+        Ok(())
+    }
+
+    #[test]
+    fn filter_nodes_for_view_with_cut_plane_excludes_raised_and_upper_walls() -> Result<(), PigError>
+    {
+        use crate::bim_context::{ViewBimFilter, default_phases};
+        use crate::view::LevelCutPlaneFilter;
+
+        let mut graph = PigGraph::new();
+        graph.set_phases(default_phases());
+
+        let make_wall = |id: u64, base_z: f64, height: f64| PigNode {
+            id: NodeId(id),
+            guid: ElementGuid::from_seed(format!("cut-wall-{id}").as_bytes()),
+            name: format!("Wall-{id}"),
+            kind: NodeKind::SolidFeature,
+            inputs: Vec::new(),
+            anchors: Vec::new(),
+            payload: NodePayload::CustomJson(serde_json::json!({
+                "start": [0.0, 0.0],
+                "end": [5.0, 0.0],
+                "base_elevation_m": base_z,
+                "height_m": height,
+                "thickness_m": 0.2,
+            })),
+            content_hash: ContentHash::ZERO,
+        };
+
+        // Node 1: Level 01 full wall [0.0, 3.0]
+        // Node 2: Level 01 raised bulkhead wall [2.0, 3.0] (above 1.2m cut plane)
+        // Node 3: Level 02 wall [3.2, 6.2]
+        // Node 4: Floor furniture [0.0, 0.75] (below 1.2m cut plane)
+        graph.upsert_node(make_wall(1, 0.0, 3.0))?;
+        graph.upsert_node(make_wall(2, 2.0, 1.0))?;
+        graph.upsert_node(make_wall(3, 3.2, 3.0))?;
+        graph.upsert_node(PigNode {
+            id: NodeId(4),
+            guid: ElementGuid::from_seed(b"cut-desk-4"),
+            name: "Desk".to_owned(),
+            kind: NodeKind::SolidFeature,
+            inputs: Vec::new(),
+            anchors: Vec::new(),
+            payload: NodePayload::BoxSolid {
+                origin: [1.0, 1.0, 0.0],
+                size: [1.6, 0.8, 0.75],
+            },
+            content_hash: ContentHash::ZERO,
+        })?;
+
+        let filter = ViewBimFilter::default();
+        let fp_cut = LevelCutPlaneFilter::for_floor_plan(0.0);
+        assert_eq!(
+            graph.filter_nodes_for_view_with_cut_plane(&filter, &fp_cut),
+            vec![NodeId(1), NodeId(4)]
+        );
+
+        let rcp_cut = LevelCutPlaneFilter {
+            level_elevation_m: 0.0,
+            cut_offset_m: 1.5,
+            top_offset_m: 3.1,
+            bottom_offset_m: 1.5,
+            look_up: true,
+        };
+        assert_eq!(
+            graph.filter_nodes_for_view_with_cut_plane(&filter, &rcp_cut),
+            vec![NodeId(1), NodeId(2)]
+        );
         Ok(())
     }
 }

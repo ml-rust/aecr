@@ -11,7 +11,7 @@ use cadr::predicates::{ExactPlane, ExactRational};
 use crate::error::ArchError;
 
 type ExactPoint2 = [ExactRational; 2];
-type ExactPoint3 = [ExactRational; 3];
+pub(crate) type ExactPoint3 = [ExactRational; 3];
 
 struct Placeholders {
     shell: ShellId,
@@ -326,6 +326,41 @@ pub fn make_planar_polyhedron(
         ]);
     }
 
+    make_planar_polyhedron_exact(model, &verts_ex, face_rings)
+}
+
+pub(crate) fn make_planar_polyhedron_exact(
+    model: &mut BrepModel,
+    verts_ex: &[ExactPoint3],
+    face_rings: &[Vec<usize>],
+) -> Result<SolidId, ArchError> {
+    if verts_ex.len() < 4 || face_rings.len() < 4 {
+        return Err(ArchError::InvalidDimensions(format!(
+            "polyhedron requires >= 4 vertices and >= 4 faces, got {} vertices and {} faces",
+            verts_ex.len(),
+            face_rings.len()
+        )));
+    }
+
+    let vertices: Vec<[f64; 3]> = verts_ex
+        .iter()
+        .map(|p| {
+            [
+                p[0].to_f64_nearest(),
+                p[1].to_f64_nearest(),
+                p[2].to_f64_nearest(),
+            ]
+        })
+        .collect();
+    if vertices
+        .iter()
+        .any(|p| !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite())
+    {
+        return Err(ArchError::InvalidDimensions(
+            "polyhedron vertex coordinates must be finite".to_owned(),
+        ));
+    }
+
     let mut used_coords: HashMap<ExactPoint3, usize> = HashMap::new();
     for (f_idx, ring) in face_rings.iter().enumerate() {
         if ring.len() < 3 {
@@ -336,7 +371,7 @@ pub fn make_planar_polyhedron(
         }
         let mut ring_seen = HashSet::with_capacity(ring.len());
         for &vid in ring {
-            if vid >= vertices.len() {
+            if vid >= verts_ex.len() {
                 return Err(ArchError::InvalidDimensions(format!(
                     "face {f_idx} references out-of-range vertex index {vid}"
                 )));
@@ -358,7 +393,7 @@ pub fn make_planar_polyhedron(
         }
     }
 
-    let mut vert_ids: Vec<Option<VertexId>> = vec![None; vertices.len()];
+    let mut vert_ids: Vec<Option<VertexId>> = vec![None; verts_ex.len()];
     for ring in face_rings {
         for &vid in ring {
             if vert_ids[vid].is_none() {
@@ -384,7 +419,7 @@ pub fn make_planar_polyhedron(
     let mut shell_faces = Vec::with_capacity(face_rings.len());
 
     for (f_idx, ring) in face_rings.iter().enumerate() {
-        let (exact_plane, unit_n) = build_face_plane(f_idx, ring, vertices, &verts_ex)?;
+        let (exact_plane, unit_n) = build_face_plane(f_idx, ring, &vertices, verts_ex)?;
         let m = ring.len();
         let mut directed_edges = Vec::with_capacity(m);
         for i in 0..m {

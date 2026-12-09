@@ -360,6 +360,7 @@ mod tests {
             openings: vec![],
             work_section: WorkSection::ConcreteWork,
             rate_code: "ISO-CONC".to_owned(),
+            phase: None,
         };
         sheet.add_viewport(
             SheetViewport {

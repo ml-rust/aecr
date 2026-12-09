@@ -822,9 +822,11 @@ mod tests {
                 head_m: 2.1,
                 frame_depth_m: 0.15,
                 rate_code: "ISO-DR".to_owned(),
+                phase: None,
             }],
             work_section: WorkSection::BrickworkAndBlockwork,
             rate_code: "ISO-BRK".to_owned(),
+            phase: None,
         };
 
         let mut sheet = DrawingSheet::new(

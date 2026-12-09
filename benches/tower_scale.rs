@@ -179,6 +179,7 @@ fn build_20_storey_tower() -> BenchResult<TowerState> {
                 origin: [*x, *y, 0.0],
                 rotation_rad: 0.0,
                 flipped: false,
+                phase: None,
                 instance_overrides: BTreeMap::from([(
                     "mark".to_owned(),
                     FamilyParamValue::Text(format!("C{:02}", idx + 1)),
@@ -211,6 +212,7 @@ fn build_20_storey_tower() -> BenchResult<TowerState> {
                 origin: *origin,
                 rotation_rad: 0.0,
                 flipped: false,
+                phase: None,
                 instance_overrides: BTreeMap::from([
                     ("span_m".to_owned(), FamilyParamValue::LengthM(12.0)),
                     (
@@ -244,6 +246,7 @@ fn build_20_storey_tower() -> BenchResult<TowerState> {
                 origin: *origin,
                 rotation_rad: 0.0,
                 flipped: false,
+                phase: None,
                 instance_overrides: BTreeMap::from([(
                     "mark".to_owned(),
                     FamilyParamValue::Text(format!("D{:02}", idx + 1)),
@@ -278,6 +281,7 @@ fn build_20_storey_tower() -> BenchResult<TowerState> {
                 origin: *origin,
                 rotation_rad: 0.0,
                 flipped: false,
+                phase: None,
                 instance_overrides: BTreeMap::from([(
                     "mark".to_owned(),
                     FamilyParamValue::Text(format!("W{:02}", idx + 1)),
@@ -576,6 +580,7 @@ fn build_tower_floor_sheet(
             openings: Vec::new(),
             work_section: WorkSection::ConcreteWork,
             rate_code: "ISO-CONC-C30".to_owned(),
+            phase: None,
         })
         .collect();
 

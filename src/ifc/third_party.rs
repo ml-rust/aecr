@@ -357,6 +357,7 @@ fn import_third_party_wall(
         openings,
         work_section: WorkSection::BrickworkAndBlockwork,
         rate_code: "ISO-BRK-DEFAULT".to_owned(),
+        phase: None,
     };
     let wall_id = ib.alloc_id();
     ib.push_node(wall.to_pig_node(wall_id, inputs)?);
@@ -508,6 +509,7 @@ fn collect_third_party_wall_openings(
             head_m,
             frame_depth_m: ctx.wall_thick_m.clamp(0.05, 0.15),
             rate_code: "ISO-OPENING-DEFAULT".to_owned(),
+            phase: None,
         });
         ib.report.openings += 1;
     }

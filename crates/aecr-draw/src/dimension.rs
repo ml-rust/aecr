@@ -965,9 +965,11 @@ mod tests {
                 head_m: 2.1,
                 frame_depth_m: 0.12,
                 rate_code: "ISO-WIN".to_owned(),
+                phase: None,
             }],
             work_section: WorkSection::BrickworkAndBlockwork,
             rate_code: "ISO-CONC".to_owned(),
+            phase: None,
         };
 
         let dim_prims = auto_dimension_chains(

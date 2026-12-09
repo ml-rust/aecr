@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::bim_context::{NodeBimMeta, NodePhase, PhaseDefinition, phases_overlap};
 use crate::command::{Command, CommandBus, CommandRecord};
 use crate::datum::DatumAnchor;
 use crate::error::PigError;
@@ -404,12 +405,15 @@ pub struct FamilyInstance {
     pub rotation_rad: f64,
     /// Mirror or hand-flip flag for asymmetric assemblies.
     pub flipped: bool,
+    /// Optional construction and demolition lifecycle phase for this instance.
+    #[serde(default)]
+    pub phase: Option<NodePhase>,
     /// Per-instance parameter overrides taking precedence over type values.
     pub instance_overrides: BTreeMap<String, FamilyParamValue>,
 }
 
 /// Input specification for placing a new [`FamilyInstance`] via [`FamilyCatalog::place_instance`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct PlaceInstanceSpec {
     /// Optional explicit backing [`NodeId`]; allocates a deterministic fresh ID when `None`.
     pub node_id: Option<NodeId>,
@@ -429,8 +433,30 @@ pub struct PlaceInstanceSpec {
     pub rotation_rad: f64,
     /// Mirror or hand-flip flag.
     pub flipped: bool,
+    /// Optional construction and demolition lifecycle phase for this instance.
+    #[serde(default)]
+    pub phase: Option<NodePhase>,
     /// Optional per-instance parameter overrides.
     pub instance_overrides: BTreeMap<String, FamilyParamValue>,
+}
+
+/// Summary report returned by [`FamilyCatalog::purge_unused_types`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PurgeReport {
+    /// Purged `(family_id, type_id)` pairs in deterministic sorted order.
+    pub removed_types: Vec<(String, String)>,
+    /// Custom family identifiers removed after all of their types were purged.
+    pub removed_families: Vec<String>,
+    /// Count of unused types retained because of starter-family or explicit type protection.
+    pub protected_count: usize,
+}
+
+/// Returns the deterministic set of all built-in starter family identifiers.
+pub fn starter_family_ids() -> BTreeSet<String> {
+    starter_library_definitions()
+        .into_iter()
+        .map(|def| def.family_id)
+        .collect()
 }
 
 /// Result summary returned by [`FamilyCatalog::propagate_type_change`].
@@ -789,6 +815,7 @@ impl FamilyCatalog {
         for (param_name, value) in &instance_spec.instance_overrides {
             let _ = family.validate_param_value(param_name, value)?;
         }
+        self.check_opening_slot_conflict(bus, &instance_spec)?;
 
         let node_id = match instance_spec.node_id {
             Some(id) => {
@@ -809,6 +836,7 @@ impl FamilyCatalog {
             origin: instance_spec.origin,
             rotation_rad: instance_spec.rotation_rad,
             flipped: instance_spec.flipped,
+            phase: instance_spec.phase,
             instance_overrides: instance_spec.instance_overrides,
         };
 
@@ -859,10 +887,249 @@ impl FamilyCatalog {
             content_hash: ContentHash::ZERO,
         };
 
-        let record = bus.apply(actor, ts, Command::UpsertNode { node })?;
+        let meta_updates = match instance.phase {
+            Some(phase) => vec![(
+                node_id,
+                NodeBimMeta {
+                    phase,
+                    ..NodeBimMeta::default()
+                },
+            )],
+            None => Vec::new(),
+        };
+        let record =
+            bus.apply_batch_with_meta(actor, ts, vec![Command::UpsertNode { node }], meta_updates)?;
         self.advance_next_node_id(node_id);
         self.instances.insert(node_id, instance.clone());
         Ok((record, instance))
+    }
+
+    /// Checks whether placing hosted opening `spec` conflicts with any active opening on the same
+    /// host element across overlapping wall span `[s0, s1]`, Z elevation, and construction phase.
+    pub fn check_opening_slot_conflict(
+        &self,
+        bus: &CommandBus,
+        spec: &PlaceInstanceSpec,
+    ) -> Result<(), PigError> {
+        check_finite_vec3(spec.origin, "PlaceInstanceSpec.origin")?;
+        let Some(family) = self.families.get(&spec.family_id) else {
+            return Err(PigError::InvalidParameter(format!(
+                "family '{}' not found",
+                spec.family_id
+            )));
+        };
+        let Some(family_type) = family.types.get(&spec.type_id) else {
+            return Err(PigError::InvalidParameter(format!(
+                "type '{}' not found on family '{}'",
+                spec.type_id, spec.family_id
+            )));
+        };
+        for (param_name, value) in &spec.instance_overrides {
+            let _ = family.validate_param_value(param_name, value)?;
+        }
+
+        if family.category.node_kind() != NodeKind::Opening {
+            return Ok(());
+        }
+        let Some(host_id) = spec.host_node_id else {
+            return Ok(());
+        };
+        let Some(host_node) = bus.graph().get(host_id) else {
+            return Err(PigError::NodeNotFound(host_id));
+        };
+
+        let (wall_start, wall_dir) =
+            host_wall_centerline_xy(host_node, self.instances.get(&host_id));
+        let cand_effective =
+            merge_effective_parameters(family, family_type, &spec.instance_overrides);
+        let ([cand_s0, cand_s1], [cand_z0, cand_z1]) =
+            opening_slot_bounds(spec.origin, &cand_effective, wall_start, wall_dir);
+        let cand_phase = spec.phase.unwrap_or_default();
+        let phases: &[PhaseDefinition] = bus.graph().phases();
+
+        const SLOT_EPS: f64 = 1e-6;
+
+        for (&existing_id, existing) in &self.instances {
+            if spec.node_id == Some(existing_id) || existing.host_node_id != Some(host_id) {
+                continue;
+            }
+            if bus.graph().get(existing_id).is_none() {
+                continue;
+            }
+            let Some(existing_family) = self.families.get(&existing.family_id) else {
+                continue;
+            };
+            if existing_family.category.node_kind() != NodeKind::Opening {
+                continue;
+            }
+            let Some(existing_type) = existing_family.types.get(&existing.type_id) else {
+                continue;
+            };
+            let existing_effective = merge_effective_parameters(
+                existing_family,
+                existing_type,
+                &existing.instance_overrides,
+            );
+            let ([ex_s0, ex_s1], [ex_z0, ex_z1]) =
+                opening_slot_bounds(existing.origin, &existing_effective, wall_start, wall_dir);
+
+            let s_overlap = cand_s0 < ex_s1 - SLOT_EPS && ex_s0 < cand_s1 - SLOT_EPS;
+            let z_overlap = cand_z0 < ex_z1 - SLOT_EPS && ex_z0 < cand_z1 - SLOT_EPS;
+            if !(s_overlap && z_overlap) {
+                continue;
+            }
+
+            let existing_phase = bus
+                .graph()
+                .bim_context()
+                .node_meta
+                .get(&existing_id)
+                .map_or_else(|| existing.phase.unwrap_or_default(), |meta| meta.phase);
+            if phases_overlap(&cand_phase, &existing_phase, phases) {
+                return Err(PigError::InvalidParameter(format!(
+                    "hosted opening slot [{cand_s0:.3}, {cand_s1:.3}] on host {host_id} overlaps opening {existing_id} ([{ex_s0:.3}, {ex_s1:.3}]) in overlapping phase"
+                )));
+            }
+        }
+
+        if let NodePayload::CustomJson(serde_json::Value::Object(map)) = &host_node.payload
+            && let Some(serde_json::Value::Array(openings)) = map.get("openings")
+        {
+            let wall_base_z = map
+                .get("base_elevation_m")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0);
+            let wall_height = map
+                .get("height_m")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(3.0);
+            for entry in openings {
+                let Some(obj) = entry.as_object() else {
+                    continue;
+                };
+                let Some(offset_along) = obj
+                    .get("offset_along_m")
+                    .and_then(serde_json::Value::as_f64)
+                else {
+                    continue;
+                };
+                let Some(width_m) = obj.get("width_m").and_then(serde_json::Value::as_f64) else {
+                    continue;
+                };
+                let ex_s0 = offset_along;
+                let ex_s1 = offset_along + width_m;
+                let sill_m = obj
+                    .get("sill_m")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0);
+                let head_m = obj
+                    .get("head_m")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(wall_height);
+                let ex_z0 = wall_base_z + sill_m;
+                let ex_z1 = wall_base_z + head_m;
+                let s_overlap = cand_s0 < ex_s1 - SLOT_EPS && ex_s0 < cand_s1 - SLOT_EPS;
+                let z_overlap = cand_z0 < ex_z1 - SLOT_EPS && ex_z0 < cand_z1 - SLOT_EPS;
+                if !(s_overlap && z_overlap) {
+                    continue;
+                }
+                let entry_phase = obj
+                    .get("phase")
+                    .and_then(|val| serde_json::from_value::<NodePhase>(val.clone()).ok())
+                    .unwrap_or_default();
+                if phases_overlap(&cand_phase, &entry_phase, phases) {
+                    return Err(PigError::InvalidParameter(format!(
+                        "hosted opening slot [{cand_s0:.3}, {cand_s1:.3}] on host {host_id} overlaps wall opening ([{ex_s0:.3}, {ex_s1:.3}]) in overlapping phase"
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Updates the construction/demolition phase lifecycle on placed instance `node_id` and its
+    /// backing [`PigNode`] BIM metadata atomically through `bus`.
+    pub fn set_instance_phase(
+        &mut self,
+        bus: &mut CommandBus,
+        node_id: NodeId,
+        phase: NodePhase,
+        actor: ActorId,
+        ts: u64,
+    ) -> Result<CommandRecord, PigError> {
+        if !self.instances.contains_key(&node_id) || bus.graph().get(node_id).is_none() {
+            return Err(PigError::NodeNotFound(node_id));
+        }
+        let mut meta = bus.graph().node_bim_meta(node_id);
+        meta.phase = phase;
+        let record = bus.apply_batch_with_meta(actor, ts, Vec::new(), vec![(node_id, meta)])?;
+        if let Some(inst) = self.instances.get_mut(&node_id) {
+            inst.phase = Some(phase);
+        }
+        Ok(record)
+    }
+
+    /// Removes unused [`FamilyType`]s and resulting empty non-starter families from the catalog.
+    ///
+    /// Types referenced by at least one placed [`FamilyInstance`] are never removed. When
+    /// `protect_starter_families` is `true`, built-in starter families from [`starter_family_ids`]
+    /// and all of their types remain intact. Explicit `(family_id, type_id)` entries in
+    /// `protected_type_ids` are also retained.
+    pub fn purge_unused_types(
+        &mut self,
+        protect_starter_families: bool,
+        protected_type_ids: &BTreeSet<(String, String)>,
+    ) -> PurgeReport {
+        let used_types: BTreeSet<(String, String)> = self
+            .instances
+            .values()
+            .map(|inst| (inst.family_id.clone(), inst.type_id.clone()))
+            .collect();
+        let starter_ids = if protect_starter_families {
+            starter_family_ids()
+        } else {
+            BTreeSet::new()
+        };
+
+        let mut removed_types = Vec::new();
+        let mut removed_families = Vec::new();
+        let mut protected_count = 0_usize;
+
+        let family_ids: Vec<String> = self.families.keys().cloned().collect();
+        for family_id in family_ids {
+            let is_starter = starter_ids.contains(&family_id);
+            let Some(family) = self.families.get_mut(&family_id) else {
+                continue;
+            };
+            let type_ids: Vec<String> = family.types.keys().cloned().collect();
+            for type_id in type_ids {
+                let key = (family_id.clone(), type_id.clone());
+                if used_types.contains(&key) {
+                    continue;
+                }
+                if is_starter || protected_type_ids.contains(&key) {
+                    protected_count += 1;
+                    continue;
+                }
+                family.types.remove(&type_id);
+                removed_types.push(key);
+            }
+            let has_placed_instance = self
+                .instances
+                .values()
+                .any(|inst| inst.family_id == family_id);
+            if family.types.is_empty() && !is_starter && !has_placed_instance {
+                self.families.remove(&family_id);
+                removed_families.push(family_id);
+            }
+        }
+
+        PurgeReport {
+            removed_types,
+            removed_families,
+            protected_count,
+        }
     }
 
     /// Resolves effective parameters for `node_id` (`defaults <- type <- instance_overrides`).
@@ -1210,12 +1477,68 @@ impl FamilyCatalog {
         }
     }
 
-    fn advance_next_node_id(&mut self, used: NodeId) {
+    pub(crate) fn advance_next_node_id(&mut self, used: NodeId) {
         let next = used.0.saturating_add(1);
         if next > self.next_node_id {
             self.next_node_id = next;
         }
     }
+}
+
+fn host_wall_centerline_xy(
+    host_node: &PigNode,
+    host_instance: Option<&FamilyInstance>,
+) -> ([f64; 2], [f64; 2]) {
+    if let NodePayload::CustomJson(serde_json::Value::Object(map)) = &host_node.payload
+        && let (Some(start_arr), Some(end_arr)) = (
+            map.get("start").and_then(serde_json::Value::as_array),
+            map.get("end").and_then(serde_json::Value::as_array),
+        )
+        && let (Some(sx), Some(sy), Some(ex), Some(ey)) = (
+            start_arr.first().and_then(serde_json::Value::as_f64),
+            start_arr.get(1).and_then(serde_json::Value::as_f64),
+            end_arr.first().and_then(serde_json::Value::as_f64),
+            end_arr.get(1).and_then(serde_json::Value::as_f64),
+        )
+        && sx.is_finite()
+        && sy.is_finite()
+        && ex.is_finite()
+        && ey.is_finite()
+    {
+        let dx = ex - sx;
+        let dy = ey - sy;
+        let len = dx.hypot(dy);
+        if len > 1e-12 {
+            return ([sx, sy], [dx / len, dy / len]);
+        }
+    }
+    if let Some(inst) = host_instance {
+        let (sin_r, cos_r) = inst.rotation_rad.sin_cos();
+        return ([inst.origin[0], inst.origin[1]], [cos_r, sin_r]);
+    }
+    if let NodePayload::BoxSolid { origin, .. } = host_node.payload {
+        return ([origin[0], origin[1]], [1.0, 0.0]);
+    }
+    ([0.0, 0.0], [1.0, 0.0])
+}
+
+fn opening_slot_bounds(
+    origin: [f64; 3],
+    effective: &BTreeMap<String, FamilyParamValue>,
+    wall_start: [f64; 2],
+    wall_dir: [f64; 2],
+) -> ([f64; 2], [f64; 2]) {
+    let width_m = get_length(effective, "width_m")
+        .or_else(|| get_length(effective, "length_m"))
+        .unwrap_or(1.0);
+    let height_m = get_length_or(effective, "height_m", 1.0);
+    let s_center =
+        (origin[0] - wall_start[0]) * wall_dir[0] + (origin[1] - wall_start[1]) * wall_dir[1];
+    let half_w = 0.5 * width_m;
+    (
+        [s_center - half_w, s_center + half_w],
+        [origin[2], origin[2] + height_m],
+    )
 }
 
 fn merge_effective_parameters(
@@ -2761,12 +3084,13 @@ fn box_family(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use super::{
         ElementGroup, FamilyCatalog, FamilyCategory, FamilyDefinition, FamilyParamKind,
-        FamilyParamSpec, FamilyParamValue, FamilyType, PlaceInstanceSpec,
+        FamilyParamSpec, FamilyParamValue, FamilyType, PlaceInstanceSpec, starter_family_ids,
     };
+    use crate::bim_context::{NodePhase, PhaseDefinition, PhaseId};
     use crate::command::{Command, CommandBus};
     use crate::error::PigError;
     use crate::graph::{NodeKind, NodePayload, PigNode};
@@ -2899,6 +3223,7 @@ mod tests {
                 origin: [1.0, 0.0, 0.0],
                 rotation_rad: 0.0,
                 flipped: false,
+                phase: None,
                 instance_overrides: BTreeMap::new(),
             },
             actor,
@@ -2932,6 +3257,7 @@ mod tests {
                 origin: [0.0, 0.0, 0.0],
                 rotation_rad: 0.0,
                 flipped: false,
+                phase: None,
                 instance_overrides: BTreeMap::from([(
                     "length_m".to_owned(),
                     FamilyParamValue::LengthM(8.0),
@@ -2952,6 +3278,7 @@ mod tests {
                 origin: [0.0, 0.0, 3.2],
                 rotation_rad: 0.0,
                 flipped: false,
+                phase: None,
                 instance_overrides: BTreeMap::from([(
                     "length_m".to_owned(),
                     FamilyParamValue::LengthM(6.0),
@@ -2974,6 +3301,7 @@ mod tests {
                 origin: [2.0, 0.0, 0.0],
                 rotation_rad: 0.0,
                 flipped: false,
+                phase: None,
                 instance_overrides: BTreeMap::from([(
                     "mark".to_owned(),
                     FamilyParamValue::Text("D-101".to_owned()),
@@ -2994,6 +3322,7 @@ mod tests {
                 origin: [2.0, 0.0, 3.2],
                 rotation_rad: 0.0,
                 flipped: true,
+                phase: None,
                 instance_overrides: BTreeMap::from([(
                     "mark".to_owned(),
                     FamilyParamValue::Text("D-201".to_owned()),
@@ -3014,6 +3343,7 @@ mod tests {
                 origin: [5.0, 0.0, 0.9],
                 rotation_rad: 0.0,
                 flipped: false,
+                phase: None,
                 instance_overrides: BTreeMap::new(),
             },
             actor.clone(),
@@ -3033,6 +3363,7 @@ mod tests {
                 origin: [0.0, 5.0, 0.0],
                 rotation_rad: 0.0,
                 flipped: false,
+                phase: None,
                 instance_overrides: BTreeMap::new(),
             },
             actor.clone(),
@@ -3050,6 +3381,7 @@ mod tests {
                 origin: [0.0, 5.0, 3.2],
                 rotation_rad: 0.0,
                 flipped: false,
+                phase: None,
                 instance_overrides: BTreeMap::new(),
             },
             actor.clone(),
@@ -3150,6 +3482,7 @@ mod tests {
                 origin: [1.0, 2.0, 0.0],
                 rotation_rad: 0.0,
                 flipped: false,
+                phase: None,
                 instance_overrides: BTreeMap::new(),
             },
             actor.clone(),
@@ -3167,6 +3500,7 @@ mod tests {
                 origin: [2.0, 2.0, 0.0],
                 rotation_rad: 0.0,
                 flipped: false,
+                phase: None,
                 instance_overrides: BTreeMap::new(),
             },
             actor.clone(),
@@ -3184,6 +3518,7 @@ mod tests {
                 origin: [1.5, 2.8, 0.0],
                 rotation_rad: 0.0,
                 flipped: false,
+                phase: None,
                 instance_overrides: BTreeMap::new(),
             },
             actor.clone(),
@@ -3334,6 +3669,7 @@ mod tests {
                 origin: [0.0, 0.0, 0.0],
                 rotation_rad: 0.0,
                 flipped: false,
+                phase: None,
                 instance_overrides: BTreeMap::new(),
             },
             actor.clone(),
@@ -3365,6 +3701,7 @@ mod tests {
                     origin: [(idx as f64) * 3.0, 0.0, 0.0],
                     rotation_rad: 0.0,
                     flipped: false,
+                    phase: None,
                     instance_overrides: BTreeMap::new(),
                 },
                 actor.clone(),
@@ -3481,6 +3818,310 @@ mod tests {
                 .evaluate_type_formulas("door-single-flush", "D-CUSTOM-1100", &cyclic)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn phased_demolition_frees_opening_slot_for_new_phase_without_overlap_error()
+    -> Result<(), PigError> {
+        let mut catalog = FamilyCatalog::with_starter_library();
+        let mut bus = CommandBus::new();
+        let actor = ActorId::new("phasing-architect");
+        let wall_id = NodeId(7000);
+        let wall_node = PigNode {
+            id: wall_id,
+            guid: ElementGuid::from_seed(b"phased-host-wall-7000"),
+            name: "South-Wall".to_owned(),
+            kind: NodeKind::SolidFeature,
+            inputs: Vec::new(),
+            anchors: Vec::new(),
+            payload: NodePayload::CustomJson(serde_json::json!({
+                "start": [0.0, 0.0],
+                "end": [10.0, 0.0],
+                "height_m": 3.2,
+                "thickness_m": 0.2,
+                "base_elevation_m": 0.0,
+            })),
+            content_hash: ContentHash::ZERO,
+        };
+        let _ = bus.apply(actor.clone(), 1, Command::UpsertNode { node: wall_node })?;
+
+        let existing_phase = NodePhase {
+            created: PhaseId::EXISTING,
+            demolished: None,
+        };
+        let (_, old_door) = catalog.place_instance(
+            &mut bus,
+            PlaceInstanceSpec {
+                name: Some("Existing-Door".to_owned()),
+                family_id: "door-single-flush".to_owned(),
+                type_id: "900x2100".to_owned(),
+                host_node_id: Some(wall_id),
+                origin: [3.0, 0.0, 0.0],
+                phase: Some(existing_phase),
+                ..PlaceInstanceSpec::default()
+            },
+            actor.clone(),
+            2,
+        )?;
+
+        // Same-phase / non-demolished overlapping door at identical [s0, s1] must be rejected.
+        let new_phase = NodePhase {
+            created: PhaseId::NEW_CONSTRUCTION,
+            demolished: None,
+        };
+        let conflict = catalog.place_instance(
+            &mut bus,
+            PlaceInstanceSpec {
+                name: Some("Concurrent-Door".to_owned()),
+                family_id: "door-single-flush".to_owned(),
+                type_id: "900x2100".to_owned(),
+                host_node_id: Some(wall_id),
+                origin: [3.0, 0.0, 0.0],
+                phase: Some(new_phase),
+                ..PlaceInstanceSpec::default()
+            },
+            actor.clone(),
+            3,
+        );
+        assert!(matches!(conflict, Err(PigError::InvalidParameter(_))));
+
+        // Partial overlap in same phase is also rejected.
+        let partial_overlap = catalog.place_instance(
+            &mut bus,
+            PlaceInstanceSpec {
+                name: Some("Shifted-Conflict-Door".to_owned()),
+                family_id: "door-single-flush".to_owned(),
+                type_id: "900x2100".to_owned(),
+                host_node_id: Some(wall_id),
+                origin: [3.4, 0.0, 0.0],
+                phase: Some(existing_phase),
+                ..PlaceInstanceSpec::default()
+            },
+            actor.clone(),
+            4,
+        );
+        assert!(matches!(
+            partial_overlap,
+            Err(PigError::InvalidParameter(_))
+        ));
+
+        // Demolish old_door in New Construction -> frees the [2.55, 3.45] slot for new_door!
+        let _ = catalog.set_instance_phase(
+            &mut bus,
+            old_door.node_id,
+            NodePhase {
+                created: PhaseId::EXISTING,
+                demolished: Some(PhaseId::NEW_CONSTRUCTION),
+            },
+            actor.clone(),
+            5,
+        )?;
+        let (_, replacement_door) = catalog.place_instance(
+            &mut bus,
+            PlaceInstanceSpec {
+                name: Some("New-Door".to_owned()),
+                family_id: "door-single-flush".to_owned(),
+                type_id: "900x2100".to_owned(),
+                host_node_id: Some(wall_id),
+                origin: [3.0, 0.0, 0.0],
+                phase: Some(new_phase),
+                ..PlaceInstanceSpec::default()
+            },
+            actor.clone(),
+            6,
+        )?;
+        assert_ne!(replacement_door.node_id, old_door.node_id);
+
+        // Also test direct placement with demolished phase using custom phase timeline.
+        let mut graph = bus.graph().clone();
+        graph.set_phases(vec![
+            PhaseDefinition {
+                id: PhaseId::EXISTING,
+                name: "Existing".to_owned(),
+                sequence: 0,
+            },
+            PhaseDefinition {
+                id: PhaseId::NEW_CONSTRUCTION,
+                name: "Phase 1".to_owned(),
+                sequence: 1,
+            },
+            PhaseDefinition {
+                id: PhaseId(2),
+                name: "Phase 2".to_owned(),
+                sequence: 2,
+            },
+        ]);
+        let mut bus2 = CommandBus::with_graph(graph);
+        let _ = catalog.place_instance(
+            &mut bus2,
+            PlaceInstanceSpec {
+                name: Some("Phase1-Temp-Win".to_owned()),
+                family_id: "window-casement".to_owned(),
+                type_id: "1200x1500".to_owned(),
+                host_node_id: Some(wall_id),
+                origin: [7.0, 0.0, 0.9],
+                phase: Some(NodePhase {
+                    created: PhaseId::NEW_CONSTRUCTION,
+                    demolished: Some(PhaseId(2)),
+                }),
+                ..PlaceInstanceSpec::default()
+            },
+            actor.clone(),
+            7,
+        )?;
+        let (_, win_p2) = catalog.place_instance(
+            &mut bus2,
+            PlaceInstanceSpec {
+                name: Some("Phase2-Win".to_owned()),
+                family_id: "window-casement".to_owned(),
+                type_id: "1200x1500".to_owned(),
+                host_node_id: Some(wall_id),
+                origin: [7.0, 0.0, 0.9],
+                phase: Some(NodePhase {
+                    created: PhaseId(2),
+                    demolished: None,
+                }),
+                ..PlaceInstanceSpec::default()
+            },
+            actor,
+            8,
+        )?;
+        assert!(bus2.graph().get(win_p2.node_id).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn purge_unused_types_removes_custom_types_while_protecting_starters_and_protected()
+    -> Result<(), PigError> {
+        let mut catalog = FamilyCatalog::with_starter_library();
+        let starter_ids = starter_family_ids();
+        assert_eq!(starter_ids.len(), 54);
+
+        let custom_bench = FamilyDefinition {
+            family_id: "custom-reception-desk".to_owned(),
+            name: "Custom Reception Desk".to_owned(),
+            category: FamilyCategory::Furniture,
+            hosted: false,
+            parameter_specs: vec![
+                FamilyParamSpec {
+                    name: "width_m".to_owned(),
+                    kind: FamilyParamKind::LengthM,
+                    is_type_parameter: true,
+                    default_value: FamilyParamValue::LengthM(2.4),
+                    formula: None,
+                },
+                FamilyParamSpec {
+                    name: "depth_m".to_owned(),
+                    kind: FamilyParamKind::LengthM,
+                    is_type_parameter: true,
+                    default_value: FamilyParamValue::LengthM(0.9),
+                    formula: None,
+                },
+                FamilyParamSpec {
+                    name: "height_m".to_owned(),
+                    kind: FamilyParamKind::LengthM,
+                    is_type_parameter: true,
+                    default_value: FamilyParamValue::LengthM(1.1),
+                    formula: None,
+                },
+            ],
+            types: BTreeMap::from([
+                (
+                    "used-type".to_owned(),
+                    FamilyType {
+                        type_id: "used-type".to_owned(),
+                        name: "Used Desk".to_owned(),
+                        parameters: BTreeMap::new(),
+                    },
+                ),
+                (
+                    "protected-unused".to_owned(),
+                    FamilyType {
+                        type_id: "protected-unused".to_owned(),
+                        name: "Protected Desk".to_owned(),
+                        parameters: BTreeMap::new(),
+                    },
+                ),
+                (
+                    "dead-type".to_owned(),
+                    FamilyType {
+                        type_id: "dead-type".to_owned(),
+                        name: "Unused Desk".to_owned(),
+                        parameters: BTreeMap::new(),
+                    },
+                ),
+            ]),
+        };
+        catalog.register_family(custom_bench)?;
+
+        let orphan_custom = FamilyDefinition {
+            family_id: "custom-orphan-sign".to_owned(),
+            name: "Unused Custom Sign".to_owned(),
+            category: FamilyCategory::GenericModel,
+            hosted: false,
+            parameter_specs: vec![FamilyParamSpec {
+                name: "width_m".to_owned(),
+                kind: FamilyParamKind::LengthM,
+                is_type_parameter: true,
+                default_value: FamilyParamValue::LengthM(0.6),
+                formula: None,
+            }],
+            types: BTreeMap::from([(
+                "v1".to_owned(),
+                FamilyType {
+                    type_id: "v1".to_owned(),
+                    name: "Sign V1".to_owned(),
+                    parameters: BTreeMap::new(),
+                },
+            )]),
+        };
+        catalog.register_family(orphan_custom)?;
+
+        let mut bus = CommandBus::new();
+        let actor = ActorId::new("template-maintainer");
+        let _ = catalog.place_instance(
+            &mut bus,
+            PlaceInstanceSpec {
+                family_id: "custom-reception-desk".to_owned(),
+                type_id: "used-type".to_owned(),
+                origin: [1.0, 1.0, 0.0],
+                ..PlaceInstanceSpec::default()
+            },
+            actor,
+            1,
+        )?;
+
+        let protected = BTreeSet::from([(
+            "custom-reception-desk".to_owned(),
+            "protected-unused".to_owned(),
+        )]);
+        let report = catalog.purge_unused_types(true, &protected);
+
+        assert_eq!(
+            report.removed_types,
+            vec![
+                ("custom-orphan-sign".to_owned(), "v1".to_owned(),),
+                ("custom-reception-desk".to_owned(), "dead-type".to_owned(),),
+            ]
+        );
+        assert_eq!(
+            report.removed_families,
+            vec!["custom-orphan-sign".to_owned()]
+        );
+        assert!(report.protected_count > 54 * 2);
+
+        // All 54 starter families survived, custom used + protected types survived.
+        for sid in &starter_ids {
+            assert!(catalog.family(sid).is_some(), "starter family '{sid}' lost");
+        }
+        let custom_kept = catalog
+            .family("custom-reception-desk")
+            .ok_or_else(|| PigError::InvalidParameter("missing custom family".to_owned()))?;
+        assert!(custom_kept.types.contains_key("used-type"));
+        assert!(custom_kept.types.contains_key("protected-unused"));
+        assert!(!custom_kept.types.contains_key("dead-type"));
+        assert!(catalog.family("custom-orphan-sign").is_none());
         Ok(())
     }
 }

@@ -2,7 +2,8 @@
 
 use aecr_cost::{ElementInput, ElementKind, WallTakeoff, WorkSection};
 use aecr_pig::{
-    ContentHash, DatumAnchor, ElementGuid, NodeId, NodeKind, NodePayload, PigGraph, PigNode,
+    ContentHash, DatumAnchor, ElementGuid, NodeId, NodeKind, NodePayload, NodePhase, PhaseId,
+    PigGraph, PigNode,
 };
 use cadr::brep::{BrepModel, EvolutionHistory, SolidId, TopologyReport};
 use serde::{Deserialize, Serialize};
@@ -142,6 +143,9 @@ pub struct WallSpec {
     pub work_section: WorkSection,
     /// Schedule rate code referencing the active rate book.
     pub rate_code: String,
+    /// Optional construction and demolition phase lifecycle for this wall.
+    #[serde(default)]
+    pub phase: Option<NodePhase>,
 }
 
 impl WallSpec {
@@ -222,23 +226,7 @@ impl WallSpec {
             opening.validate_in_wall(len, self.height_m)?;
         }
 
-        for (i, a) in self.openings.iter().enumerate() {
-            let a_s0 = a.offset_along_m;
-            let a_s1 = a.offset_along_m + a.width_m;
-            for b in self.openings.iter().skip(i + 1) {
-                let b_s0 = b.offset_along_m;
-                let b_s1 = b.offset_along_m + b.width_m;
-                let s_overlap = a_s0 < b_s1 - OVERLAP_TOL && b_s0 < a_s1 - OVERLAP_TOL;
-                let z_overlap =
-                    a.sill_m < b.head_m - OVERLAP_TOL && b.sill_m < a.head_m - OVERLAP_TOL;
-                if a.id == b.id || (s_overlap && z_overlap) {
-                    return Err(ArchError::OverlappingOpenings {
-                        a: a.id.clone(),
-                        b: b.id.clone(),
-                    });
-                }
-            }
-        }
+        validate_openings_overlap(&self.openings)?;
 
         Ok(())
     }
@@ -277,6 +265,22 @@ impl WallSpec {
     /// Builds the exact rational B-Rep solid for this wall with all hosted openings subtracted,
     /// checking manifoldness and Euler-Poincare invariants.
     pub fn build_brep(&self) -> Result<BuiltWall, ArchError> {
+        let active: Vec<&OpeningSpec> = self.openings.iter().collect();
+        self.build_brep_with_openings(&active)
+    }
+
+    /// Builds the exact rational B-Rep solid for this wall subtracting only hosted openings active
+    /// in `active_phase`, checking manifoldness and Euler-Poincare invariants.
+    pub fn build_brep_for_phase(&self, active_phase: PhaseId) -> Result<BuiltWall, ArchError> {
+        let active: Vec<&OpeningSpec> = self
+            .openings
+            .iter()
+            .filter(|opening| opening.is_active_in_phase(active_phase))
+            .collect();
+        self.build_brep_with_openings(&active)
+    }
+
+    fn build_brep_with_openings(&self, openings: &[&OpeningSpec]) -> Result<BuiltWall, ArchError> {
         self.validate()?;
         let poly = self.footprint_polygon_2d()?;
         let thickness = self.assembly.total_thickness_m();
@@ -285,18 +289,13 @@ impl WallSpec {
         let base_solid =
             make_prism_at(&mut base_model, &poly, self.base_elevation_m, self.height_m)?;
 
-        let mut cutters = Vec::with_capacity(self.openings.len());
-        for opening in &self.openings {
-            let (cutter_poly, z_base, cutter_h) = opening.cutter_polygon_and_z(
-                self.start,
-                self.end,
-                self.base_elevation_m,
-                thickness,
-            )?;
-            let mut cutter_model = BrepModel::new();
-            let cutter_solid = make_prism_at(&mut cutter_model, &cutter_poly, z_base, cutter_h)?;
-            cutters.push((cutter_model, cutter_solid));
-        }
+        let cutters = build_opening_cutters(
+            self.start,
+            self.end,
+            self.base_elevation_m,
+            thickness,
+            openings,
+        )?;
 
         let (model, solid, histories) = subtract_cutters(base_model, base_solid, &cutters)?;
         let report = model.check_manifold_and_euler(solid)?;
@@ -372,6 +371,55 @@ impl WallSpec {
         }
         inputs
     }
+}
+
+pub(crate) fn phases_overlap(a: Option<NodePhase>, b: Option<NodePhase>) -> bool {
+    match (a, b) {
+        (Some(pa), Some(pb)) => {
+            let a_before_b = pa.demolished.is_some_and(|d| d <= pb.created);
+            let b_before_a = pb.demolished.is_some_and(|d| d <= pa.created);
+            !(a_before_b || b_before_a)
+        }
+        _ => true,
+    }
+}
+
+pub(crate) fn validate_openings_overlap(openings: &[OpeningSpec]) -> Result<(), ArchError> {
+    for (i, a) in openings.iter().enumerate() {
+        let a_s0 = a.offset_along_m;
+        let a_s1 = a.offset_along_m + a.width_m;
+        for b in openings.iter().skip(i + 1) {
+            let b_s0 = b.offset_along_m;
+            let b_s1 = b.offset_along_m + b.width_m;
+            let s_overlap = a_s0 < b_s1 - OVERLAP_TOL && b_s0 < a_s1 - OVERLAP_TOL;
+            let z_overlap = a.sill_m < b.head_m - OVERLAP_TOL && b.sill_m < a.head_m - OVERLAP_TOL;
+            if a.id == b.id || (s_overlap && z_overlap && phases_overlap(a.phase, b.phase)) {
+                return Err(ArchError::OverlappingOpenings {
+                    a: a.id.clone(),
+                    b: b.id.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn build_opening_cutters(
+    start: [f64; 2],
+    end: [f64; 2],
+    base_elevation_m: f64,
+    thickness_m: f64,
+    openings: &[&OpeningSpec],
+) -> Result<Vec<(BrepModel, SolidId)>, ArchError> {
+    let mut cutters = Vec::with_capacity(openings.len());
+    for opening in openings {
+        let (cutter_poly, z_base, cutter_h) =
+            opening.cutter_polygon_and_z(start, end, base_elevation_m, thickness_m)?;
+        let mut cutter_model = BrepModel::new();
+        let cutter_solid = make_prism_at(&mut cutter_model, &cutter_poly, z_base, cutter_h)?;
+        cutters.push((cutter_model, cutter_solid));
+    }
+    Ok(cutters)
 }
 
 pub(crate) fn resolve_level_anchor(
@@ -455,7 +503,8 @@ mod tests {
     };
     use aecr_cost::{BoqCompiler, RateBook, RegionCode};
     use aecr_pig::{
-        ContentHash, DatumAnchor, ElementGuid, NodeId, NodeKind, NodePayload, PigGraph, PigNode,
+        ContentHash, DatumAnchor, ElementGuid, NodeId, NodeKind, NodePayload, NodePhase, PhaseId,
+        PigGraph, PigNode,
     };
 
     use super::{LayerFunction, WallAssembly, WallLayer, WallSpec};
@@ -497,6 +546,7 @@ mod tests {
             head_m: 2.1,
             frame_depth_m: 0.155,
             rate_code: "ISO-DOOR-TIMBER".to_owned(),
+            phase: None,
         };
 
         let window = OpeningSpec {
@@ -513,6 +563,7 @@ mod tests {
             head_m: 2.1,
             frame_depth_m: 0.10,
             rate_code: "ISO-WIN-ALUM".to_owned(),
+            phase: None,
         };
 
         WallSpec {
@@ -533,6 +584,7 @@ mod tests {
             openings: vec![window, door],
             work_section: aecr_cost::WorkSection::BrickworkAndBlockwork,
             rate_code: "ISO-BRK-115".to_owned(),
+            phase: None,
         }
     }
 
@@ -653,5 +705,107 @@ mod tests {
             empty_asm.build_brep(),
             Err(ArchError::InvalidLayerAssembly(_))
         ));
+    }
+
+    #[test]
+    fn phased_openings_overlap_and_build_brep_for_phase() -> Result<(), ArchError> {
+        let mut wall = sample_wall();
+        wall.openings.clear();
+
+        let existing_door = OpeningSpec {
+            id: "DR-OLD".to_owned(),
+            guid: ElementGuid::from_seed(b"phased-door-old"),
+            host_wall_id: "WALL-01".to_owned(),
+            kind: OpeningKind::Door {
+                swing: DoorSwing::LeftIn,
+                is_main_entrance: true,
+                leaf_clear_width_mm: 920.0,
+            },
+            offset_along_m: 1.5,
+            width_m: 1.0,
+            sill_m: 0.0,
+            head_m: 2.1,
+            frame_depth_m: 0.155,
+            rate_code: "ISO-DOOR-TIMBER".to_owned(),
+            phase: Some(NodePhase {
+                created: PhaseId::EXISTING,
+                demolished: Some(PhaseId::NEW_CONSTRUCTION),
+            }),
+        };
+
+        let new_window_same_span = OpeningSpec {
+            id: "WIN-NEW".to_owned(),
+            guid: ElementGuid::from_seed(b"phased-win-new"),
+            host_wall_id: "WALL-01".to_owned(),
+            kind: OpeningKind::Window {
+                glazing_ratio: 0.85,
+                openable_vent_ratio: 0.50,
+            },
+            offset_along_m: 1.5,
+            width_m: 1.4,
+            sill_m: 0.9,
+            head_m: 2.1,
+            frame_depth_m: 0.10,
+            rate_code: "ISO-WIN-ALUM".to_owned(),
+            phase: Some(NodePhase {
+                created: PhaseId::NEW_CONSTRUCTION,
+                demolished: Some(PhaseId(2)),
+            }),
+        };
+
+        // Same-phase overlapping openings must be rejected.
+        let mut same_phase_wall = wall.clone();
+        let mut overlap_same = new_window_same_span.clone();
+        overlap_same.id = "WIN-SAME-PHASE".to_owned();
+        same_phase_wall.openings = vec![new_window_same_span.clone(), overlap_same];
+        assert!(matches!(
+            same_phase_wall.validate(),
+            Err(ArchError::OverlappingOpenings { .. })
+        ));
+
+        // Unphased + phased overlapping openings must be rejected.
+        let mut mixed_phase_wall = wall.clone();
+        let mut unphased = new_window_same_span.clone();
+        unphased.id = "WIN-UNPHASED".to_owned();
+        unphased.phase = None;
+        mixed_phase_wall.openings = vec![new_window_same_span.clone(), unphased];
+        assert!(matches!(
+            mixed_phase_wall.validate(),
+            Err(ArchError::OverlappingOpenings { .. })
+        ));
+
+        // Non-overlapping phases (demolished at NEW_CONSTRUCTION, replacement created at NEW_CONSTRUCTION) pass.
+        wall.openings = vec![existing_door, new_window_same_span];
+        wall.validate()?;
+
+        let built_existing = wall.build_brep_for_phase(PhaseId::EXISTING)?;
+        let rep_existing = built_existing
+            .model
+            .check_manifold_and_euler(built_existing.solid)?;
+        // Floor-flush door creates a U-notch along the bottom edge (genus 0), while subtracting its exact volume.
+        assert_eq!(rep_existing.genus, 0);
+        assert_eq!(rep_existing.inner_loops, 0);
+        assert_eq!(built_existing.histories.len(), 1);
+        let expected_vol_existing = (6.0 * 3.0 - 1.0 * 2.1) * 0.155;
+        assert!((rep_existing.volume - expected_vol_existing).abs() < 1e-9);
+
+        let built_new = wall.build_brep_for_phase(PhaseId::NEW_CONSTRUCTION)?;
+        let rep_new = built_new.model.check_manifold_and_euler(built_new.solid)?;
+        assert_eq!(rep_new.genus, 1);
+        assert_eq!(rep_new.inner_loops, 2);
+        assert_eq!(built_new.histories.len(), 1);
+        let expected_vol_new = (6.0 * 3.0 - 1.4 * 1.2) * 0.155;
+        assert!((rep_new.volume - expected_vol_new).abs() < 1e-9);
+
+        // In Phase 2, both phased openings are demolished -> solid wall with 0 cutouts.
+        let built_phase2 = wall.build_brep_for_phase(PhaseId(2))?;
+        let rep_phase2 = built_phase2
+            .model
+            .check_manifold_and_euler(built_phase2.solid)?;
+        assert_eq!(rep_phase2.genus, 0);
+        assert_eq!(rep_phase2.inner_loops, 0);
+        assert!(built_phase2.histories.is_empty());
+        assert!((rep_phase2.volume - 6.0 * 3.0 * 0.155).abs() < 1e-9);
+        Ok(())
     }
 }

@@ -85,6 +85,7 @@ fn build_arch_ifc(wall_guid: &ElementGuid) -> Result<Vec<u8>, CoordinationError>
         openings: Vec::new(),
         work_section: WorkSection::BrickworkAndBlockwork,
         rate_code: "ISO-CONC-200".to_owned(),
+        phase: None,
     };
     let wall_node = wall
         .to_pig_node(NodeId(2), vec![NodeId(1)])

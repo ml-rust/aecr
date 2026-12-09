@@ -20,17 +20,19 @@ pub mod sketch_family;
 pub mod snap;
 #[cfg(feature = "store")]
 pub mod store;
+pub mod template;
 pub mod verify;
+pub mod view;
 
 pub use algebraic::{
     AlgebraicCheckConfig, AlgebraicCheckReport, evaluate_algebraic_code_checks,
     run_tier1_algebraic_code_check,
 };
 pub use bim_context::{
-    DesignOption, DesignOptionFilter, DesignOptionId, DesignOptionSetId, NodeBimMeta, NodePhase,
-    PhaseDefinition, PhaseFilter, PhaseGraphicStatus, PhaseId, ProjectBimContext,
+    DesignOption, DesignOptionFilter, DesignOptionId, DesignOptionSetId, ElementPhase, NodeBimMeta,
+    NodePhase, PhaseDefinition, PhaseFilter, PhaseGraphicStatus, PhaseId, ProjectBimContext,
     SharedCoordinates, ViewBimFilter, WorksetDefinition, WorksetId, WorksetLoadFilter,
-    default_phases, evaluate_phase_status,
+    default_phases, evaluate_phase_status, phases_overlap,
 };
 pub use bridge::{CachedSolid, CadrGeometryCache, Mat4, eval_node_world_matrices};
 pub use command::{Command, CommandBus, CommandRecord, ConflictResolution};
@@ -43,10 +45,10 @@ pub use error::PigError;
 pub use error::PigStoreError;
 pub use family::{
     ElementGroup, FamilyCatalog, FamilyCategory, FamilyDefinition, FamilyInstance, FamilyParamKind,
-    FamilyParamSpec, FamilyParamValue, FamilyType, GroupInstance, PlaceInstanceSpec,
-    TypePropagationReport,
+    FamilyParamSpec, FamilyParamValue, FamilyType, GroupInstance, PlaceInstanceSpec, PurgeReport,
+    TypePropagationReport, starter_family_ids,
 };
-pub use formula::evaluate_param_formula;
+pub use formula::{detect_formula_cycles, evaluate_param_formula, evaluate_param_formula_set};
 pub use graph::{
     NodeKind, NodePayload, PigGraph, PigNode, PigSnapshot, decode_msgpack, encode_msgpack,
 };
@@ -79,7 +81,15 @@ pub use store::{
     CURRENT_SCHEMA_VERSION, CompactionPolicy, EDGE_ANCHOR, EDGE_INPUT, EDGE_PLACEMENT_PARENT,
     InFlightDraft, MIN_SUPPORTED_SCHEMA_VERSION, MigrationReport, PigStore, StartupRecoveryReport,
 };
+pub use template::{
+    CURRENT_TEMPLATE_SCHEMA_VERSION, ProjectTemplate, TemplateLevel, TemplateViewFilter,
+};
 pub use verify::{
     CheckKind, Diagnostic, DiagnosticSeverity, VerificationPipeline, VerificationRecord,
     VerificationResult, VerificationState, VerificationTier, WaiverRecord,
+};
+pub use view::{
+    LevelCutPlaneFilter, PigViewKind, RoomBoundary, ViewAnnotation, WallBoundaryMode,
+    extract_room_boundary, extract_room_boundary_filtered, filter_annotations_for_view,
+    shoelace_polygon_area_m2, shoelace_signed_area_2d,
 };

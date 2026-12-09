@@ -7,9 +7,6 @@ use crate::error::PigError;
 /// Maximum nesting depth allowed in a single parametric expression.
 const MAX_EXPR_DEPTH: usize = 64;
 
-/// Maximum dependency chain depth allowed across interdependent parameter formulas.
-const MAX_FORMULA_CHAIN_DEPTH: usize = 64;
-
 #[derive(Debug, Clone, PartialEq)]
 enum Token {
     Number(f64),
@@ -421,22 +418,159 @@ pub fn evaluate_param_formula(expr: &str, params: &BTreeMap<String, f64>) -> Res
 fn extract_referenced_params(expr: &str) -> Result<Vec<String>, PigError> {
     let tokens = tokenize(expr)?;
     let mut refs = Vec::new();
-    for (idx, tok) in tokens.iter().enumerate() {
-        if let Token::Ident(name) = tok {
-            let is_call = matches!(tokens.get(idx + 1), Some(Token::LParen));
-            if !is_call {
-                refs.push(name.clone());
-            }
+    let mut iter = tokens.into_iter().peekable();
+    while let Some(tok) = iter.next() {
+        if let Token::Ident(name) = tok
+            && !matches!(iter.peek(), Some(Token::LParen))
+        {
+            refs.push(name);
         }
     }
     Ok(refs)
 }
 
+struct TarjanFrame {
+    node: usize,
+    edge_idx: usize,
+}
+
+struct FormulaGraphAnalysis<'a> {
+    keys: Vec<&'a String>,
+    sccs: Vec<Vec<usize>>,
+    cycles: Vec<Vec<String>>,
+}
+
+fn analyze_formula_dependencies<'a>(
+    formulas: &'a BTreeMap<String, String>,
+) -> Result<FormulaGraphAnalysis<'a>, PigError> {
+    let keys: Vec<&'a String> = formulas.keys().collect();
+    let n = keys.len();
+    if n == 0 {
+        return Ok(FormulaGraphAnalysis {
+            keys,
+            sccs: Vec::new(),
+            cycles: Vec::new(),
+        });
+    }
+
+    let mut key_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, &key) in keys.iter().enumerate() {
+        key_to_idx.insert(key.as_str(), idx);
+    }
+
+    let mut adj: Vec<Vec<usize>> = Vec::with_capacity(n);
+    let mut has_self_loop: Vec<bool> = vec![false; n];
+    for (u, &key) in keys.iter().enumerate() {
+        let expr = formulas.get(key.as_str()).ok_or_else(|| {
+            PigError::InvalidParameter(format!("missing formula definition for '{key}'"))
+        })?;
+        let refs = extract_referenced_params(expr)?;
+        let mut deps = BTreeSet::new();
+        for dep in refs {
+            if let Some(&v) = key_to_idx.get(dep.as_str()) {
+                if v == u {
+                    has_self_loop[u] = true;
+                }
+                deps.insert(v);
+            }
+        }
+        adj.push(deps.into_iter().collect());
+    }
+
+    let mut index: Vec<Option<usize>> = vec![None; n];
+    let mut lowlink: Vec<usize> = vec![0; n];
+    let mut on_stack: Vec<bool> = vec![false; n];
+    let mut scc_stack: Vec<usize> = Vec::new();
+    let mut call_stack: Vec<TarjanFrame> = Vec::new();
+    let mut next_index = 0_usize;
+    let mut sccs: Vec<Vec<usize>> = Vec::new();
+    let mut cycles: Vec<Vec<String>> = Vec::new();
+
+    for start in 0..n {
+        if index[start].is_some() {
+            continue;
+        }
+        index[start] = Some(next_index);
+        lowlink[start] = next_index;
+        next_index += 1;
+        on_stack[start] = true;
+        scc_stack.push(start);
+        call_stack.push(TarjanFrame {
+            node: start,
+            edge_idx: 0,
+        });
+
+        while let Some(top) = call_stack.last() {
+            let u = top.node;
+            let edge_idx = top.edge_idx;
+            if let Some(&v) = adj[u].get(edge_idx) {
+                if let Some(frame) = call_stack.last_mut() {
+                    frame.edge_idx += 1;
+                }
+                if index[v].is_none() {
+                    index[v] = Some(next_index);
+                    lowlink[v] = next_index;
+                    next_index += 1;
+                    on_stack[v] = true;
+                    scc_stack.push(v);
+                    call_stack.push(TarjanFrame {
+                        node: v,
+                        edge_idx: 0,
+                    });
+                } else if on_stack[v]
+                    && let Some(v_idx) = index[v]
+                {
+                    lowlink[u] = lowlink[u].min(v_idx);
+                }
+            } else {
+                call_stack.pop();
+                if let Some(parent) = call_stack.last() {
+                    let p = parent.node;
+                    lowlink[p] = lowlink[p].min(lowlink[u]);
+                }
+                if Some(lowlink[u]) == index[u] {
+                    let mut component = Vec::new();
+                    while let Some(w) = scc_stack.pop() {
+                        on_stack[w] = false;
+                        component.push(w);
+                        if w == u {
+                            break;
+                        }
+                    }
+                    let is_cycle = component.len() > 1
+                        || (component.len() == 1 && has_self_loop[component[0]]);
+                    if is_cycle {
+                        let mut names: Vec<String> =
+                            component.iter().map(|&idx| keys[idx].clone()).collect();
+                        names.sort();
+                        cycles.push(names);
+                    }
+                    sccs.push(component);
+                }
+            }
+        }
+    }
+
+    cycles.sort();
+    Ok(FormulaGraphAnalysis { keys, sccs, cycles })
+}
+
+/// Detects cyclic dependencies in `formulas` using iterative Tarjan strongly connected components.
+///
+/// Returns each detected cycle (SCC of size > 1 or self-loop) with sorted parameter names in
+/// deterministic order. Returns an empty `Vec` when `formulas` forms a DAG.
+pub fn detect_formula_cycles(
+    formulas: &BTreeMap<String, String>,
+) -> Result<Vec<Vec<String>>, PigError> {
+    let analysis = analyze_formula_dependencies(formulas)?;
+    Ok(analysis.cycles)
+}
+
 /// Evaluates a map of potentially interdependent parameter formulas against `base_params`
-/// in deterministic topological order with cycle and depth guards.
+/// in deterministic topological order after iterative Tarjan SCC cycle validation.
 ///
 /// Returns the evaluated scalar value for every key present in `formulas`.
-pub(crate) fn evaluate_param_formula_set(
+pub fn evaluate_param_formula_set(
     base_params: &BTreeMap<String, f64>,
     formulas: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, f64>, PigError> {
@@ -448,73 +582,43 @@ pub(crate) fn evaluate_param_formula_set(
         }
     }
 
+    let analysis = analyze_formula_dependencies(formulas)?;
+    if !analysis.cycles.is_empty() {
+        let formatted: Vec<String> = analysis
+            .cycles
+            .iter()
+            .map(|cycle| cycle.join(", "))
+            .collect();
+        return Err(PigError::InvalidParameter(format!(
+            "cycle detected in parametric formulas: {}",
+            formatted.join("; ")
+        )));
+    }
+
     let mut resolved = base_params.clone();
     let mut evaluated = BTreeMap::new();
-    let mut visiting = BTreeSet::new();
 
-    for key in formulas.keys() {
-        eval_formula_key(
-            key,
-            formulas,
-            &mut resolved,
-            &mut evaluated,
-            &mut visiting,
-            0,
-        )?;
+    for component in &analysis.sccs {
+        let Some(&idx) = component.first() else {
+            continue;
+        };
+        let key = analysis.keys[idx];
+        let expr = formulas.get(key.as_str()).ok_or_else(|| {
+            PigError::InvalidParameter(format!("missing formula definition for '{key}'"))
+        })?;
+        let value = evaluate_param_formula(expr, &resolved)?;
+        resolved.insert(key.clone(), value);
+        evaluated.insert(key.clone(), value);
     }
 
     Ok(evaluated)
-}
-
-fn eval_formula_key(
-    key: &str,
-    formulas: &BTreeMap<String, String>,
-    resolved: &mut BTreeMap<String, f64>,
-    evaluated: &mut BTreeMap<String, f64>,
-    visiting: &mut BTreeSet<String>,
-    depth: usize,
-) -> Result<f64, PigError> {
-    if let Some(&val) = evaluated.get(key) {
-        return Ok(val);
-    }
-    if depth > MAX_FORMULA_CHAIN_DEPTH {
-        return Err(PigError::InvalidParameter(format!(
-            "parametric formula dependency depth exceeded limit of {MAX_FORMULA_CHAIN_DEPTH} at '{key}'"
-        )));
-    }
-    if !visiting.insert(key.to_owned()) {
-        return Err(PigError::InvalidParameter(format!(
-            "cycle detected in parametric formulas involving '{key}'"
-        )));
-    }
-
-    let expr = formulas.get(key).ok_or_else(|| {
-        PigError::InvalidParameter(format!("missing formula definition for '{key}'"))
-    })?;
-    let deps = extract_referenced_params(expr)?;
-    for dep in deps {
-        if dep == key {
-            return Err(PigError::InvalidParameter(format!(
-                "cycle detected in parametric formulas involving '{key}'"
-            )));
-        }
-        if formulas.contains_key(&dep) && !evaluated.contains_key(&dep) {
-            let _ = eval_formula_key(&dep, formulas, resolved, evaluated, visiting, depth + 1)?;
-        }
-    }
-
-    let value = evaluate_param_formula(expr, resolved)?;
-    visiting.remove(key);
-    resolved.insert(key.to_owned(), value);
-    evaluated.insert(key.to_owned(), value);
-    Ok(value)
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{evaluate_param_formula, evaluate_param_formula_set};
+    use super::{detect_formula_cycles, evaluate_param_formula, evaluate_param_formula_set};
     use crate::error::PigError;
 
     #[test]
@@ -595,6 +699,77 @@ mod tests {
         let mut self_cycle = BTreeMap::new();
         self_cycle.insert("a".to_owned(), "a * 2".to_owned());
         assert!(evaluate_param_formula_set(&base, &self_cycle).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn tarjan_scc_detects_2node_3node_self_loop_and_deep_cycles_deterministically()
+    -> Result<(), PigError> {
+        let base = BTreeMap::from([("seed".to_owned(), 1.0)]);
+
+        // Self-loop.
+        let self_loop = BTreeMap::from([("alpha".to_owned(), "alpha + 1".to_owned())]);
+        assert_eq!(
+            detect_formula_cycles(&self_loop)?,
+            vec![vec!["alpha".to_owned()]]
+        );
+        let err_self = evaluate_param_formula_set(&base, &self_loop)
+            .err()
+            .ok_or_else(|| {
+                PigError::InvalidParameter("expected self-loop cycle error".to_owned())
+            })?;
+        assert!(err_self.to_string().contains("alpha"));
+
+        // 2-node cycle with non-cyclic prefix.
+        let two_node = BTreeMap::from([
+            ("z_outer".to_owned(), "b + 2".to_owned()),
+            ("b".to_owned(), "a * 2".to_owned()),
+            ("a".to_owned(), "b + 1".to_owned()),
+        ]);
+        assert_eq!(
+            detect_formula_cycles(&two_node)?,
+            vec![vec!["a".to_owned(), "b".to_owned()]]
+        );
+        let err_two = evaluate_param_formula_set(&base, &two_node)
+            .err()
+            .ok_or_else(|| PigError::InvalidParameter("expected 2-node cycle error".to_owned()))?;
+        let msg_two = err_two.to_string();
+        assert!(msg_two.contains("a, b"), "unexpected error: {msg_two}");
+        assert!(!msg_two.contains("z_outer"), "non-cycle leaked: {msg_two}");
+
+        // 3-node cycle.
+        let three_node = BTreeMap::from([
+            ("p_c".to_owned(), "p_a + 1".to_owned()),
+            ("p_a".to_owned(), "p_b + 1".to_owned()),
+            ("p_b".to_owned(), "p_c + 1".to_owned()),
+        ]);
+        assert_eq!(
+            detect_formula_cycles(&three_node)?,
+            vec![vec!["p_a".to_owned(), "p_b".to_owned(), "p_c".to_owned(),]]
+        );
+        let err_three = evaluate_param_formula_set(&base, &three_node)
+            .err()
+            .ok_or_else(|| PigError::InvalidParameter("expected 3-node cycle error".to_owned()))?;
+        assert!(err_three.to_string().contains("p_a, p_b, p_c"));
+
+        // Deep 1500-node chain and 1500-node cycle run iteratively without stack overflow.
+        let mut deep_chain = BTreeMap::new();
+        deep_chain.insert("n_0000".to_owned(), "seed + 1".to_owned());
+        for i in 1..1500_usize {
+            deep_chain.insert(format!("n_{i:04}"), format!("n_{:04} + 1", i - 1));
+        }
+        assert!(detect_formula_cycles(&deep_chain)?.is_empty());
+        let deep_eval = evaluate_param_formula_set(&base, &deep_chain)?;
+        assert!((deep_eval["n_1499"] - 1501.0).abs() < 1e-12);
+
+        let mut deep_cycle = deep_chain;
+        deep_cycle.insert("n_0000".to_owned(), "n_1499 + 1".to_owned());
+        let cycles = detect_formula_cycles(&deep_cycle)?;
+        assert_eq!(cycles.len(), 1);
+        assert_eq!(cycles[0].len(), 1500);
+        assert_eq!(cycles[0][0], "n_0000");
+        assert_eq!(cycles[0][1499], "n_1499");
+        assert!(evaluate_param_formula_set(&base, &deep_cycle).is_err());
         Ok(())
     }
 }

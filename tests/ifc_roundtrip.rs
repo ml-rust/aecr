@@ -194,6 +194,7 @@ fn build_multi_discipline_fixture() -> Result<MultiFixture, AecrIfcError> {
                 head_m: 2.1,
                 frame_depth_m: 0.155,
                 rate_code: "ISO-DOOR-TIMBER".to_owned(),
+                phase: None,
             },
             OpeningSpec {
                 id: "WIN-01".to_owned(),
@@ -209,10 +210,12 @@ fn build_multi_discipline_fixture() -> Result<MultiFixture, AecrIfcError> {
                 head_m: 2.1,
                 frame_depth_m: 0.10,
                 rate_code: "ISO-WIN-ALUM".to_owned(),
+                phase: None,
             },
         ],
         work_section: WorkSection::BrickworkAndBlockwork,
         rate_code: "ISO-BRK-115".to_owned(),
+        phase: None,
     };
     g.insert_node(wall.to_pig_node(NodeId(6), vec![NodeId(1)])?)?;
 
@@ -851,6 +854,7 @@ fn export_millimetres_origin_shift_and_no_pset_roundtrip() -> Result<(), AecrIfc
         openings: Vec::new(),
         work_section: WorkSection::BrickworkAndBlockwork,
         rate_code: "ISO-BRK-DEFAULT".to_owned(),
+        phase: None,
     };
     g.insert_node(wall.to_pig_node(NodeId(2), vec![NodeId(1)])?)?;
 

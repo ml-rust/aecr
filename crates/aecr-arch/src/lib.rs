@@ -5,6 +5,7 @@
 
 pub mod curtain_wall;
 pub mod error;
+pub mod gable_wall;
 pub mod geom;
 pub mod opening;
 pub mod roof;
@@ -18,11 +19,12 @@ pub use curtain_wall::{
     build_curtain_wall_breps, curtain_wall_takeoff,
 };
 pub use error::ArchError;
+pub use gable_wall::GableWallSpec;
 pub use geom::{make_planar_polyhedron, make_prism_at, subtract_cutters};
 pub use opening::{DoorSwing, OpeningKind, OpeningSpec};
-pub use roof::{RoofEdge, RoofProfile, RoofSpec};
+pub use roof::{DormerKind, DormerRoofSpec, DormerSpec, RoofEdge, RoofProfile, RoofSpec};
 pub use slab::{BuiltSlab, SlabSpec, SlabVoid};
-pub use stair::{StairFlight, StairLanding, StairSpec};
+pub use stair::{StairFlight, StairLanding, StairSpec, WinderStairSpec, WinderTurnKind};
 pub use wall::{BuiltWall, LayerFunction, WallAssembly, WallLayer, WallSpec};
 pub use wall_join::{
     ArcWallSpec, LayerJoinTrim, LayerPriority, RevealWrapSpec, SlantedWallSpec, WallJoinKind,

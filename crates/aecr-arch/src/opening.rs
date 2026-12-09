@@ -2,7 +2,7 @@
 
 use aecr_codes::DoorInput;
 use aecr_cost::{ElementInput, ElementKind, FittingTakeoff, OpeningCutout, WorkSection};
-use aecr_pig::{ElementGuid, NodeId};
+use aecr_pig::{ElementGuid, NodeId, NodePhase, PhaseId};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ArchError;
@@ -71,6 +71,9 @@ pub struct OpeningSpec {
     pub frame_depth_m: f64,
     /// Schedule rate code for pricing the fitted door or window assembly.
     pub rate_code: String,
+    /// Optional construction and demolition phase lifecycle for this opening.
+    #[serde(default)]
+    pub phase: Option<NodePhase>,
 }
 
 impl OpeningSpec {
@@ -174,6 +177,18 @@ impl OpeningSpec {
         }
 
         Ok((poly, z_base, height))
+    }
+
+    /// Returns `true` when this opening exists at the completion of `active_phase`.
+    pub fn is_active_in_phase(&self, active_phase: PhaseId) -> bool {
+        match self.phase {
+            None => true,
+            Some(p) => {
+                p.created <= active_phase
+                    && p.demolished
+                        .is_none_or(|demolished| demolished > active_phase)
+            }
+        }
     }
 
     /// Converts a door opening into an [`aecr_codes::DoorInput`]; returns `None` for windows.
@@ -315,6 +330,7 @@ mod tests {
             head_m: 2.1,
             frame_depth_m: 0.15,
             rate_code: "ISO-DOOR-TIMBER".to_owned(),
+            phase: None,
         }
     }
 
@@ -372,6 +388,7 @@ mod tests {
             head_m: 2.1,
             frame_depth_m: 0.10,
             rate_code: "ISO-WIN-ALUM".to_owned(),
+            phase: None,
         };
         assert!(win.to_code_door_input(None).is_none());
         let (light, vent) = win.daylight_vent_areas_m2();

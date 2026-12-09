@@ -181,6 +181,21 @@ impl CommandBus {
                 "command batch must contain at least one command".to_owned(),
             ));
         }
+        self.apply_batch_with_meta(actor, timestamp_utc_ns, commands, Vec::new())
+    }
+
+    pub(crate) fn apply_batch_with_meta(
+        &mut self,
+        actor: ActorId,
+        timestamp_utc_ns: u64,
+        commands: Vec<Command>,
+        meta_updates: Vec<(NodeId, NodeBimMeta)>,
+    ) -> Result<CommandRecord, PigError> {
+        if commands.is_empty() && meta_updates.is_empty() {
+            return Err(PigError::InvalidParameter(
+                "command batch must contain at least one command or metadata update".to_owned(),
+            ));
+        }
 
         let pre_revision = self.graph.revision();
         let pre_root_hash = self.graph.root_hash();
@@ -192,6 +207,14 @@ impl CommandBus {
         let mut pre_dirty: BTreeMap<NodeId, bool> = BTreeMap::new();
         let mut seeds: BTreeSet<NodeId> = BTreeSet::new();
         let mut affected: BTreeSet<NodeId> = BTreeSet::new();
+
+        for (id, _) in &meta_updates {
+            pre_node_meta
+                .entry(*id)
+                .or_insert_with(|| self.graph.bim_context().node_meta.get(id).copied());
+            seeds.insert(*id);
+            affected.insert(*id);
+        }
 
         for cmd in &commands {
             if let Some(target_id) = command_target_id(cmd) {
@@ -229,6 +252,23 @@ impl CommandBus {
                 for downstream_id in self.graph.transitive_downstream_from(&[target_id]) {
                     affected.insert(downstream_id);
                 }
+            }
+        }
+
+        for (id, meta) in meta_updates {
+            if self.graph.get(id).is_none() {
+                rollback_batch(
+                    &mut self.graph,
+                    pre_nodes,
+                    pre_node_meta,
+                    pre_dirty,
+                    old_shared_coords,
+                );
+                return Err(PigError::NodeNotFound(id));
+            }
+            self.graph.apply_node_meta_raw(id, Some(meta));
+            for downstream_id in self.graph.transitive_downstream_from(&[id]) {
+                affected.insert(downstream_id);
             }
         }
 

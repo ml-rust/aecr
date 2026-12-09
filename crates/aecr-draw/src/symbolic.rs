@@ -896,6 +896,7 @@ mod tests {
             openings,
             work_section: WorkSection::BrickworkAndBlockwork,
             rate_code: "ISO-COMP-300".to_owned(),
+            phase: None,
         }
     }
 
@@ -915,6 +916,7 @@ mod tests {
             head_m: 2.1,
             frame_depth_m: 0.15,
             rate_code: "ISO-DR".to_owned(),
+            phase: None,
         }
     }
 
@@ -933,6 +935,7 @@ mod tests {
             head_m,
             frame_depth_m: 0.12,
             rate_code: "ISO-WIN".to_owned(),
+            phase: None,
         }
     }
 

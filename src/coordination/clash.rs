@@ -1164,6 +1164,7 @@ mod tests {
             openings: Vec::new(),
             work_section: WorkSection::ConcreteWork,
             rate_code: "ISO-CONC".to_owned(),
+            phase: None,
         };
         g.insert_node(
             wall.to_pig_node(NodeId(2), vec![NodeId(1)])

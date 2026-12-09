@@ -143,6 +143,7 @@ fn build_floor_plan_sheet(
             openings: Vec::new(),
             work_section: WorkSection::ConcreteWork,
             rate_code: "RC-EXT-250".to_owned(),
+            phase: None,
         })
         .collect();
 
@@ -362,6 +363,7 @@ fn author_issue_revise_reissue_two_storey_building() -> TestResult {
             origin: [3.0, 0.0, 0.0],
             rotation_rad: 0.0,
             flipped: false,
+            phase: None,
             instance_overrides: BTreeMap::from([(
                 "mark".to_owned(),
                 FamilyParamValue::Text("D-101".to_owned()),
@@ -383,6 +385,7 @@ fn author_issue_revise_reissue_two_storey_building() -> TestResult {
             origin: [8.0, 0.0, 0.9],
             rotation_rad: 0.0,
             flipped: false,
+            phase: None,
             instance_overrides: BTreeMap::new(),
         },
         actor(),
@@ -401,6 +404,7 @@ fn author_issue_revise_reissue_two_storey_building() -> TestResult {
             origin: [0.0, 0.0, 0.0],
             rotation_rad: 0.0,
             flipped: false,
+            phase: None,
             instance_overrides: BTreeMap::new(),
         },
         actor(),
@@ -419,6 +423,7 @@ fn author_issue_revise_reissue_two_storey_building() -> TestResult {
             origin: [6.0, 0.0, 0.0],
             rotation_rad: 0.0,
             flipped: false,
+            phase: None,
             instance_overrides: BTreeMap::new(),
         },
         actor(),
