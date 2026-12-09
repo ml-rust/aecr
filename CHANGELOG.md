@@ -7,6 +7,21 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-09
+
+### Added
+
+- `aecr-draw`: add 3D `ScopeBox` crop synchronization across Plans/RCPs/Sections with geometric Cyrus-Beck/Sutherland-Hodgman clipping and SVG `<clipPath>` export (`scope_box`), associative `DimensionSnapTarget` + section/elevation chains + editable `TemporaryDimension` + 3-tier exterior/room auto-dimensioning (`dimension`), parametric Door & Window schedules with live vector elevation/plan/section SVG thumbnails (`opening_schedule`), and Sanitary Sewerage L-Section & Manhole Schedule sheets (`sewerage_sheets` + root `aecr::civil_draw` bridge).
+- `aecr-arch`: add rule-driven timber/steel wall, floor, and roof purlin framing generators with opening headers/cripples, B-Rep solids, and stock-bar `FramingCutList` BOQ export (`framing`), plus lumen-method room lighting grid, wall device placement, and `SwitchGroupLink` authoring (`electrical`).
+- `aecr-pig`: add port-based MEP equipment families (`MepPortSpec`, `check_port_compatibility`), IPC 2024 / EN 806-3 fixture-unit plumbing pipe tree sizing (`size_plumbing_pipe_tree`), ASHRAE/EN 13779 duct fitting `zeta` losses on equal-friction duct trees, and greedy-LPT electrical phase balancing + cumulative voltage-drop `PanelSchedule` evaluation.
+- `aecr-codes`: add schema-validated JSON/TOML layered building code amendments (`Base -> NationalAnnex -> MunicipalOrUtility -> Project` with per-field provenance and `#[serde(deny_unknown_fields)]`), `MepCodeLimits`, and embedded `MepSizingTables::builtin_iso()` (`layered`).
+- `docs/verification`: add public `<0.5%` structural verification dossier (`tests/structural_verification_dossier.rs`, `docs/verification/`) covering 2D/3D frames, 16x16 MITC4 Kirchhoff plate, P-Delta, modal eigenvalues, EC2/EC3/ACI 318/BS 8666:2020, plus CI gates for structural sign conventions (`tests/structural_sign_conventions.rs`) and zero leaked `{placeholder}` tokens (`tests/report_hygiene.rs`).
+
+### Changed
+
+- `aecr-draw`: add `scope_box` and `crop_annotation_mode` fields to `SheetViewport`, `scope_box_id` to `ViewSpec`, and `clip_regions` to `EvaluatedSheet`. Populate defaults on existing struct literals.
+- `aecr-pig`: add `fittings`, `aspect_ratio`, `max_velocity_m_s`, and `terminal_pressure_drop_pa` (`#[serde(default)]`) to `PigPhysicsSpec::MepDuctSection`.
+
 ## [0.20.0] - 2026-12-09
 
 ### Added
