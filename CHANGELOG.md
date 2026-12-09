@@ -7,6 +7,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-09
+
+### Added
+
+- `aecr-pig`: add `SketchFormOp` (`Extrude`, `Revolve`, `Sweep`, `Loft`, `VoidCut`) Euler-manifold B-Rep builders (`BuiltFamilyForm`), `Coincident`/`Parallel`/`Angle` constraints with `SketchDofReport` (`sketch_family`), `adaptive_points` placement on `PlaceInstanceSpec`/`FamilyInstance`, and `.aecrf` family packages (`AecrfPackage` in `family`).
+- `aecr-arch`: add interactive curtain-wall bay split/merge, mullion overrides, and door panel replacement (`curtain_wall`), plus `OpeningKind::Skylight` and roof/slab hosted `SkylightSpec` Boolean cutouts and takeoff (`opening`, `roof`, `slab`).
+- `aecr-civil`: add pure-Rust ASCII DXF 3D contour-to-TIN importer (`dxf_contour`) and `GradingPad::balance_cut_fill` (`tin`).
+
+### Changed
+
+- `aecr-pig`, `aecr-arch`: add `adaptive_points` to `PlaceInstanceSpec`/`FamilyInstance`, `merged_cells`/`mullion_overrides` to `CurtainWallSpec`, and `skylights` to `RoofSpec`/`SlabSpec` (`#[serde(default)]`). Populate defaults on existing struct literals.
+
 ## [0.25.0] - 2026-12-09
 
 ### Added
