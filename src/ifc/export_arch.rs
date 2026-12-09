@@ -361,6 +361,7 @@ fn export_wall_opening(
     let (entity_type, predefined, style_enum) = match &opening.kind {
         OpeningKind::Door { swing, .. } => ("IFCDOOR", "DOOR", door_swing_to_ifc(*swing)),
         OpeningKind::Window { .. } => ("IFCWINDOW", "WINDOW", "SINGLE_PANEL"),
+        OpeningKind::Skylight => ("IFCWINDOW", "SKYLIGHT", "SINGLE_PANEL"),
     };
     let fill_id = ctx.builder.document_mut().add_simple(
         entity_type,

@@ -11,6 +11,7 @@ use crate::error::ArchError;
 use crate::geom::{
     make_prism_at, polygon_area_and_perimeter_2d, subtract_cutters, validate_simple_polygon_2d,
 };
+use crate::opening::SkylightSpec;
 use crate::wall::resolve_level_anchor;
 
 const VOID_CUTTER_MARGIN_M: f64 = 0.10;
@@ -60,6 +61,9 @@ pub struct SlabSpec {
     pub rate_code: String,
     /// Optional schedule rate code for soffit and edge formwork (`"ISO-FORM-SOFFIT"`).
     pub formwork_rate_code: Option<String>,
+    /// Hosted roof/floor skylights subtracted from the slab solid and emitted as glazing items.
+    #[serde(default)]
+    pub skylights: Vec<SkylightSpec>,
 }
 
 impl SlabSpec {
@@ -100,11 +104,22 @@ impl SlabSpec {
             }
             let _ = validate_simple_polygon_2d(&void.polygon_2d)?;
         }
+        for skylight in &self.skylights {
+            skylight.validate()?;
+        }
         Ok(())
     }
 
-    /// Extrudes `[elevation_m - thickness_m, elevation_m]`, subtracts all voids cleanly, and
-    /// verifies manifoldness and Euler-Poincare invariants.
+    /// Returns total horizontal skylight daylight area hosted by this slab in square meters (`m2`).
+    pub fn skylight_daylight_area_m2(&self) -> f64 {
+        self.skylights
+            .iter()
+            .map(SkylightSpec::daylight_area_m2)
+            .sum()
+    }
+
+    /// Extrudes `[elevation_m - thickness_m, elevation_m]`, subtracts all voids and hosted
+    /// skylights cleanly, and verifies manifoldness and Euler-Poincare invariants.
     pub fn build_brep(&self) -> Result<BuiltSlab, ArchError> {
         self.validate()?;
         let z_base = self.elevation_m - self.thickness_m;
@@ -115,11 +130,21 @@ impl SlabSpec {
 
         let cutter_z = z_base - VOID_CUTTER_MARGIN_M;
         let cutter_h = self.thickness_m + 2.0 * VOID_CUTTER_MARGIN_M;
-        let mut cutters = Vec::with_capacity(self.voids.len());
+        let mut cutters = Vec::with_capacity(self.voids.len() + self.skylights.len());
         for void in &self.voids {
             let mut cutter_model = BrepModel::new();
             let cutter_solid =
                 make_prism_at(&mut cutter_model, &void.polygon_2d, cutter_z, cutter_h)?;
+            cutters.push((cutter_model, cutter_solid));
+        }
+        for skylight in &self.skylights {
+            let mut cutter_model = BrepModel::new();
+            let cutter_solid = make_prism_at(
+                &mut cutter_model,
+                &skylight.footprint_2d(),
+                cutter_z,
+                cutter_h,
+            )?;
             cutters.push((cutter_model, cutter_solid));
         }
 
@@ -150,18 +175,22 @@ impl SlabSpec {
         })
     }
 
-    /// Emits building concrete (`m3`) and optional formwork (`m2`) [`ElementInput`] items with
-    /// void cutouts evaluated under the configured opening deduction threshold.
+    /// Emits building concrete (`m3`), optional formwork (`m2`), and hosted skylight glazing (`m2`)
+    /// [`ElementInput`] items with void and skylight cutouts evaluated under the configured opening
+    /// deduction threshold.
     pub fn to_cost_inputs(&self, node_id: Option<NodeId>) -> Vec<ElementInput> {
         let (area_m2, perimeter_m) =
             polygon_area_and_perimeter_2d(&self.boundary_2d).unwrap_or((0.0, 0.0));
-        let voids: Vec<OpeningCutout> = self.voids.iter().map(void_to_opening_cutout).collect();
+        let mut voids: Vec<OpeningCutout> = self.voids.iter().map(void_to_opening_cutout).collect();
+        voids.extend(self.skylights.iter().map(SkylightSpec::to_opening_cutout));
 
-        let mut inputs = Vec::with_capacity(if self.formwork_rate_code.is_some() {
-            2
-        } else {
-            1
-        });
+        let mut inputs = Vec::with_capacity(
+            (if self.formwork_rate_code.is_some() {
+                2
+            } else {
+                1
+            }) + self.skylights.len(),
+        );
         inputs.push(ElementInput {
             element_id: self.id.clone(),
             node_id,
@@ -194,6 +223,10 @@ impl SlabSpec {
                     voids,
                 }),
             });
+        }
+
+        for skylight in &self.skylights {
+            inputs.push(skylight.to_cost_input(node_id));
         }
 
         inputs
@@ -232,11 +265,15 @@ fn bbox_dims(poly: &[[f64; 2]]) -> Option<(f64, f64)> {
 
 #[cfg(test)]
 mod tests {
-    use aecr_cost::{BoqCompiler, MeasureUnit, RateBook, RegionCode};
+    use aecr_cost::{
+        BoqCompiler, MeasureUnit, MeasurementConfig, RateBook, RegionCode, WorkSection,
+        measure_building,
+    };
     use aecr_pig::{DatumAnchor, ElementGuid, NodeId};
 
     use super::{SlabSpec, SlabVoid};
     use crate::error::ArchError;
+    use crate::opening::SkylightSpec;
 
     #[test]
     fn slab_with_shaft_void_brep_and_cost() -> Result<(), ArchError> {
@@ -257,6 +294,7 @@ mod tests {
             is_structural: true,
             rate_code: "ISO-CONC-C25".to_owned(),
             formwork_rate_code: Some("ISO-FORM-SOFFIT".to_owned()),
+            skylights: Vec::new(),
         };
 
         let built = slab.build_brep()?;
@@ -298,6 +336,62 @@ mod tests {
         assert!((form.net_qty - 49.6).abs() < 1e-9);
         assert_eq!(form.amount_minor, 138_880);
         assert_eq!(boq.total_minor, 266_480);
+        Ok(())
+    }
+
+    #[test]
+    fn slab_hosted_skylight_reduces_volume_and_emits_cost_takeoff() -> Result<(), ArchError> {
+        let base = SlabSpec {
+            id: "SLAB-ROOF-01".to_owned(),
+            guid: ElementGuid::from_seed(b"slab-roof-sky-01"),
+            level_anchor: DatumAnchor::LevelDatum {
+                level_id: NodeId(2),
+                elevation_offset_m: 0.0,
+            },
+            elevation_m: 6.5,
+            thickness_m: 0.25,
+            boundary_2d: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 8.0], [0.0, 8.0]],
+            voids: Vec::new(),
+            is_structural: true,
+            rate_code: "ISO-CONC-C25".to_owned(),
+            formwork_rate_code: None,
+            skylights: Vec::new(),
+        };
+        let orig_vol = base.build_brep()?.report.volume;
+
+        let mut with_sky = base;
+        with_sky.skylights.push(SkylightSpec {
+            id: "SKY-SLAB-01".to_owned(),
+            guid: ElementGuid::from_seed(b"slab-sky-01"),
+            center_xy_m: [5.0, 4.0],
+            width_m: 2.0,
+            length_m: 1.5,
+            curb_height_m: 0.20,
+            u_value_w_m2k: 1.2,
+        });
+
+        let built = with_sky.build_brep()?;
+        let rep = built.model.check_manifold_and_euler(built.solid)?;
+        assert_eq!(rep.genus, 1);
+        assert_eq!(rep.inner_loops, 2);
+        let opening_vol = 2.0 * 1.5 * with_sky.thickness_m;
+        assert!((rep.volume - (orig_vol - opening_vol)).abs() < 1e-9);
+        assert!((with_sky.skylight_daylight_area_m2() - 3.0).abs() < 1e-12);
+
+        let cost_inputs = with_sky.to_cost_inputs(Some(NodeId(21)));
+        assert_eq!(cost_inputs.len(), 2);
+
+        let conc_qty = measure_building(&cost_inputs[0], &MeasurementConfig::default())?;
+        assert_eq!(conc_qty.work_section, WorkSection::ConcreteWork);
+        assert_eq!(conc_qty.unit, MeasureUnit::M3);
+        assert!((conc_qty.gross_qty - orig_vol).abs() < 1e-9);
+        assert!((conc_qty.deducted_qty - opening_vol).abs() < 1e-9);
+        assert!((conc_qty.net_qty - (orig_vol - opening_vol)).abs() < 1e-9);
+
+        let sky_qty = measure_building(&cost_inputs[1], &MeasurementConfig::default())?;
+        assert_eq!(sky_qty.work_section, WorkSection::Glazing);
+        assert_eq!(sky_qty.unit, MeasureUnit::M2);
+        assert!((sky_qty.net_qty - 3.0).abs() < 1e-9);
         Ok(())
     }
 }

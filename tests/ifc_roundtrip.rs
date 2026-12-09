@@ -237,6 +237,7 @@ fn build_multi_discipline_fixture() -> Result<MultiFixture, AecrIfcError> {
         is_structural: true,
         rate_code: "ISO-CONC-C25".to_owned(),
         formwork_rate_code: None,
+        skylights: Vec::new(),
     };
     g.insert_node(slab.to_pig_node(NodeId(7), vec![NodeId(2)])?)?;
 
@@ -295,6 +296,7 @@ fn build_multi_discipline_fixture() -> Result<MultiFixture, AecrIfcError> {
             ridge_along_x: true,
         },
         rate_code: "ISO-ROOF-TILE".to_owned(),
+        skylights: Vec::new(),
     };
     g.insert_node(PigNode {
         id: NodeId(9),

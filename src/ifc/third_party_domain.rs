@@ -113,6 +113,7 @@ pub(crate) fn import_third_party_slab(
         is_structural,
         rate_code: "ISO-CONC-C25".to_owned(),
         formwork_rate_code: None,
+        skylights: Vec::new(),
     };
     let slab_id = ib.alloc_id();
     ib.push_node(slab.to_pig_node(slab_id, inputs)?);
@@ -215,6 +216,7 @@ pub(crate) fn import_third_party_roof(
         thickness_m: (max_pt[2] - min_pt[2]).clamp(0.15, 0.5),
         profile,
         rate_code: "ISO-ROOF-DEFAULT".to_owned(),
+        skylights: Vec::new(),
     };
     let (anchors, inputs) = storey_anchor_for_z(env, rec.id, min_pt[2], ib);
     let new_id = ib.alloc_id();

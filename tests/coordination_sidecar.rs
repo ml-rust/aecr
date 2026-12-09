@@ -628,6 +628,7 @@ fn shared_coordinates_transform_and_arch_primitives_extraction() -> Result<(), C
         is_structural: true,
         rate_code: "ISO-CONC-C25".to_owned(),
         formwork_rate_code: None,
+        skylights: Vec::new(),
     };
     g.insert_node(
         slab.to_pig_node(NodeId(1), Vec::new())
@@ -647,6 +648,7 @@ fn shared_coordinates_transform_and_arch_primitives_extraction() -> Result<(), C
             ridge_along_x: true,
         },
         rate_code: "ISO-ROOF".to_owned(),
+        skylights: Vec::new(),
     };
     g.insert_node(PigNode {
         id: NodeId(2),

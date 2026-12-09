@@ -41,7 +41,9 @@ pub(crate) fn import_via_pig_pset(
                     ib.report.openings += 1;
                     match op.kind {
                         OpeningKind::Door { .. } => ib.report.doors += 1,
-                        OpeningKind::Window { .. } => ib.report.windows += 1,
+                        OpeningKind::Window { .. } | OpeningKind::Skylight => {
+                            ib.report.windows += 1;
+                        }
                     }
                 }
             }

@@ -370,6 +370,7 @@ fn author_issue_revise_reissue_two_storey_building() -> TestResult {
                 "mark".to_owned(),
                 FamilyParamValue::Text("D-101".to_owned()),
             )]),
+            adaptive_points: Vec::new(),
         },
         actor(),
         next_ts(),
@@ -389,6 +390,7 @@ fn author_issue_revise_reissue_two_storey_building() -> TestResult {
             flipped: false,
             phase: None,
             instance_overrides: BTreeMap::new(),
+            adaptive_points: Vec::new(),
         },
         actor(),
         next_ts(),
@@ -408,6 +410,7 @@ fn author_issue_revise_reissue_two_storey_building() -> TestResult {
             flipped: false,
             phase: None,
             instance_overrides: BTreeMap::new(),
+            adaptive_points: Vec::new(),
         },
         actor(),
         next_ts(),
@@ -427,6 +430,7 @@ fn author_issue_revise_reissue_two_storey_building() -> TestResult {
             flipped: false,
             phase: None,
             instance_overrides: BTreeMap::new(),
+            adaptive_points: Vec::new(),
         },
         actor(),
         next_ts(),
@@ -536,6 +540,8 @@ fn author_issue_revise_reissue_two_storey_building() -> TestResult {
                 material: "InsulatedAluminumSpandrel".to_owned(),
             },
         )]),
+        merged_cells: BTreeMap::new(),
+        mullion_overrides: BTreeMap::new(),
     };
     let cw_breps = build_curtain_wall_breps(&curtain_spec)?;
     assert!(!cw_breps.is_empty());

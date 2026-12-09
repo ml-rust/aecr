@@ -1481,6 +1481,7 @@ mod tests {
             is_structural: true,
             rate_code: "ISO-FLOOR".to_owned(),
             formwork_rate_code: None,
+            skylights: Vec::new(),
         };
         let rule = FloorFramingRule {
             joist_spacing_m: 0.50,
@@ -1550,6 +1551,7 @@ mod tests {
                 thickness_m: 0.15,
                 profile,
                 rate_code: "ISO-ROOF".to_owned(),
+                skylights: Vec::new(),
             };
             let asm = generate_roof_purlins(&roof, &rule)?;
             assert!(asm.members.len() >= 4);

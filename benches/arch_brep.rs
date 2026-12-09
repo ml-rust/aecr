@@ -27,6 +27,7 @@ fn build_roof_brep(b: &mut Bencher) {
         thickness_m: 0.30,
         profile: RoofProfile::Flat { slope_rad: 0.02 },
         rate_code: "ROOF-FLAT-300".to_owned(),
+        skylights: Vec::new(),
     };
     let monopitch = RoofSpec {
         id: "ROOF-MONO".to_owned(),
@@ -41,6 +42,7 @@ fn build_roof_brep(b: &mut Bencher) {
             high_edge: RoofEdge::MaxY,
         },
         rate_code: "ROOF-MONO-250".to_owned(),
+        skylights: Vec::new(),
     };
     let gable = RoofSpec {
         id: "ROOF-GABLE".to_owned(),
@@ -55,6 +57,7 @@ fn build_roof_brep(b: &mut Bencher) {
             ridge_along_x: true,
         },
         rate_code: "ROOF-GABLE-250".to_owned(),
+        skylights: Vec::new(),
     };
 
     b.iter(|| {
@@ -140,6 +143,8 @@ fn build_curtain_wall_breps_bench(b: &mut Bencher) {
             u_value_w_m2k: 1.4,
         },
         panel_overrides,
+        merged_cells: BTreeMap::new(),
+        mullion_overrides: BTreeMap::new(),
     };
 
     b.iter(|| build_curtain_wall_breps(&spec).map_or(0, |models| models.len()));

@@ -4,13 +4,14 @@
 use std::collections::HashSet;
 use std::f64::consts::FRAC_PI_2;
 
-use aecr_cost::{ElementInput, ElementKind, WallTakeoff, WorkSection};
+use aecr_cost::{ElementInput, ElementKind, OpeningCutout, WallTakeoff, WorkSection};
 use aecr_pig::{ElementGuid, NodeId};
 use cadr::brep::{BrepModel, SolidId};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ArchError;
-use crate::geom::{make_planar_polyhedron, make_prism_at};
+use crate::geom::{make_planar_polyhedron, make_prism_at, subtract_cutters};
+use crate::opening::SkylightSpec;
 
 /// Footprint edge identifying the elevated edge of a [`RoofProfile::MonoPitch`] roof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -70,6 +71,9 @@ pub struct RoofSpec {
     pub profile: RoofProfile,
     /// Schedule rate code referencing the active rate book.
     pub rate_code: String,
+    /// Hosted roof skylights subtracted from the roof solid and emitted as glazing takeoff items.
+    #[serde(default)]
+    pub skylights: Vec<SkylightSpec>,
 }
 
 impl RoofSpec {
@@ -120,6 +124,36 @@ impl RoofSpec {
                 }
             }
         }
+
+        let x0 = self.min_xy[0] - self.overhang_m;
+        let x1 = self.max_xy[0] + self.overhang_m;
+        let y0 = self.min_xy[1] - self.overhang_m;
+        let y1 = self.max_xy[1] + self.overhang_m;
+        for (i, sky) in self.skylights.iter().enumerate() {
+            sky.validate()?;
+            let sx0 = sky.center_xy_m[0] - 0.5 * sky.width_m;
+            let sx1 = sky.center_xy_m[0] + 0.5 * sky.width_m;
+            let sy0 = sky.center_xy_m[1] - 0.5 * sky.length_m;
+            let sy1 = sky.center_xy_m[1] + 0.5 * sky.length_m;
+            if sx0 <= x0 + 1e-6 || sx1 >= x1 - 1e-6 || sy0 <= y0 + 1e-6 || sy1 >= y1 - 1e-6 {
+                return Err(ArchError::InvalidRoofGeometry(format!(
+                    "skylight '{}' footprint lies outside roof '{}' bounds",
+                    sky.id, self.id
+                )));
+            }
+            for other in self.skylights.iter().skip(i + 1) {
+                let ox0 = other.center_xy_m[0] - 0.5 * other.width_m;
+                let ox1 = other.center_xy_m[0] + 0.5 * other.width_m;
+                let oy0 = other.center_xy_m[1] - 0.5 * other.length_m;
+                let oy1 = other.center_xy_m[1] + 0.5 * other.length_m;
+                if sx0 < ox1 - 1e-6 && ox0 < sx1 - 1e-6 && sy0 < oy1 - 1e-6 && oy0 < sy1 - 1e-6 {
+                    return Err(ArchError::InvalidRoofGeometry(format!(
+                        "skylights '{}' and '{}' overlap on roof '{}'",
+                        sky.id, other.id, self.id
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -146,8 +180,16 @@ impl RoofSpec {
         self.footprint_area_m2() / cos_p
     }
 
-    /// Builds the exact rational watertight roof solid in a [`BrepModel`], verified via
-    /// `check_manifold_and_euler`.
+    /// Returns total horizontal skylight daylight area hosted by this roof in square meters (`m2`).
+    pub fn skylight_daylight_area_m2(&self) -> f64 {
+        self.skylights
+            .iter()
+            .map(SkylightSpec::daylight_area_m2)
+            .sum()
+    }
+
+    /// Builds the exact rational watertight roof solid in a [`BrepModel`], subtracting all hosted
+    /// skylights via Boolean difference and verifying via `check_manifold_and_euler`.
     pub fn build_brep(&self) -> Result<(BrepModel, Vec<SolidId>), ArchError> {
         self.validate()?;
         let x0 = self.min_xy[0] - self.overhang_m;
@@ -156,7 +198,7 @@ impl RoofSpec {
         let y1 = self.max_xy[1] + self.overhang_m;
 
         let mut model = BrepModel::new();
-        let solid = match self.profile {
+        let mut solid = match self.profile {
             RoofProfile::Flat { slope_rad } => build_flat_solid(
                 &mut model,
                 [x0, x1],
@@ -195,13 +237,41 @@ impl RoofSpec {
             }
         };
 
+        if !self.skylights.is_empty() {
+            let max_span = (x1 - x0).max(y1 - y0);
+            let pitch_rad = match self.profile {
+                RoofProfile::Flat { slope_rad } => slope_rad,
+                RoofProfile::MonoPitch { pitch_deg, .. } | RoofProfile::Gable { pitch_deg, .. } => {
+                    pitch_deg.to_radians()
+                }
+            };
+            let z_min = self.eave_elevation_m - 0.5;
+            let cutter_h = max_span * pitch_rad.tan() + self.thickness_m / pitch_rad.cos() + 1.0;
+            let mut cutters = Vec::with_capacity(self.skylights.len());
+            for sky in &self.skylights {
+                let mut cutter_model = BrepModel::new();
+                let cutter_solid =
+                    make_prism_at(&mut cutter_model, &sky.footprint_2d(), z_min, cutter_h)?;
+                cutters.push((cutter_model, cutter_solid));
+            }
+            let (cut_model, cut_solid, _) = subtract_cutters(model, solid, &cutters)?;
+            model = cut_model;
+            solid = cut_solid;
+        }
+
         let _ = model.check_manifold_and_euler(solid)?;
         Ok((model, vec![solid]))
     }
 
-    /// Emits a [`WorkSection::Roofing`] [`ElementInput`] measuring `sloped_area_m2` in `m2`.
+    /// Emits a [`WorkSection::Roofing`] [`ElementInput`] measuring `sloped_area_m2` in `m2`
+    /// with hosted skylight cutouts attached for opening deduction.
     pub fn to_cost_input(&self, node_id: Option<NodeId>) -> ElementInput {
         let dx = (self.max_xy[0] - self.min_xy[0] + 2.0 * self.overhang_m).max(0.0);
+        let openings: Vec<OpeningCutout> = self
+            .skylights
+            .iter()
+            .map(SkylightSpec::to_opening_cutout)
+            .collect();
         roofing_cost_input(
             self.id.clone(),
             node_id,
@@ -210,7 +280,19 @@ impl RoofSpec {
             dx,
             self.sloped_area_m2(),
             self.thickness_m,
+            openings,
         )
+    }
+
+    /// Emits the [`WorkSection::Roofing`] [`ElementInput`] plus one [`WorkSection::Glazing`]
+    /// daylight-area [`ElementInput`] for each hosted skylight.
+    pub fn to_cost_inputs(&self, node_id: Option<NodeId>) -> Vec<ElementInput> {
+        let mut inputs = Vec::with_capacity(1 + self.skylights.len());
+        inputs.push(self.to_cost_input(node_id));
+        for sky in &self.skylights {
+            inputs.push(sky.to_cost_input(node_id));
+        }
+        inputs
     }
 }
 
@@ -465,6 +547,11 @@ impl DormerRoofSpec {
             main_dx,
             self.main_sloped_area_m2(),
             self.base_roof.thickness_m,
+            self.base_roof
+                .skylights
+                .iter()
+                .map(SkylightSpec::to_opening_cutout)
+                .collect(),
         ));
 
         if let Ok(frame) = self.slope_frame() {
@@ -480,6 +567,7 @@ impl DormerRoofSpec {
                         span_m,
                         area,
                         self.base_roof.thickness_m,
+                        Vec::new(),
                     ));
                 }
             }
@@ -670,6 +758,7 @@ impl DormerRoofSpec {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn roofing_cost_input(
     element_id: String,
     node_id: Option<NodeId>,
@@ -678,6 +767,7 @@ fn roofing_cost_input(
     length_m: f64,
     sloped_area_m2: f64,
     thickness_m: f64,
+    openings: Vec<OpeningCutout>,
 ) -> ElementInput {
     let height_m = if length_m > 0.0 {
         sloped_area_m2 / length_m
@@ -695,7 +785,7 @@ fn roofing_cost_input(
             length_m,
             height_m,
             thickness_m,
-            openings: Vec::new(),
+            openings,
         }),
     }
 }
@@ -1265,6 +1355,7 @@ mod tests {
 
     use super::{DormerKind, DormerRoofSpec, DormerSpec, RoofEdge, RoofProfile, RoofSpec};
     use crate::error::ArchError;
+    use crate::opening::SkylightSpec;
 
     fn make_roof(id: &str, profile: RoofProfile) -> RoofSpec {
         RoofSpec {
@@ -1277,6 +1368,7 @@ mod tests {
             thickness_m: 0.15,
             profile,
             rate_code: "ISO-ROOF-METAL".to_owned(),
+            skylights: Vec::new(),
         }
     }
 
@@ -1362,6 +1454,7 @@ mod tests {
                 ridge_along_x: true,
             },
             rate_code: "ISO-ROOF-METAL".to_owned(),
+            skylights: Vec::new(),
         };
 
         let gable_dormer = DormerSpec {
@@ -1452,6 +1545,48 @@ mod tests {
             assert_eq!(rep.euler_characteristic, 2);
             assert_eq!(rep.genus, 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn roof_hosted_skylight_reduces_volume_and_emits_cost_takeoff() -> Result<(), ArchError> {
+        let base = make_roof("ROOF-SKY", RoofProfile::Flat { slope_rad: 0.0 });
+        let (m_orig, s_orig) = base.build_brep()?;
+        let orig_vol = m_orig.check_manifold_and_euler(s_orig[0])?.volume;
+
+        let mut with_sky = base;
+        with_sky.skylights.push(SkylightSpec {
+            id: "SKY-01".to_owned(),
+            guid: ElementGuid::from_seed(b"roof-sky-01"),
+            center_xy_m: [5.0, 4.0],
+            width_m: 2.0,
+            length_m: 1.5,
+            curb_height_m: 0.15,
+            u_value_w_m2k: 1.3,
+        });
+
+        let (m_cut, s_cut) = with_sky.build_brep()?;
+        let rep = m_cut.check_manifold_and_euler(s_cut[0])?;
+        assert_eq!(rep.genus, 1);
+        assert_eq!(rep.inner_loops, 2);
+        let opening_vol = 2.0 * 1.5 * with_sky.thickness_m;
+        assert!((rep.volume - (orig_vol - opening_vol)).abs() < 1e-9);
+        assert!((with_sky.skylight_daylight_area_m2() - 3.0).abs() < 1e-12);
+
+        let cost_inputs = with_sky.to_cost_inputs(Some(NodeId(70)));
+        assert_eq!(cost_inputs.len(), 2);
+
+        let roof_qty = measure_building(&cost_inputs[0], &MeasurementConfig::default())?;
+        assert_eq!(roof_qty.work_section, WorkSection::Roofing);
+        assert_eq!(roof_qty.unit, MeasureUnit::M2);
+        assert!((roof_qty.gross_qty - 99.0).abs() < 1e-9);
+        assert!((roof_qty.deducted_qty - 3.0).abs() < 1e-9);
+        assert!((roof_qty.net_qty - 96.0).abs() < 1e-9);
+
+        let sky_qty = measure_building(&cost_inputs[1], &MeasurementConfig::default())?;
+        assert_eq!(sky_qty.work_section, WorkSection::Glazing);
+        assert_eq!(sky_qty.unit, MeasureUnit::M2);
+        assert!((sky_qty.net_qty - 3.0).abs() < 1e-9);
         Ok(())
     }
 }

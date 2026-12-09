@@ -33,7 +33,7 @@ pub use framing::{
 };
 pub use gable_wall::GableWallSpec;
 pub use geom::{make_planar_polyhedron, make_prism_at, subtract_cutters};
-pub use opening::{DoorSwing, OpeningKind, OpeningSpec};
+pub use opening::{DoorSwing, OpeningKind, OpeningSpec, SkylightSpec};
 pub use roof::{DormerKind, DormerRoofSpec, DormerSpec, RoofEdge, RoofProfile, RoofSpec};
 pub use slab::{BuiltSlab, SlabSpec, SlabVoid};
 pub use stair::{StairFlight, StairLanding, StairSpec, WinderStairSpec, WinderTurnKind};

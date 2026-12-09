@@ -249,7 +249,7 @@ fn emit_wall_plan(
             OpeningKind::Door { swing, .. } => {
                 emit_plan_door(frame, op, swing, cut_z, proj, out)?;
             }
-            OpeningKind::Window { .. } => {
+            OpeningKind::Window { .. } | OpeningKind::Skylight => {
                 emit_plan_window(frame, op, cut_z, proj, out)?;
             }
         }
@@ -570,7 +570,7 @@ fn emit_wall_cross_section(
         let frame_h = 0.05_f64.min(0.15 * (op.head_m - op.sill_m));
 
         match op.kind {
-            OpeningKind::Window { .. } => {
+            OpeningKind::Window { .. } | OpeningKind::Skylight => {
                 proj.line(
                     frame.world_pt(s_cut, -frame.half_t, z_sill),
                     frame.world_pt(s_cut, frame.half_t, z_sill),
@@ -665,7 +665,7 @@ fn emit_wall_elevation_openings(
         let frame_h = 0.05_f64.min(0.12 * (op.head_m - op.sill_m));
 
         match op.kind {
-            OpeningKind::Window { .. } => {
+            OpeningKind::Window { .. } | OpeningKind::Skylight => {
                 for (a, b) in [
                     (
                         frame.world_pt(s0, 0.0, z_sill),

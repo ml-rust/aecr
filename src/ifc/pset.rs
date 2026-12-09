@@ -147,7 +147,7 @@ pub(crate) fn attach_opening_fill_pset(
                 ],
             )?;
         }
-        OpeningKind::Window { .. } => {
+        OpeningKind::Window { .. } | OpeningKind::Skylight => {
             let _ = builder.add_property_set(
                 Some("Pset_WindowCommon"),
                 None,

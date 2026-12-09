@@ -1,7 +1,9 @@
 //! Hosted wall openings (doors and windows) with B-Rep cutters, code checks, and quantity takeoff.
 
 use aecr_codes::DoorInput;
-use aecr_cost::{ElementInput, ElementKind, FittingTakeoff, OpeningCutout, WorkSection};
+use aecr_cost::{
+    ElementInput, ElementKind, FittingTakeoff, OpeningCutout, WallTakeoff, WorkSection,
+};
 use aecr_pig::{ElementGuid, NodeId, NodePhase, PhaseId};
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +48,110 @@ pub enum OpeningKind {
         /// Fraction of gross opening area openable for natural ventilation (`0.0..=1.0`).
         openable_vent_ratio: f64,
     },
+    /// Overhead roof or slab skylight opening transmitting zenithal daylight.
+    Skylight,
+}
+
+/// Parametric specification of a roof- or slab-hosted skylight opening.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkylightSpec {
+    /// Human-readable skylight identifier (for example, `"SKY-01"`).
+    pub id: String,
+    /// Persistent 22-character buildingSMART IFC GlobalId.
+    pub guid: ElementGuid,
+    /// Plan center coordinates `[x, y]` in world meters (`m`).
+    pub center_xy_m: [f64; 2],
+    /// Opening width along world X in meters (`m`, strictly positive).
+    pub width_m: f64,
+    /// Opening length along world Y in meters (`m`, strictly positive).
+    pub length_m: f64,
+    /// Upstand curb height above the host top surface in meters (`m`, non-negative).
+    pub curb_height_m: f64,
+    /// Glazing thermal transmittance in `W/(m^2*K)` (strictly positive).
+    pub u_value_w_m2k: f64,
+}
+
+impl SkylightSpec {
+    /// Validates skylight identifier, finite plan coordinates, dimensions, curb height, and U-value.
+    pub fn validate(&self) -> Result<(), ArchError> {
+        if self.id.trim().is_empty() {
+            return Err(ArchError::InvalidDimensions(
+                "skylight id must not be empty".to_owned(),
+            ));
+        }
+        if !self.center_xy_m[0].is_finite()
+            || !self.center_xy_m[1].is_finite()
+            || !self.width_m.is_finite()
+            || self.width_m <= 0.0
+            || !self.length_m.is_finite()
+            || self.length_m <= 0.0
+            || !self.curb_height_m.is_finite()
+            || self.curb_height_m < 0.0
+            || !self.u_value_w_m2k.is_finite()
+            || self.u_value_w_m2k <= 0.0
+        {
+            return Err(ArchError::InvalidDimensions(format!(
+                "skylight '{}' has invalid coordinates, dimensions, curb height, or U-value",
+                self.id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Returns the CCW 2D plan footprint rectangle `[x, y]` in world meters (`m`).
+    pub fn footprint_2d(&self) -> [[f64; 2]; 4] {
+        let half_w = 0.5 * self.width_m;
+        let half_l = 0.5 * self.length_m;
+        let cx = self.center_xy_m[0];
+        let cy = self.center_xy_m[1];
+        [
+            [cx - half_w, cy - half_l],
+            [cx + half_w, cy - half_l],
+            [cx + half_w, cy + half_l],
+            [cx - half_w, cy + half_l],
+        ]
+    }
+
+    /// Returns the horizontal glazed daylight opening area in square meters (`m^2`).
+    pub fn daylight_area_m2(&self) -> f64 {
+        let area = self.width_m * self.length_m;
+        if area.is_finite() && area > 0.0 {
+            area
+        } else {
+            0.0
+        }
+    }
+
+    /// Converts this skylight into an [`aecr_cost::OpeningCutout`] for host area/volume deduction.
+    pub fn to_opening_cutout(&self) -> OpeningCutout {
+        OpeningCutout {
+            opening_id: self.id.clone(),
+            width_m: self.width_m,
+            height_m: self.length_m,
+        }
+    }
+
+    /// Emits a [`WorkSection::Glazing`] [`aecr_cost::ElementInput`] measuring the skylight
+    /// daylight opening area in square meters (`m^2`).
+    pub fn to_cost_input(&self, node_id: Option<NodeId>) -> ElementInput {
+        ElementInput {
+            element_id: self.id.clone(),
+            node_id,
+            global_id: Some(self.guid.clone()),
+            rate_code: "ISO-SKYLIGHT".to_owned(),
+            description: format!(
+                "Skylight {:.2}x{:.2}m (curb {:.2}m, U={:.2} W/m2K)",
+                self.width_m, self.length_m, self.curb_height_m, self.u_value_w_m2k
+            ),
+            kind: ElementKind::Wall(WallTakeoff {
+                work_section: WorkSection::Glazing,
+                length_m: self.width_m,
+                height_m: self.length_m,
+                thickness_m: self.curb_height_m.max(0.02),
+                openings: Vec::new(),
+            }),
+        }
+    }
 }
 
 /// Parametric specification of a door or window hosted inside a wall element.
@@ -205,7 +311,7 @@ impl OpeningSpec {
                 clear_width_mm: leaf_clear_width_mm,
                 is_main_entrance,
             }),
-            OpeningKind::Window { .. } => None,
+            OpeningKind::Window { .. } | OpeningKind::Skylight => None,
         }
     }
 
@@ -223,6 +329,7 @@ impl OpeningSpec {
                 (gross * glazing_ratio).max(0.0),
                 (gross * openable_vent_ratio).max(0.0),
             ),
+            OpeningKind::Skylight => (gross, 0.0),
             OpeningKind::Door { .. } => (0.0, 0.0),
         }
     }
@@ -240,7 +347,7 @@ impl OpeningSpec {
     pub fn to_cost_fitting(&self, node_id: Option<NodeId>) -> ElementInput {
         let work_section = match self.kind {
             OpeningKind::Door { .. } => WorkSection::CarpentryAndJoinery,
-            OpeningKind::Window { .. } => WorkSection::Glazing,
+            OpeningKind::Window { .. } | OpeningKind::Skylight => WorkSection::Glazing,
         };
         ElementInput {
             element_id: self.id.clone(),
@@ -298,6 +405,7 @@ impl OpeningSpec {
                     )));
                 }
             }
+            OpeningKind::Skylight => {}
         }
         Ok(())
     }

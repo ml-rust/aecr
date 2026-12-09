@@ -448,6 +448,7 @@ fn build_slab_spec(
         is_structural: true,
         rate_code: "ISO-CONC-C25".to_owned(),
         formwork_rate_code: None,
+        skylights: Vec::new(),
     }
 }
 

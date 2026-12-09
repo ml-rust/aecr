@@ -186,7 +186,7 @@ pub fn compile_opening_schedule(
         let wall_t = wall.assembly.total_thickness_m().max(0.10);
         let wall_h = wall.height_m.max(2.40);
         for op in &wall.openings {
-            let is_window = matches!(op.kind, OpeningKind::Window { .. });
+            let is_window = matches!(op.kind, OpeningKind::Window { .. } | OpeningKind::Skylight);
             match spec.category {
                 OpeningScheduleCategory::Doors if is_window => continue,
                 OpeningScheduleCategory::Windows if !is_window => continue,
@@ -540,6 +540,7 @@ fn opening_operation_label(kind: &OpeningKind) -> String {
             glazing_ratio * 100.0,
             openable_vent_ratio * 100.0
         ),
+        OpeningKind::Skylight => "Skylight (Fixed Glazed)".to_owned(),
     }
 }
 
@@ -633,7 +634,7 @@ fn build_elevation_thumbnail(op: &OpeningSpec, box_w: f64, box_h: f64) -> Vec<Sh
                 }
             }
         }
-        OpeningKind::Window { .. } => {
+        OpeningKind::Window { .. } | OpeningKind::Skylight => {
             // Inner sash rectangle + center mullion.
             push_rect(
                 &mut out,
@@ -691,7 +692,7 @@ fn build_plan_section_thumbnail(
     let total_w = op_w + 2.0 * stub;
     let total_d = match op.kind {
         OpeningKind::Door { .. } => wall_t_m + op_w,
-        OpeningKind::Window { .. } => wall_t_m * 2.5,
+        OpeningKind::Window { .. } | OpeningKind::Skylight => wall_t_m * 2.5,
     };
 
     let pad = 4.0;
@@ -766,7 +767,7 @@ fn build_plan_section_thumbnail(
                 });
             }
         },
-        OpeningKind::Window { .. } => {
+        OpeningKind::Window { .. } | OpeningKind::Skylight => {
             // Sill lines + double glazing.
             out.push(SheetPrimitive::Line {
                 a: [x0, wy0],
@@ -834,7 +835,7 @@ fn build_vertical_section_thumbnail(
         y_head,
         DrawingLayer::DoorWind,
     );
-    if matches!(op.kind, OpeningKind::Window { .. }) {
+    if matches!(op.kind, OpeningKind::Window { .. } | OpeningKind::Skylight) {
         push_rect(
             &mut out,
             wx0 + 0.4,
