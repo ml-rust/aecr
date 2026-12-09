@@ -4,6 +4,7 @@ pub mod camera;
 pub mod error;
 pub mod lighting;
 mod math;
+pub mod path;
 pub mod picking;
 #[cfg(feature = "wgpu")]
 pub mod renderer;
@@ -13,10 +14,12 @@ pub mod section;
 pub use camera::{OrbitCamera, ProjectionMode, Ray3};
 pub use error::ViewError;
 pub use lighting::{
-    LightingConfig, ShadowMapConfig, SsaoConfig, aces_tonemap, compute_directional_light_matrix,
-    evaluate_architectural_shading, evaluate_architectural_shading_with_passes,
-    evaluate_pcf3x3_shadow, evaluate_ssao_factor,
+    LightingConfig, MaterialPbr, ShadowMapConfig, SsaoConfig, aces_tonemap,
+    compute_directional_light_matrix, evaluate_architectural_shading,
+    evaluate_architectural_shading_with_passes, evaluate_pbr_shading,
+    evaluate_pbr_shading_with_passes, evaluate_pcf3x3_shadow, evaluate_ssao_factor,
 };
+pub use path::{CameraKeyframe, CameraPath, CameraSample};
 pub use picking::{
     Blas, ClosestSurfaceHit, LocalTriangle, MeshProto, MeshProtoId, PickHit, SceneBvh,
     SceneTriangle, Tlas, TlasInstance, TwoLevelBvh,

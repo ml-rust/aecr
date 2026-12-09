@@ -141,6 +141,94 @@ impl Default for SsaoConfig {
     }
 }
 
+/// Pure-data metallic-roughness PBR material description for architectural surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MaterialPbr {
+    /// Linear RGBA base color (`[r, g, b, a]`), with alpha in `[0.0, 1.0]`.
+    pub base_color_rgba: [f32; 4],
+    /// Microfacet roughness in `[0.04, 1.0]` (clamped on evaluation).
+    pub roughness: f32,
+    /// Metallic factor in `[0.0, 1.0]` (`0.0` dielectric, `1.0` bare metal; clamped on evaluation).
+    pub metallic: f32,
+    /// Tangent-space normal-map perturbation scale in `[0.0, 2.0]` (clamped on evaluation).
+    pub normal_strength: f32,
+}
+
+impl MaterialPbr {
+    /// Matte architectural cast-in-place concrete.
+    #[must_use]
+    pub const fn concrete() -> Self {
+        Self {
+            base_color_rgba: [0.64, 0.63, 0.60, 1.0],
+            roughness: 0.85,
+            metallic: 0.0,
+            normal_strength: 1.1,
+        }
+    }
+
+    /// Brushed structural steel with metallic Fresnel reflectance.
+    #[must_use]
+    pub const fn structural_steel() -> Self {
+        Self {
+            base_color_rgba: [0.56, 0.59, 0.63, 1.0],
+            roughness: 0.28,
+            metallic: 0.92,
+            normal_strength: 0.8,
+        }
+    }
+
+    /// Warm satin-finished architectural timber.
+    #[must_use]
+    pub const fn timber() -> Self {
+        Self {
+            base_color_rgba: [0.58, 0.39, 0.23, 1.0],
+            roughness: 0.62,
+            metallic: 0.0,
+            normal_strength: 1.0,
+        }
+    }
+
+    /// Smooth low-roughness architectural glazing with translucent alpha.
+    #[must_use]
+    pub const fn architectural_glass() -> Self {
+        Self {
+            base_color_rgba: [0.76, 0.86, 0.90, 0.32],
+            roughness: 0.06,
+            metallic: 0.0,
+            normal_strength: 0.5,
+        }
+    }
+
+    /// Returns a copy of this material with `roughness` clamped to `[0.04, 1.0]`,
+    /// `metallic` clamped to `[0.0, 1.0]`, and `normal_strength` clamped to `[0.0, 2.0]`.
+    #[inline]
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            base_color_rgba: [
+                self.base_color_rgba[0].max(0.0),
+                self.base_color_rgba[1].max(0.0),
+                self.base_color_rgba[2].max(0.0),
+                self.base_color_rgba[3].clamp(0.0, 1.0),
+            ],
+            roughness: self.roughness.clamp(0.04, 1.0),
+            metallic: self.metallic.clamp(0.0, 1.0),
+            normal_strength: self.normal_strength.clamp(0.0, 2.0),
+        }
+    }
+}
+
+impl Default for MaterialPbr {
+    fn default() -> Self {
+        Self {
+            base_color_rgba: [0.78, 0.77, 0.74, 1.0],
+            roughness: 0.45,
+            metallic: 0.0,
+            normal_strength: 1.0,
+        }
+    }
+}
+
 /// Computes a tight column-major orthographic directional light view-projection matrix
 /// (WebGPU `[0, 1]` depth range) framing the scene AABB `[scene_min, scene_max]` along `sun_dir`.
 ///
@@ -476,6 +564,137 @@ pub fn evaluate_architectural_shading(
     aces_tonemap(hdr)
 }
 
+/// Evaluates Cook-Torrance GGX physically based shading for a [`MaterialPbr`] surface under
+/// [`LightingConfig`] with full directional visibility (`shadow_factor = 1.0`) and unoccluded
+/// screen-space ambient occlusion (`ssao_factor = 1.0`).
+#[must_use]
+pub fn evaluate_pbr_shading(
+    world_pos: [f32; 3],
+    normal: [f32; 3],
+    view_dir: [f32; 3],
+    material: &MaterialPbr,
+    lighting: &LightingConfig,
+) -> [f32; 3] {
+    evaluate_pbr_shading_with_passes(world_pos, normal, view_dir, material, lighting, 1.0, 1.0)
+}
+
+/// Evaluates Cook-Torrance GGX physically based shading for a [`MaterialPbr`] surface modulated
+/// by directional `shadow_factor` (`[0, 1]`) and `ssao_factor` (`[0, 1]`).
+///
+/// Uses Trowbridge-Reitz GGX normal distribution, Smith-Schlick-GGX geometry attenuation,
+/// Schlick Fresnel with `F0 = mix(0.04, albedo, metallic)`, energy-conserving diffuse weight
+/// `kD = (1.0 - metallic) * (1.0 - F)`, Z-up hemisphere IBL, analytic contact AO, and ACES
+/// filmic tone mapping.
+#[must_use]
+pub fn evaluate_pbr_shading_with_passes(
+    world_pos: [f32; 3],
+    normal: [f32; 3],
+    view_dir: [f32; 3],
+    material: &MaterialPbr,
+    lighting: &LightingConfig,
+    shadow_factor: f32,
+    ssao_factor: f32,
+) -> [f32; 3] {
+    let mat = material.sanitized();
+    let n = safe_normalize(normal, DEFAULT_UP);
+    let l = safe_normalize(lighting.sun_direction, DEFAULT_SUN_DIR);
+    let v = safe_normalize(view_dir, DEFAULT_UP);
+    let h = safe_normalize([l[0] + v[0], l[1] + v[1], l[2] + v[2]], n);
+
+    let albedo = [
+        mat.base_color_rgba[0],
+        mat.base_color_rgba[1],
+        mat.base_color_rgba[2],
+    ];
+    let roughness = mat.roughness;
+    let metallic = mat.metallic;
+    let f0 = [
+        mix1(ARCH_F0, albedo[0], metallic),
+        mix1(ARCH_F0, albedo[1], metallic),
+        mix1(ARCH_F0, albedo[2], metallic),
+    ];
+
+    let ndotl = dot3(n, l).max(0.0);
+    let ndotv = dot3(n, v).max(1e-4);
+    let ndoth = dot3(n, h).max(0.0);
+    let vdoth = dot3(v, h).clamp(0.0, 1.0);
+
+    // Trowbridge-Reitz GGX normal distribution.
+    let alpha = roughness * roughness;
+    let alpha2 = alpha * alpha;
+    let denom_d = ndoth * ndoth * (alpha2 - 1.0) + 1.0;
+    let d_ggx = alpha2 / (PI * denom_d * denom_d).max(1e-6);
+
+    // Smith-Schlick-GGX geometry term for direct lighting.
+    let k_direct = (roughness + 1.0) * (roughness + 1.0) * 0.125;
+    let g_v = ndotv / (ndotv * (1.0 - k_direct) + k_direct).max(1e-6);
+    let g_l = ndotl / (ndotl * (1.0 - k_direct) + k_direct).max(1e-6);
+    let g_smith = g_v * g_l;
+
+    // Schlick Fresnel.
+    let fresnel_pow = (1.0 - vdoth).powi(5);
+    let fresnel = [
+        f0[0] + (1.0 - f0[0]) * fresnel_pow,
+        f0[1] + (1.0 - f0[1]) * fresnel_pow,
+        f0[2] + (1.0 - f0[2]) * fresnel_pow,
+    ];
+
+    let spec_denom = (4.0 * ndotv * ndotl).max(1e-4);
+    let spec_coeff = (d_ggx * g_smith) / spec_denom;
+
+    let sun_intensity = lighting.sun_intensity.max(0.0);
+    let sun_rad = [
+        lighting.sun_color[0].max(0.0) * sun_intensity,
+        lighting.sun_color[1].max(0.0) * sun_intensity,
+        lighting.sun_color[2].max(0.0) * sun_intensity,
+    ];
+    let vis = shadow_factor.clamp(0.0, 1.0);
+
+    // Z-up hemisphere diffuse and roughness-attenuated specular IBL.
+    let hemi_t = (0.5 * n[2] + 0.5).clamp(0.0, 1.0);
+    let hemi_ibl = mix3(lighting.ground_color, lighting.sky_color, hemi_t);
+    let ndotv_raw = dot3(n, v);
+    let refl = safe_normalize(
+        [
+            2.0 * ndotv_raw * n[0] - v[0],
+            2.0 * ndotv_raw * n[1] - v[1],
+            2.0 * ndotv_raw * n[2] - v[2],
+        ],
+        DEFAULT_UP,
+    );
+    let refl_t = (0.5 * refl[2] + 0.5).clamp(0.0, 1.0);
+    let refl_ibl = mix3(lighting.ground_color, lighting.sky_color, refl_t);
+
+    let ibl_fresnel_pow = (1.0 - ndotv).clamp(0.0, 1.0).powi(5);
+    let one_minus_r = 1.0 - roughness;
+    let f_ibl = [
+        f0[0] + (one_minus_r.max(f0[0]) - f0[0]) * ibl_fresnel_pow,
+        f0[1] + (one_minus_r.max(f0[1]) - f0[1]) * ibl_fresnel_pow,
+        f0[2] + (one_minus_r.max(f0[2]) - f0[2]) * ibl_fresnel_pow,
+    ];
+    let spec_ibl_scale = 1.0 - 0.5 * roughness;
+    let ao = analytic_contact_ao(world_pos[2], hemi_t, lighting.ao_strength)
+        * ssao_factor.clamp(0.0, 1.0);
+    let exposure = lighting.exposure.max(0.0);
+
+    let mut hdr = [0.0_f32; 3];
+    for c in 0..3 {
+        let kd = (1.0 - metallic) * (1.0 - fresnel[c]);
+        let diffuse = kd * albedo[c] / PI;
+        let specular = spec_coeff * fresnel[c];
+        let direct = (diffuse + specular) * sun_rad[c] * ndotl * vis;
+
+        let kd_ibl = (1.0 - metallic) * (1.0 - f_ibl[c]);
+        let ambient = (kd_ibl * albedo[c] * hemi_ibl[c].max(0.0)
+            + f_ibl[c] * refl_ibl[c].max(0.0) * spec_ibl_scale)
+            * ao;
+
+        hdr[c] = (ambient + direct) * exposure;
+    }
+
+    aces_tonemap(hdr)
+}
+
 #[inline]
 fn analytic_contact_ao(world_z: f32, hemi_t: f32, ao_strength: f32) -> f32 {
     let strength = ao_strength.clamp(0.0, 1.0);
@@ -550,9 +769,10 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        LightingConfig, ShadowMapConfig, SsaoConfig, aces_tonemap,
+        LightingConfig, MaterialPbr, ShadowMapConfig, SsaoConfig, aces_tonemap,
         compute_directional_light_matrix, evaluate_architectural_shading,
-        evaluate_architectural_shading_with_passes, evaluate_pcf3x3_shadow, evaluate_ssao_factor,
+        evaluate_architectural_shading_with_passes, evaluate_pbr_shading,
+        evaluate_pbr_shading_with_passes, evaluate_pcf3x3_shadow, evaluate_ssao_factor,
     };
 
     fn luminance(rgb: [f32; 3]) -> f32 {
@@ -818,5 +1038,177 @@ mod tests {
             corner_ssao,
         );
         assert!(luminance(occluded) < luminance(full_lit));
+    }
+
+    #[test]
+    fn pbr_presets_produce_distinct_responses_and_monotonic_pass_modulation() {
+        let default_mat = MaterialPbr::default();
+        assert_eq!(default_mat.base_color_rgba, [0.78, 0.77, 0.74, 1.0]);
+        assert!((default_mat.roughness - 0.45).abs() < 1e-6);
+        assert!((default_mat.metallic - 0.0).abs() < 1e-6);
+        assert!((default_mat.normal_strength - 1.0).abs() < 1e-6);
+
+        let concrete = MaterialPbr::concrete();
+        let steel = MaterialPbr::structural_steel();
+        let timber = MaterialPbr::timber();
+        let glass = MaterialPbr::architectural_glass();
+        let presets = [concrete, steel, timber, glass];
+
+        let lighting = LightingConfig::daylight_architectural();
+        let pos = [0.0, 0.0, 5.0];
+        let view_dir = [0.0, 0.0, 1.0];
+        let sun = super::safe_normalize(lighting.sun_direction, super::DEFAULT_SUN_DIR);
+        let half_normal = super::safe_normalize(
+            [
+                sun[0] + view_dir[0],
+                sun[1] + view_dir[1],
+                sun[2] + view_dir[2],
+            ],
+            super::DEFAULT_UP,
+        );
+        let off_spec_view = [-0.8, -0.4, 0.45];
+
+        let mut peak_lums = [0.0_f32; 4];
+        let mut off_lums = [0.0_f32; 4];
+        for (idx, mat) in presets.iter().enumerate() {
+            let peak_rgb = evaluate_pbr_shading(pos, half_normal, view_dir, mat, &lighting);
+            let peak_with_passes = evaluate_pbr_shading_with_passes(
+                pos,
+                half_normal,
+                view_dir,
+                mat,
+                &lighting,
+                1.0,
+                1.0,
+            );
+            assert_eq!(peak_rgb, peak_with_passes);
+            for ch in peak_rgb {
+                assert!(ch.is_finite() && (0.0..=1.0).contains(&ch));
+            }
+
+            let off_rgb = evaluate_pbr_shading(pos, [0.0, 0.0, 1.0], off_spec_view, mat, &lighting);
+            for ch in off_rgb {
+                assert!(ch.is_finite() && (0.0..=1.0).contains(&ch));
+            }
+            peak_lums[idx] = luminance(peak_rgb);
+            off_lums[idx] = luminance(off_rgb);
+        }
+
+        // All four presets produce distinct specular-aligned luminance responses.
+        for i in 0..presets.len() {
+            for j in (i + 1)..presets.len() {
+                assert!(
+                    (peak_lums[i] - peak_lums[j]).abs() > 1e-3,
+                    "presets {i} and {j} had indistinguishable specular luminance: {} vs {}",
+                    peak_lums[i],
+                    peak_lums[j]
+                );
+            }
+        }
+
+        // Smooth glass and metallic steel show stronger specular lift than matte concrete.
+        let concrete_lift = peak_lums[0] - off_lums[0];
+        let steel_lift = peak_lums[1] - off_lums[1];
+        let glass_lift = peak_lums[3] - off_lums[3];
+        assert!(glass_lift > concrete_lift);
+        assert!(steel_lift > concrete_lift);
+
+        // Timber is warmer (higher R/B ratio) than concrete off-specular.
+        let concrete_off =
+            evaluate_pbr_shading(pos, [0.0, 0.0, 1.0], off_spec_view, &concrete, &lighting);
+        let timber_off =
+            evaluate_pbr_shading(pos, [0.0, 0.0, 1.0], off_spec_view, &timber, &lighting);
+        assert!(timber_off[0] / timber_off[2] > concrete_off[0] / concrete_off[2]);
+
+        // Clamping protects against out-of-range material parameters.
+        let out_of_range = MaterialPbr {
+            base_color_rgba: [0.5, 0.5, 0.5, 2.0],
+            roughness: -1.0,
+            metallic: 3.0,
+            normal_strength: 5.0,
+        };
+        let clamped = MaterialPbr {
+            base_color_rgba: [0.5, 0.5, 0.5, 1.0],
+            roughness: 0.04,
+            metallic: 1.0,
+            normal_strength: 2.0,
+        };
+        assert_eq!(out_of_range.sanitized(), clamped);
+        assert_eq!(
+            evaluate_pbr_shading(pos, half_normal, view_dir, &out_of_range, &lighting),
+            evaluate_pbr_shading(pos, half_normal, view_dir, &clamped, &lighting),
+        );
+
+        // Shadow and SSAO factors modulate luminance monotonically for every preset.
+        let steps = [0.0_f32, 0.25, 0.5, 0.75, 1.0];
+        for mat in presets {
+            let mut prev_shadow_lum = -1.0_f32;
+            for s in steps {
+                let lum = luminance(evaluate_pbr_shading_with_passes(
+                    pos,
+                    [0.0, 0.0, 1.0],
+                    off_spec_view,
+                    &mat,
+                    &lighting,
+                    s,
+                    1.0,
+                ));
+                assert!(lum >= prev_shadow_lum - 1e-6);
+                prev_shadow_lum = lum;
+            }
+            let lum_shadow0 = luminance(evaluate_pbr_shading_with_passes(
+                pos,
+                [0.0, 0.0, 1.0],
+                off_spec_view,
+                &mat,
+                &lighting,
+                0.0,
+                1.0,
+            ));
+            let lum_shadow1 = luminance(evaluate_pbr_shading_with_passes(
+                pos,
+                [0.0, 0.0, 1.0],
+                off_spec_view,
+                &mat,
+                &lighting,
+                1.0,
+                1.0,
+            ));
+            assert!(lum_shadow1 > lum_shadow0);
+
+            let mut prev_ssao_lum = -1.0_f32;
+            for ao in steps {
+                let lum = luminance(evaluate_pbr_shading_with_passes(
+                    pos,
+                    [0.0, 0.0, 1.0],
+                    off_spec_view,
+                    &mat,
+                    &lighting,
+                    0.5,
+                    ao,
+                ));
+                assert!(lum >= prev_ssao_lum - 1e-6);
+                prev_ssao_lum = lum;
+            }
+            let lum_ao0 = luminance(evaluate_pbr_shading_with_passes(
+                pos,
+                [0.0, 0.0, 1.0],
+                off_spec_view,
+                &mat,
+                &lighting,
+                0.5,
+                0.0,
+            ));
+            let lum_ao1 = luminance(evaluate_pbr_shading_with_passes(
+                pos,
+                [0.0, 0.0, 1.0],
+                off_spec_view,
+                &mat,
+                &lighting,
+                0.5,
+                1.0,
+            ));
+            assert!(lum_ao1 > lum_ao0);
+        }
     }
 }
