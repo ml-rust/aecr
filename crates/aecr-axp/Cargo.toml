@@ -12,7 +12,7 @@ categories = ["science", "simulation", "graphics"]
 publish.workspace = true
 
 [dependencies]
-aecr = { path = "../..", version = "=0.22.0", default-features = false, features = ["rayon"] }
+aecr = { path = "../..", version = "=0.23.0", default-features = false, features = ["rayon"] }
 aecr-ai = { workspace = true }
 aecr-arch = { workspace = true }
 aecr-civil = { workspace = true }

@@ -7,6 +7,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-09
+
+### Added
+
+- `aecr-draw`: add Type0 `CIDFontType2` TrueType subset embedding (`ttf-parser` + `subsetter`, `/ToUnicode` CMap, UTF-16BE outlines) for multi-page Unicode PDF and PDF/A-2b binders (`pdf_unicode`, `to_pdf_multipage`, `to_pdf_a2b_multipage`, `publish_pdf_binder`).
+- `aecr-draw`: add schedule `SUM`/`AVG`/`MIN`/`MAX`/`ABS`/`ROUND`/`IF` formulas, `ConditionalFormatRule` badge styling, and `GroupedScheduleSpec` / `compile_grouped_schedule` grouped subtotals with CSV export (`schedule`).
+- `aecr`: add 4D/5D Earned Value Management (`compute_evm`: PV, EV, AC, SPI, CPI, EAC, VAC) and deterministic SplitMix64 + PERT Beta Monte Carlo schedule simulation (`simulate_monte_carlo`: P50/P80/P90 + Spearman/Pearson tornado sensitivity) in `timeliner`.
+- `aecr-cost`: add 10-sheet official COBie 2.4 `.xlsx` handover exporter (`export_cobie`: `Instruction`, `Contact`, `Facility`, `Floor`, `Space`, `Zone`, `Type`, `Component`, `System`, `Attribute`) with official column colors and frozen headers.
+- `aecr`: add Speckle v2 NDJSON object stream bridge with `blake3` hashes (`speckle`) and `.aecrb` Deflate ZIP multi-artifact project bundles with per-entry `blake3` verification (`bundle`).
+- `aecr-axp`: add read-only `aec.validate_ids` capability executing `ifcr::ids::validate_ids_reader` over workspace-confined `.ids` files in `spawn_blocking`.
+
 ## [0.22.0] - 2026-12-09
 
 ### Added
