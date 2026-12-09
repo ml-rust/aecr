@@ -43,6 +43,14 @@ pub enum AecrAxpError {
     #[error("timeliner error: {0}")]
     TimeLiner(#[from] aecr::TimeLinerError),
 
+    /// buildingSMART IDS parsing or validation error.
+    #[error("IDS validation error: {0}")]
+    Ids(#[from] ifcr::ids::IdsError),
+
+    /// IFC STEP export or import error.
+    #[error("IFC error: {0}")]
+    Ifc(#[from] aecr::AecrIfcError),
+
     /// Optimistic concurrency check failed because document revision changed.
     #[error("revision conflict: expected {expected}, actual {actual}")]
     RevisionConflict {

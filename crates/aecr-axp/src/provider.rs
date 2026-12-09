@@ -1,21 +1,28 @@
 //! In-process `"aec"` AXP capability provider exposing all 14 baseline BIM capabilities
-//! plus 9 Phase 1 SOTA capabilities (`aec.render_plan_view`, `aec.render_still`,
+//! plus 10 extended capabilities (`aec.render_plan_view`, `aec.render_still`,
 //! `aec.batch_mutate`, `aec.place_family`, `aec.audit_model`, `aec.set_camera`,
-//! `aec.undo`, `aec.redo`, `aec.list_workspace_files`).
+//! `aec.undo`, `aec.redo`, `aec.list_workspace_files`, `aec.validate_ids`).
 
+use std::io::{Cursor, Read as _};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aecr::coordination::ClashStatus;
+use aecr::{IfcExportConfig, export_pig_to_ifc};
 use aecr_ai::DiffReviewStatus;
 use aecr_civil::SewerCodePreset;
 use aecr_cost::format_minor_units;
-use aecr_pig::{Command, NodeId, NodeKind, NodePayload, PigNode, VerificationState};
+use aecr_pig::{Command, NodeId, NodeKind, NodePayload, PigNode, PigSnapshot, VerificationState};
 use axp_core::{
     Error as AxpError, HostStateStore, InProcessOutput, InProcessProvider, Provider,
     RuntimeCapability,
 };
 use axp_proto::{ApprovalDecision, CapabilityAnnotations};
 use bytes::Bytes;
+use ifcr::ids::{
+    FacetKind, IdsEvalConfig, IdsLimits, IdsStatus, parse_ids_reader, validate_ids_reader,
+};
+use ifcr::step::ScanLimits;
 use serde_json::{Value, json};
 
 use crate::engine::{BimSessionEngine, CameraCommand, make_node};
@@ -30,7 +37,7 @@ use crate::workflows::{
     batch_mutate, export_boq_csv, list_workspace_files_in_root, lookup_material, place_family,
 };
 
-/// Canonical list of all 23 capability names exposed by the in-process `"aec"` provider.
+/// Canonical list of all 24 capability names exposed by the in-process `"aec"` provider.
 pub const AEC_CAPABILITY_NAMES: &[&str] = &[
     // 14 baseline capabilities
     "aec.query_elements",
@@ -47,7 +54,7 @@ pub const AEC_CAPABILITY_NAMES: &[&str] = &[
     "aec.propose_resize_member",
     "aec.propose_add_beam",
     "aec.stage_spatial_diff_commit",
-    // 9 Phase 1 SOTA capabilities
+    // 10 extended capabilities
     "aec.render_plan_view",
     "aec.render_still",
     "aec.batch_mutate",
@@ -57,9 +64,10 @@ pub const AEC_CAPABILITY_NAMES: &[&str] = &[
     "aec.undo",
     "aec.redo",
     "aec.list_workspace_files",
+    "aec.validate_ids",
 ];
 
-/// Canonical list of all 14 read-only capability names exposed by `"aec"`.
+/// Canonical list of all 15 read-only capability names exposed by `"aec"`.
 pub const READ_ONLY_AEC_CAPABILITY_NAMES: &[&str] = &[
     "aec.query_elements",
     "aec.get_element_details",
@@ -75,7 +83,173 @@ pub const READ_ONLY_AEC_CAPABILITY_NAMES: &[&str] = &[
     "aec.render_still",
     "aec.audit_model",
     "aec.list_workspace_files",
+    "aec.validate_ids",
 ];
+
+const MAX_IDS_FAILURES_PER_SPEC: usize = 200;
+
+enum IdsInputSource {
+    InlineXml(String),
+    WorkspaceFile { root: PathBuf, rel_path: String },
+}
+
+enum IdsIfcSource {
+    Loaded(Arc<[u8]>),
+    PigExport {
+        project_name: String,
+        snapshot: Box<PigSnapshot>,
+    },
+}
+
+fn validate_ids_path_in_workspace(root: &Path, ids_path: &str) -> Result<PathBuf, AecrAxpError> {
+    let trimmed = ids_path.trim();
+    if trimmed.is_empty() {
+        return Err(AecrAxpError::InvalidInput(
+            "parameter `ids_path` must not be empty".to_owned(),
+        ));
+    }
+    if Path::new(trimmed).is_absolute() {
+        return Err(AecrAxpError::Filesystem(format!(
+            "path `{trimmed}` must be relative to workspace root"
+        )));
+    }
+    let canon_root = std::fs::canonicalize(root).map_err(|err| {
+        AecrAxpError::Filesystem(format!(
+            "cannot canonicalize workspace root `{}`: {err}",
+            root.display()
+        ))
+    })?;
+    let candidate = canon_root.join(trimmed);
+    let canon_target = std::fs::canonicalize(&candidate).map_err(|err| {
+        AecrAxpError::Filesystem(format!(
+            "cannot access IDS file `{trimmed}` inside workspace: {err}"
+        ))
+    })?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(AecrAxpError::Filesystem(format!(
+            "path `{trimmed}` escapes workspace root via traversal or symlink"
+        )));
+    }
+    let meta = std::fs::metadata(&canon_target).map_err(|err| {
+        AecrAxpError::Filesystem(format!("cannot inspect IDS file `{trimmed}`: {err}"))
+    })?;
+    if !meta.is_file() {
+        return Err(AecrAxpError::Filesystem(format!(
+            "IDS path `{trimmed}` is not a regular file"
+        )));
+    }
+    Ok(canon_target)
+}
+
+fn execute_validate_ids_blocking(
+    ids_input: IdsInputSource,
+    ifc_source: IdsIfcSource,
+    eval_cfg: IdsEvalConfig,
+) -> Result<Value, AecrAxpError> {
+    let ids_limits = IdsLimits::default();
+    let doc = match ids_input {
+        IdsInputSource::InlineXml(xml) => {
+            let mut cursor = Cursor::new(xml.as_bytes());
+            parse_ids_reader(&mut cursor, &ids_limits)?
+        }
+        IdsInputSource::WorkspaceFile { root, rel_path } => {
+            let canon_path = validate_ids_path_in_workspace(&root, &rel_path)?;
+            let file = std::fs::File::open(&canon_path).map_err(|err| {
+                AecrAxpError::Filesystem(format!("cannot open IDS file `{rel_path}`: {err}"))
+            })?;
+            let max_read =
+                u64::try_from(ids_limits.max_xml_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+            let mut bounded = file.take(max_read);
+            parse_ids_reader(&mut bounded, &ids_limits)?
+        }
+    };
+
+    let scan_limits = ScanLimits::default();
+    let (source, report) = match ifc_source {
+        IdsIfcSource::Loaded(bytes) => {
+            let mut cursor = Cursor::new(bytes.as_ref());
+            let rep = validate_ids_reader(&mut cursor, &doc, &scan_limits, &eval_cfg)?;
+            ("loaded_ifc", rep)
+        }
+        IdsIfcSource::PigExport {
+            project_name,
+            snapshot,
+        } => {
+            let export_cfg = IfcExportConfig {
+                project_name,
+                ..IfcExportConfig::default()
+            };
+            let step_text = export_pig_to_ifc(&snapshot, &export_cfg)?;
+            let mut cursor = Cursor::new(step_text.as_bytes());
+            let rep = validate_ids_reader(&mut cursor, &doc, &scan_limits, &eval_cfg)?;
+            ("pig_export", rep)
+        }
+    };
+
+    let status_str = match report.status {
+        IdsStatus::Pass => "pass",
+        IdsStatus::Fail => "fail",
+    };
+    let passed_specs = report
+        .specifications
+        .iter()
+        .filter(|s| s.status == IdsStatus::Pass)
+        .count();
+    let failed_specs = report.specifications.len().saturating_sub(passed_specs);
+
+    let specifications: Vec<Value> = report
+        .specifications
+        .iter()
+        .map(|spec| {
+            let total_failures = spec.failures.len();
+            let failures_truncated = total_failures > MAX_IDS_FAILURES_PER_SPEC;
+            let failures: Vec<Value> = spec
+                .failures
+                .iter()
+                .take(MAX_IDS_FAILURES_PER_SPEC)
+                .map(|failure| {
+                    let kind = match failure.kind {
+                        FacetKind::Entity => "entity",
+                        FacetKind::Attribute => "attribute",
+                        FacetKind::Property => "property",
+                        FacetKind::PartOf => "part_of",
+                        FacetKind::SpecificationCardinality => "specification_cardinality",
+                    };
+                    json!({
+                        "entity_id": failure.entity_id,
+                        "entity_type": failure.entity_type,
+                        "kind": kind,
+                        "reason": failure.reason,
+                    })
+                })
+                .collect();
+            json!({
+                "name": spec.name,
+                "identifier": spec.identifier,
+                "status": match spec.status {
+                    IdsStatus::Pass => "pass",
+                    IdsStatus::Fail => "fail",
+                },
+                "applicable_count": spec.applicable_count,
+                "passed_count": spec.passed_count,
+                "failed_count": spec.failed_count,
+                "total_failures": total_failures,
+                "failures_truncated": failures_truncated,
+                "failures": failures,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "source": source,
+        "status": status_str,
+        "ids_title": doc.info.title,
+        "spec_count": report.specifications.len(),
+        "passed_specs": passed_specs,
+        "failed_specs": failed_specs,
+        "specifications": specifications,
+    }))
+}
 
 /// Returns `RuntimeCapability::Tool(...)` grants for every `"aec"` in-process capability.
 #[must_use]
@@ -1615,6 +1789,117 @@ pub fn build_aec_provider_filtered(
                     let listing = list_workspace_files_in_root(&root, subdir, limit)
                         .map_err(|err| err.into_axp_error())?;
                     InProcessOutput::json(&listing)
+                })
+            },
+        );
+    }
+
+    // 24. aec.validate_ids
+    {
+        let eng = Arc::clone(&engine);
+        builder = builder.capability_with_meta(
+            "aec.validate_ids",
+            "Validate the loaded IFC STEP file or live PIG IFC4.3 export against a buildingSMART IDS 1.0 specification",
+            "aec.validate_ids(ids_xml?: string, ids_path?: string, use_loaded_ifc?: boolean, real_tolerance?: number): IdsValidationReport",
+            json!({
+                "type": "object",
+                "properties": {
+                    "ids_xml": { "type": "string" },
+                    "ids_path": { "type": "string" },
+                    "use_loaded_ifc": { "type": "boolean" },
+                    "real_tolerance": { "type": "number", "minimum": 0.0 }
+                },
+                "additionalProperties": false
+            }),
+            None,
+            read_only_annotations(),
+            move |params, ctx| {
+                let eng = Arc::clone(&eng);
+                let params_owned = params.clone();
+                Box::pin(async move {
+                    check_not_cancelled(&ctx.cancel_token)?;
+                    let ids_xml = params_owned
+                        .get("ids_xml")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned);
+                    let ids_path = params_owned
+                        .get("ids_path")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned);
+
+                    let ids_input = match (ids_xml, ids_path) {
+                        (Some(xml), None) => IdsInputSource::InlineXml(xml),
+                        (None, Some(rel_path)) => {
+                            let root =
+                                eng.workspace_root().ok_or_else(|| AxpError::InvalidParams {
+                                    reason: "no workspace root configured on BimSessionEngine"
+                                        .to_owned(),
+                                })?;
+                            IdsInputSource::WorkspaceFile { root, rel_path }
+                        }
+                        (Some(_), Some(_)) => {
+                            return Err(AxpError::InvalidParams {
+                                reason: "provide either `ids_xml` or `ids_path`, not both"
+                                    .to_owned(),
+                            });
+                        }
+                        (None, None) => {
+                            return Err(AxpError::InvalidParams {
+                                reason: "one of `ids_xml` or `ids_path` must be provided"
+                                    .to_owned(),
+                            });
+                        }
+                    };
+
+                    let eval_cfg = if let Some(raw_tol) = params_owned.get("real_tolerance") {
+                        let tol = raw_tol.as_f64().ok_or_else(|| AxpError::InvalidParams {
+                            reason: "parameter `real_tolerance` must be a finite non-negative number"
+                                .to_owned(),
+                        })?;
+                        if !tol.is_finite() || tol < 0.0 {
+                            return Err(AxpError::InvalidParams {
+                                reason: "parameter `real_tolerance` must be finite and >= 0"
+                                    .to_owned(),
+                            });
+                        }
+                        IdsEvalConfig {
+                            real_tolerance: tol,
+                        }
+                    } else {
+                        IdsEvalConfig::default()
+                    };
+
+                    let use_loaded = params_owned
+                        .get("use_loaded_ifc")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+
+                    let ifc_source = if use_loaded
+                        && let Some(bytes) = eng.loaded_ifc_bytes()
+                    {
+                        IdsIfcSource::Loaded(bytes)
+                    } else {
+                        let (project_name, snapshot) = eng.read_world(|w| {
+                            (w.project_title.clone(), w.bus.graph().snapshot())
+                        });
+                        IdsIfcSource::PigExport {
+                            project_name,
+                            snapshot: Box::new(snapshot),
+                        }
+                    };
+
+                    let report_json = tokio::task::spawn_blocking(move || {
+                        execute_validate_ids_blocking(ids_input, ifc_source, eval_cfg)
+                    })
+                    .await
+                    .map_err(|err| AxpError::JobSpawn {
+                        reason: format!("IDS validation worker failed: {err}"),
+                    })?
+                    .map_err(|err| err.into_axp_error())?;
+
+                    InProcessOutput::json(&report_json)
                 })
             },
         );

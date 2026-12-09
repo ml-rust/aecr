@@ -81,13 +81,14 @@ pub const MODELER_CAPABILITIES: &[&str] = &[
     "aec.set_camera",
 ];
 
-/// Analyst and coordination specialist worker capability scope (verification, clashes, civil, thermal, rendering).
+/// Analyst and coordination specialist worker capability scope (verification, clashes, IDS, civil, thermal, rendering).
 pub const ANALYST_AND_COORDINATION_CAPABILITIES: &[&str] = &[
     "aec.query_elements",
     "aec.get_element_details",
     "aec.get_failing_verifications",
     "aec.list_clashes",
     "aec.audit_model",
+    "aec.validate_ids",
     "aec.get_thermal_summary",
     "aec.analyze_sewerage",
     "aec.render_plan_view",
@@ -119,6 +120,7 @@ const READ_ONLY_ANALYSIS_CAPABILITIES: &[&str] = &[
     "aec.lookup_material",
     "aec.analyze_sewerage",
     "aec.audit_model",
+    "aec.validate_ids",
     "aec.render_plan_view",
     "aec.render_still",
     "aec.list_workspace_files",
@@ -504,6 +506,9 @@ pub fn classify_turn_intent(prompt: &str) -> TurnIntent {
         "review",
         "verify",
         "verification",
+        "validate",
+        "ids",
+        "ifc",
         "failing",
         "compliant",
         "compliance",
@@ -594,6 +599,9 @@ pub fn select_direct_tools_for_prompt(prompt: &str) -> Vec<&'static str> {
         "audit",
         "verify",
         "verification",
+        "validate",
+        "ids",
+        "ifc",
         "code",
         "compliance",
         "hygiene",
@@ -641,12 +649,12 @@ pub fn select_direct_tools_for_prompt(prompt: &str) -> Vec<&'static str> {
     } else if analysis_match {
         for cap in [
             "aec.audit_model",
+            "aec.validate_ids",
             "aec.list_clashes",
             "aec.get_failing_verifications",
             "aec.get_thermal_summary",
             "aec.analyze_sewerage",
             "aec.query_elements",
-            "aec.set_camera",
         ] {
             push_unique(cap);
         }

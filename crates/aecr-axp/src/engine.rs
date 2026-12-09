@@ -312,6 +312,8 @@ pub struct BimWorld {
     pub selected_ids: Vec<String>,
     /// Optional workspace root for symlink-safe file discovery.
     pub workspace_root: Option<PathBuf>,
+    /// Optional raw loaded IFC STEP bytes retained for read-only IDS validation and inspection.
+    pub loaded_ifc_bytes: Option<Arc<[u8]>>,
     /// Active placement level name.
     pub placement_level_name: String,
 }
@@ -349,6 +351,7 @@ impl BimWorld {
             active_view: ActiveViewSnapshot::default(),
             selected_ids: Vec::new(),
             workspace_root: None,
+            loaded_ifc_bytes: None,
             placement_level_name: "Level 01".to_owned(),
         }
     }
@@ -720,6 +723,19 @@ impl BimSessionEngine {
     #[must_use]
     pub fn workspace_root(&self) -> Option<PathBuf> {
         self.read_world(|w| w.workspace_root.clone())
+    }
+
+    /// Stores raw loaded IFC STEP bytes for read-only validation and inspection.
+    pub fn set_loaded_ifc_bytes(&self, bytes: Option<Arc<[u8]>>) {
+        self.write_world(|w| {
+            w.loaded_ifc_bytes = bytes;
+        });
+    }
+
+    /// Returns the currently loaded IFC STEP bytes, if any.
+    #[must_use]
+    pub fn loaded_ifc_bytes(&self) -> Option<Arc<[u8]>> {
+        self.read_world(|w| w.loaded_ifc_bytes.clone())
     }
 
     /// Returns the current authoritative monotonic revision number.

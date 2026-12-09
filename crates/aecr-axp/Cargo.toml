@@ -27,6 +27,7 @@ axum = { workspace = true }
 blake3 = { workspace = true }
 bytes = { workspace = true }
 futures-util = { workspace = true }
+ifcr = { workspace = true, default-features = false }
 matlr = { workspace = true }
 png = { workspace = true }
 reqwest = { workspace = true }
