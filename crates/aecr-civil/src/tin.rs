@@ -276,6 +276,23 @@ pub struct GradingPad {
     pub fill_slope_h_to_v: f64,
 }
 
+/// Result of balancing a [`GradingPad`] formation elevation to equalize cut and fill volumes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PadBalanceResult {
+    /// Balanced finished formation elevation in meters (`m`).
+    pub balanced_elev_m: f64,
+    /// Total excavation (cut) volume at the balanced elevation (`m3`).
+    pub cut_volume_m3: f64,
+    /// Total embankment (fill) volume at the balanced elevation (`m3`).
+    pub fill_volume_m3: f64,
+    /// Net earthwork balance (`cut_volume_m3 - fill_volume_m3`, in `m3`).
+    pub net_volume_m3: f64,
+    /// Number of bisection iterations performed.
+    pub iterations: usize,
+    /// Proposed graded [`TinSurface`] constructed at `balanced_elev_m`.
+    pub graded_tin: TinSurface,
+}
+
 impl TinSurface {
     /// Triangulates 3D survey points `[x, y, z]` using 2D Delaunay triangulation via `solvr`.
     ///
@@ -656,6 +673,93 @@ impl GradingPad {
         }
 
         TinSurface::from_mesh(surface.vertices, surface.triangles)
+    }
+
+    /// Balances `target_elev_m` via bisection until `|cut_volume_m3 - fill_volume_m3| <= tolerance_m3`.
+    ///
+    /// Searches `[existing_min_z - 5.0, existing_max_z + 5.0]` by calling [`Self::to_graded_tin`]
+    /// and [`crate::earthworks::compute_cut_fill_tin`] at each bisection midpoint.
+    pub fn balance_cut_fill(
+        &self,
+        existing: &TinSurface,
+        tolerance_m3: f64,
+        max_iterations: usize,
+    ) -> Result<PadBalanceResult, CivilError> {
+        if !tolerance_m3.is_finite() || tolerance_m3 < 0.0 {
+            return Err(CivilError::InvalidGrading(format!(
+                "balance tolerance_m3 must be finite and >= 0 (got {tolerance_m3})"
+            )));
+        }
+        if max_iterations == 0 {
+            return Err(CivilError::InvalidGrading(
+                "balance max_iterations must be at least 1".to_owned(),
+            ));
+        }
+        if existing.vertices.is_empty() || existing.triangles.is_empty() {
+            return Err(CivilError::InvalidTerrain(
+                "existing TIN surface must contain at least one triangle".to_owned(),
+            ));
+        }
+
+        let mut existing_min_z = f64::INFINITY;
+        let mut existing_max_z = f64::NEG_INFINITY;
+        for v in &existing.vertices {
+            if !v[2].is_finite() {
+                return Err(CivilError::InvalidTerrain(
+                    "existing TIN contains non-finite elevation".to_owned(),
+                ));
+            }
+            existing_min_z = existing_min_z.min(v[2]);
+            existing_max_z = existing_max_z.max(v[2]);
+        }
+
+        let mut lo = existing_min_z - 5.0;
+        let mut hi = existing_max_z + 5.0;
+        let mut best: Option<PadBalanceResult> = None;
+
+        for iter in 1..=max_iterations {
+            let mid = 0.5 * (lo + hi);
+            let mut candidate = self.clone();
+            candidate.target_elev_m = mid;
+            let graded = candidate.to_graded_tin(existing)?;
+            let summary = crate::earthworks::compute_cut_fill_tin(existing, &graded)?;
+
+            let result = PadBalanceResult {
+                balanced_elev_m: mid,
+                cut_volume_m3: summary.cut_m3,
+                fill_volume_m3: summary.fill_m3,
+                net_volume_m3: summary.net_m3,
+                iterations: iter,
+                graded_tin: graded,
+            };
+
+            if summary.net_m3.abs() <= tolerance_m3 {
+                return Ok(result);
+            }
+
+            let net = summary.net_m3;
+            let replace_best = best
+                .as_ref()
+                .is_none_or(|prev| net.abs() < prev.net_volume_m3.abs());
+            if replace_best {
+                best = Some(result);
+            }
+
+            // net_m3 = cut_m3 - fill_m3 decreases monotonically as target_elev_m increases.
+            if net > 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+
+            if (hi - lo).abs() <= 1e-12 {
+                break;
+            }
+        }
+
+        best.ok_or_else(|| {
+            CivilError::InvalidGrading("cut-fill balance produced no evaluation".to_owned())
+        })
     }
 
     fn validated_ccw_footprint(&self) -> Result<Vec<[f64; 2]>, CivilError> {
@@ -1408,6 +1512,42 @@ mod tests {
             .sample_elevation(2.0, 2.0)
             .ok_or_else(|| CivilError::InvalidTerrain("far sample missing".to_owned()))?;
         assert!((z_far - 10.1).abs() < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn grading_pad_balance_cut_fill_converges_on_sloped_site() -> Result<(), CivilError> {
+        let existing_pts = vec![
+            [0.0, 0.0, 10.0],
+            [100.0, 0.0, 15.0],
+            [100.0, 100.0, 15.0],
+            [0.0, 100.0, 10.0],
+            [50.0, 50.0, 12.5],
+        ];
+        let existing = TinSurface::from_points_delaunay(&existing_pts)?;
+        let pad = GradingPad {
+            footprint_xy: vec![[30.0, 30.0], [70.0, 30.0], [70.0, 70.0], [30.0, 70.0]],
+            target_elev_m: 14.0,
+            cut_slope_h_to_v: 1.5,
+            fill_slope_h_to_v: 2.0,
+        };
+
+        let balanced = pad.balance_cut_fill(&existing, 0.5, 40)?;
+        assert!(balanced.iterations >= 1 && balanced.iterations <= 40);
+        assert!(
+            balanced.net_volume_m3.abs() < 1.0,
+            "expected |net_volume_m3| < 1.0, got {}",
+            balanced.net_volume_m3
+        );
+        assert!(balanced.cut_volume_m3 > 0.0 && balanced.fill_volume_m3 > 0.0);
+        assert!((balanced.cut_volume_m3 - balanced.fill_volume_m3).abs() < 1.0);
+        assert!(balanced.balanced_elev_m > 10.0 && balanced.balanced_elev_m < 15.0);
+
+        let pad_center_z = balanced
+            .graded_tin
+            .sample_elevation(50.0, 50.0)
+            .ok_or_else(|| CivilError::InvalidTerrain("balanced pad center missing".to_owned()))?;
+        assert!((pad_center_z - balanced.balanced_elev_m).abs() < 1e-9);
         Ok(())
     }
 

@@ -6,6 +6,7 @@ pub mod corridor;
 pub mod crs;
 pub mod csf;
 pub mod deviation;
+pub mod dxf_contour;
 pub mod e57;
 pub mod earthworks;
 pub mod error;
@@ -45,6 +46,9 @@ pub use deviation::{
     DeviationBand, DeviationConfig, DeviationReport, DeviationSample, DeviationSummary,
     DeviationTolerance, ElementProgressBox, ElementProgressReport, ModelTriangle, ProgressStatus,
     compare_scans_for_4d_progress, compute_cloud_to_model_deviation,
+};
+pub use dxf_contour::{
+    DxfContourImportConfig, DxfContourReport, import_dxf_contours_to_tin, parse_dxf_contours,
 };
 pub use e57::{
     E57_DEFAULT_PAGE_SIZE, E57_FILE_SIGNATURE, E57_HEADER_SIZE, E57Data3DMetadata, E57FieldKind,
@@ -100,4 +104,4 @@ pub use stormwater::{
 };
 pub use summary::{CivilSewerageSummary, CivilSiteSummary, SewerCodePreset};
 pub use surface_dag::{SurfaceDefinition, SurfaceEditOp};
-pub use tin::{CivilDomain, DemGrid, GradingPad, TinSpatialIndex, TinSurface};
+pub use tin::{CivilDomain, DemGrid, GradingPad, PadBalanceResult, TinSpatialIndex, TinSurface};
