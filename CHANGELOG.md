@@ -9,7 +9,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- `workspace`: upgrade `solvr` to `0.6.3`.
+- `civil`: Daylight, grading, cut/fill balance and pipe normal-depth searches use the shared `solvr` 0.6.3 bisection. No action needed.
+- `collision`: Clash detection, scan-to-model deviation and viewer picking use the shared `cadr` 0.6.5 collision and spatial-index queries. No action needed.
 
 ## [0.28.0] - 2026-12-09
 
