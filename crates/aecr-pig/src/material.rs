@@ -2,8 +2,98 @@
 
 use femr::core::MaterialKind;
 use matlr::{ElasticLaw, MaterialRegistry, SolidMaterial};
+use serde::{Deserialize, Serialize};
 
 use crate::error::PigError;
+
+const fn default_base_color_rgba() -> [f32; 4] {
+    [0.8, 0.8, 0.8, 1.0]
+}
+
+const fn default_roughness() -> f32 {
+    0.5
+}
+
+const fn default_normal_strength() -> f32 {
+    1.0
+}
+
+/// Physically based rendering (PBR) material override specification for a PIG node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PbrMaterialSpec {
+    /// Linear RGBA base color `[r, g, b, a]` with each channel in `[0.0, 1.0]`.
+    #[serde(default = "default_base_color_rgba")]
+    pub base_color_rgba: [f32; 4],
+    /// Microfacet surface roughness in `[0.0, 1.0]`.
+    #[serde(default = "default_roughness")]
+    pub roughness: f32,
+    /// Metallic factor in `[0.0, 1.0]`.
+    #[serde(default)]
+    pub metallic: f32,
+    /// Normal map perturbation strength in `[0.0, 2.0]`.
+    #[serde(default = "default_normal_strength")]
+    pub normal_strength: f32,
+    /// Optional procedural or atlas texture tag identifier.
+    #[serde(default)]
+    pub texture_atlas_tag: Option<String>,
+}
+
+impl Default for PbrMaterialSpec {
+    fn default() -> Self {
+        Self {
+            base_color_rgba: default_base_color_rgba(),
+            roughness: default_roughness(),
+            metallic: 0.0,
+            normal_strength: default_normal_strength(),
+            texture_atlas_tag: None,
+        }
+    }
+}
+
+impl PbrMaterialSpec {
+    /// Validates that all PBR scalar parameters are finite and within their canonical bounds.
+    pub fn validate(&self) -> Result<(), PigError> {
+        for (idx, &channel) in self.base_color_rgba.iter().enumerate() {
+            if !channel.is_finite() || !(0.0..=1.0).contains(&channel) {
+                return Err(PigError::InvalidParameter(format!(
+                    "PbrMaterialSpec.base_color_rgba[{idx}] must be finite in [0.0, 1.0], got {channel}"
+                )));
+            }
+        }
+        if !self.roughness.is_finite() || !(0.0..=1.0).contains(&self.roughness) {
+            return Err(PigError::InvalidParameter(format!(
+                "PbrMaterialSpec.roughness must be finite in [0.0, 1.0], got {}",
+                self.roughness
+            )));
+        }
+        if !self.metallic.is_finite() || !(0.0..=1.0).contains(&self.metallic) {
+            return Err(PigError::InvalidParameter(format!(
+                "PbrMaterialSpec.metallic must be finite in [0.0, 1.0], got {}",
+                self.metallic
+            )));
+        }
+        if !self.normal_strength.is_finite() || !(0.0..=2.0).contains(&self.normal_strength) {
+            return Err(PigError::InvalidParameter(format!(
+                "PbrMaterialSpec.normal_strength must be finite in [0.0, 2.0], got {}",
+                self.normal_strength
+            )));
+        }
+        Ok(())
+    }
+
+    /// Constructs a [`PbrMaterialSpec`] from a [`SolidMaterial`]'s appearance properties.
+    #[must_use]
+    pub fn from_solid_material(mat: &SolidMaterial) -> Self {
+        let [r, g, b] = mat.appearance.base_color_rgb;
+        Self {
+            base_color_rgba: [r, g, b, 1.0],
+            roughness: mat.appearance.roughness,
+            metallic: mat.appearance.metallic,
+            normal_strength: default_normal_strength(),
+            texture_atlas_tag: None,
+        }
+    }
+}
 
 /// Returns a deterministic [`MaterialRegistry`] preloaded with `matlr` built-in engineering presets.
 #[must_use]
@@ -271,6 +361,68 @@ mod tests {
         let k = material_thermal_conductivity_w_mk(concrete)
             .ok_or_else(|| "missing thermal conductivity".to_owned())?;
         assert!((k - concrete.thermal.conductivity_w_mk).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn pbr_material_spec_defaults_validation_and_solid_conversion() -> Result<(), String> {
+        let default_spec = PbrMaterialSpec::default();
+        default_spec.validate().map_err(|e| e.to_string())?;
+        assert_eq!(default_spec.base_color_rgba, [0.8, 0.8, 0.8, 1.0]);
+        assert_eq!(default_spec.roughness, 0.5);
+        assert_eq!(default_spec.metallic, 0.0);
+        assert_eq!(default_spec.normal_strength, 1.0);
+        assert!(default_spec.texture_atlas_tag.is_none());
+
+        let parsed: PbrMaterialSpec = serde_json::from_str("{}").map_err(|e| e.to_string())?;
+        assert_eq!(parsed, default_spec);
+
+        let reg = aec_material_registry();
+        let steel =
+            resolve_aec_material(&reg, "S355").ok_or_else(|| "missing S355 preset".to_owned())?;
+        let from_steel = PbrMaterialSpec::from_solid_material(steel);
+        from_steel.validate().map_err(|e| e.to_string())?;
+        assert_eq!(
+            from_steel.base_color_rgba,
+            [
+                steel.appearance.base_color_rgb[0],
+                steel.appearance.base_color_rgb[1],
+                steel.appearance.base_color_rgb[2],
+                1.0,
+            ]
+        );
+        assert_eq!(from_steel.roughness, steel.appearance.roughness);
+        assert_eq!(from_steel.metallic, steel.appearance.metallic);
+
+        let bad_cases = [
+            PbrMaterialSpec {
+                base_color_rgba: [-0.1, 0.5, 0.5, 1.0],
+                ..PbrMaterialSpec::default()
+            },
+            PbrMaterialSpec {
+                base_color_rgba: [0.5, f32::NAN, 0.5, 1.0],
+                ..PbrMaterialSpec::default()
+            },
+            PbrMaterialSpec {
+                roughness: 1.5,
+                ..PbrMaterialSpec::default()
+            },
+            PbrMaterialSpec {
+                metallic: -0.01,
+                ..PbrMaterialSpec::default()
+            },
+            PbrMaterialSpec {
+                normal_strength: 2.5,
+                ..PbrMaterialSpec::default()
+            },
+            PbrMaterialSpec {
+                normal_strength: f32::INFINITY,
+                ..PbrMaterialSpec::default()
+            },
+        ];
+        for bad in bad_cases {
+            assert!(bad.validate().is_err());
+        }
         Ok(())
     }
 }

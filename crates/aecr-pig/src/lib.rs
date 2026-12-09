@@ -55,7 +55,7 @@ pub use graph::{
 };
 pub use ids::{ActorId, ContentHash, ElementGuid, NodeId, RevisionId, Sha256Hasher};
 pub use material::{
-    aec_material_registry, material_pbr_rgba, material_thermal_conductivity_w_mk,
+    PbrMaterialSpec, aec_material_registry, material_pbr_rgba, material_thermal_conductivity_w_mk,
     resolve_aec_material, to_femr_material_kind,
 };
 pub use migration::{

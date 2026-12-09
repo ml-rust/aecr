@@ -9,6 +9,7 @@ use crate::datum::DatumAnchor;
 use crate::error::PigError;
 use crate::graph::{NodePayload, PigGraph, PigNode, PigSnapshot};
 use crate::ids::{ActorId, ContentHash, NodeId, RevisionId};
+use crate::material::PbrMaterialSpec;
 
 /// Strategy for resolving an over-constrained or conflicting geometric sketch node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -70,6 +71,13 @@ pub enum Command {
         /// Validated project-to-survey coordinate system definition.
         coords: SharedCoordinates,
     },
+    /// Set or clear a per-node PBR material override (`None` clears the override).
+    SetMaterialOverride {
+        /// Target node identifier.
+        id: NodeId,
+        /// Replacement PBR material specification, or `None` to clear any existing override.
+        spec: Option<PbrMaterialSpec>,
+    },
 }
 
 /// Immutable audit record emitted for every committed [`CommandBus`] transaction.
@@ -105,6 +113,8 @@ struct UndoDeltaFrame {
     node_deltas: Vec<(NodeId, Option<PigNode>, Option<PigNode>)>,
     #[serde(default)]
     node_meta_deltas: Vec<(NodeId, Option<NodeBimMeta>, Option<NodeBimMeta>)>,
+    #[serde(default)]
+    material_override_deltas: Vec<(NodeId, Option<PbrMaterialSpec>, Option<PbrMaterialSpec>)>,
     record: CommandRecord,
 }
 
@@ -204,6 +214,7 @@ impl CommandBus {
 
         let mut pre_nodes: BTreeMap<NodeId, Option<PigNode>> = BTreeMap::new();
         let mut pre_node_meta: BTreeMap<NodeId, Option<NodeBimMeta>> = BTreeMap::new();
+        let mut pre_material_overrides: BTreeMap<NodeId, Option<PbrMaterialSpec>> = BTreeMap::new();
         let mut pre_dirty: BTreeMap<NodeId, bool> = BTreeMap::new();
         let mut seeds: BTreeSet<NodeId> = BTreeSet::new();
         let mut affected: BTreeSet<NodeId> = BTreeSet::new();
@@ -224,6 +235,9 @@ impl CommandBus {
                 pre_node_meta
                     .entry(target_id)
                     .or_insert_with(|| self.graph.bim_context().node_meta.get(&target_id).copied());
+                pre_material_overrides
+                    .entry(target_id)
+                    .or_insert_with(|| self.graph.material_override(target_id).cloned());
                 for downstream_id in self.graph.transitive_downstream_from(&[target_id]) {
                     affected.insert(downstream_id);
                 }
@@ -242,6 +256,7 @@ impl CommandBus {
                     &mut self.graph,
                     pre_nodes,
                     pre_node_meta,
+                    pre_material_overrides,
                     pre_dirty,
                     old_shared_coords,
                 );
@@ -261,6 +276,7 @@ impl CommandBus {
                     &mut self.graph,
                     pre_nodes,
                     pre_node_meta,
+                    pre_material_overrides,
                     pre_dirty,
                     old_shared_coords,
                 );
@@ -301,6 +317,22 @@ impl CommandBus {
                 })
                 .collect();
 
+        let material_override_deltas: Vec<(
+            NodeId,
+            Option<PbrMaterialSpec>,
+            Option<PbrMaterialSpec>,
+        )> = pre_material_overrides
+            .into_iter()
+            .filter_map(|(id, before)| {
+                let after = self.graph.material_override(id).cloned();
+                if before != after {
+                    Some((id, before, after))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
         let record = CommandRecord {
             seq,
             revision: post_revision,
@@ -324,6 +356,7 @@ impl CommandBus {
             new_shared_coords,
             node_deltas,
             node_meta_deltas,
+            material_override_deltas,
             record: record.clone(),
         });
         self.history.push(record.clone());
@@ -358,6 +391,10 @@ impl CommandBus {
         for (id, before_meta, _) in &frame.node_meta_deltas {
             self.graph.apply_node_meta_raw(*id, *before_meta);
         }
+        for (id, before_mat, _) in &frame.material_override_deltas {
+            self.graph
+                .apply_material_override_raw(*id, before_mat.clone());
+        }
         self.graph.set_shared_coords_raw(frame.old_shared_coords);
         self.graph.recompute_dirty_hashes(&dirty_roots);
         self.graph.set_revision_raw(frame.pre_revision);
@@ -377,6 +414,10 @@ impl CommandBus {
         }
         for (id, _, after_meta) in &frame.node_meta_deltas {
             self.graph.apply_node_meta_raw(*id, *after_meta);
+        }
+        for (id, _, after_mat) in &frame.material_override_deltas {
+            self.graph
+                .apply_material_override_raw(*id, after_mat.clone());
         }
         self.graph.set_shared_coords_raw(frame.new_shared_coords);
         self.graph.recompute_dirty_hashes(&dirty_roots);
@@ -421,6 +462,7 @@ fn rollback_batch(
     graph: &mut PigGraph,
     pre_nodes: BTreeMap<NodeId, Option<PigNode>>,
     pre_node_meta: BTreeMap<NodeId, Option<NodeBimMeta>>,
+    pre_material_overrides: BTreeMap<NodeId, Option<PbrMaterialSpec>>,
     pre_dirty: BTreeMap<NodeId, bool>,
     old_shared_coords: SharedCoordinates,
 ) {
@@ -429,6 +471,9 @@ fn rollback_batch(
     }
     for (id, meta) in pre_node_meta {
         graph.apply_node_meta_raw(id, meta);
+    }
+    for (id, spec) in pre_material_overrides {
+        graph.apply_material_override_raw(id, spec);
     }
     graph.restore_dirty_flags(pre_dirty);
     graph.set_shared_coords_raw(old_shared_coords);
@@ -517,6 +562,9 @@ fn execute_one_in_place(
             }
         }
         Command::SetSharedCoordinates { coords } => graph.set_shared_coords_deferred(*coords),
+        Command::SetMaterialOverride { id, spec } => {
+            graph.set_material_override_deferred(*id, spec.clone())
+        }
     }
 }
 
@@ -527,7 +575,8 @@ pub(crate) const fn command_target_id(command: &Command) -> Option<NodeId> {
         | Command::SetPayload { id, .. }
         | Command::AttachAnchor { id, .. }
         | Command::RehostOrphan { id, .. }
-        | Command::ResolveConstraintConflict { id, .. } => Some(*id),
+        | Command::ResolveConstraintConflict { id, .. }
+        | Command::SetMaterialOverride { id, .. } => Some(*id),
         Command::SetSharedCoordinates { .. } => None,
     }
 }
@@ -931,6 +980,110 @@ mod tests {
             assert_eq!(bus.graph().root_hash(), expected_root);
             assert_full_merkle_parity(bus.graph())?;
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn set_material_override_undo_redo_and_json_roundtrip() -> Result<(), PigError> {
+        use crate::material::PbrMaterialSpec;
+
+        let mut bus = CommandBus::new();
+        let actor = ActorId::new("material-designer");
+
+        let rec_insert = bus.apply(
+            actor.clone(),
+            100,
+            Command::UpsertNode {
+                node: sample_box_node(7, vec![], 5.0),
+            },
+        )?;
+        let hash_base = rec_insert.post_root_hash;
+        assert!(bus.graph().material_override(NodeId(7)).is_none());
+
+        let spec = PbrMaterialSpec {
+            base_color_rgba: [0.72, 0.35, 0.22, 1.0],
+            roughness: 0.42,
+            metallic: 0.05,
+            normal_strength: 1.25,
+            texture_atlas_tag: Some("brick_running_bond".to_owned()),
+        };
+        let cmd = Command::SetMaterialOverride {
+            id: NodeId(7),
+            spec: Some(spec.clone()),
+        };
+        let json = serde_json::to_string(&cmd)?;
+        assert!(json.contains("\"op\":\"set_material_override\""));
+        let decoded: Command = serde_json::from_str(&json)?;
+        assert_eq!(decoded, cmd);
+
+        let rec_set = bus.apply_json(actor.clone(), 200, &json)?;
+        let hash_with_override = rec_set.post_root_hash;
+        assert_eq!(rec_set.affected_nodes, vec![NodeId(7)]);
+        assert_ne!(hash_with_override, hash_base);
+        assert_eq!(bus.graph().root_hash(), hash_with_override);
+        assert_eq!(bus.graph().material_override(NodeId(7)), Some(&spec));
+
+        // Undo restores exact pre_root_hash and removes override.
+        let _ = bus.undo()?;
+        assert_eq!(bus.graph().root_hash(), hash_base);
+        assert!(bus.graph().material_override(NodeId(7)).is_none());
+
+        // Redo restores exact override and post_root_hash.
+        let _ = bus.redo()?;
+        assert_eq!(bus.graph().root_hash(), hash_with_override);
+        assert_eq!(bus.graph().material_override(NodeId(7)), Some(&spec));
+
+        // Clearing override via None restores base hash parity.
+        let rec_clear = bus.apply(
+            actor,
+            300,
+            Command::SetMaterialOverride {
+                id: NodeId(7),
+                spec: None,
+            },
+        )?;
+        assert_eq!(rec_clear.affected_nodes, vec![NodeId(7)]);
+        assert_eq!(bus.graph().root_hash(), hash_base);
+        assert!(bus.graph().material_override(NodeId(7)).is_none());
+
+        // Undo clear restores override again.
+        let _ = bus.undo()?;
+        assert_eq!(bus.graph().root_hash(), hash_with_override);
+        assert_eq!(bus.graph().material_override(NodeId(7)), Some(&spec));
+
+        // Canonical -0.0 vs +0.0 produces identical root_hash.
+        let neg_zero_spec = PbrMaterialSpec {
+            base_color_rgba: [-0.0, 0.5, 0.5, 1.0],
+            roughness: -0.0,
+            metallic: -0.0,
+            normal_strength: -0.0,
+            texture_atlas_tag: None,
+        };
+        let pos_zero_spec = PbrMaterialSpec {
+            base_color_rgba: [0.0, 0.5, 0.5, 1.0],
+            roughness: 0.0,
+            metallic: 0.0,
+            normal_strength: 0.0,
+            texture_atlas_tag: None,
+        };
+        let rec_neg = bus.apply(
+            ActorId::new("canonical-check"),
+            400,
+            Command::SetMaterialOverride {
+                id: NodeId(7),
+                spec: Some(neg_zero_spec),
+            },
+        )?;
+        let rec_pos = bus.apply(
+            ActorId::new("canonical-check"),
+            500,
+            Command::SetMaterialOverride {
+                id: NodeId(7),
+                spec: Some(pos_zero_spec),
+            },
+        )?;
+        assert_eq!(rec_neg.post_root_hash, rec_pos.post_root_hash);
 
         Ok(())
     }

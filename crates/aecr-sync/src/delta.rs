@@ -669,7 +669,8 @@ const fn command_target_id(cmd: &Command) -> Option<NodeId> {
         | Command::SetPayload { id, .. }
         | Command::AttachAnchor { id, .. }
         | Command::RehostOrphan { id, .. }
-        | Command::ResolveConstraintConflict { id, .. } => Some(*id),
+        | Command::ResolveConstraintConflict { id, .. }
+        | Command::SetMaterialOverride { id, .. } => Some(*id),
         Command::SetSharedCoordinates { .. } => None,
     }
 }

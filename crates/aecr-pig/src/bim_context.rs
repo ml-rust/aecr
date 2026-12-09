@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::PigError;
 use crate::ids::{ActorId, NodeId};
+use crate::material::PbrMaterialSpec;
 
 /// Identifier for a construction phase in a project timeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -566,6 +567,9 @@ pub struct ProjectBimContext {
     /// Shared project-to-survey coordinate system definition.
     #[serde(default)]
     pub shared_coords: SharedCoordinates,
+    /// Per-node PBR material overrides keyed by [`NodeId`].
+    #[serde(default)]
+    pub material_overrides: BTreeMap<NodeId, PbrMaterialSpec>,
 }
 
 impl ProjectBimContext {
@@ -576,6 +580,7 @@ impl ProjectBimContext {
             && self.design_options.is_empty()
             && self.worksets.is_empty()
             && self.shared_coords == SharedCoordinates::default()
+            && self.material_overrides.is_empty()
     }
 }
 

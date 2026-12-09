@@ -17,6 +17,7 @@ use crate::graph::{
     compute_root_hash_with_bim, kahn_topo_sort,
 };
 use crate::ids::{ActorId, ContentHash, ElementGuid, NodeId, RevisionId};
+use crate::material::PbrMaterialSpec;
 
 /// Edge bitmask bit indicating an upstream dataflow dependency (`PigNode::inputs`).
 pub const EDGE_INPUT: u8 = 1;
@@ -1531,6 +1532,10 @@ enum StoredCommand {
     SetSharedCoordinates {
         coords: StoredSharedCoordinates,
     },
+    SetMaterialOverride {
+        id: u64,
+        spec: Option<StoredPbrMaterialSpec>,
+    },
 }
 
 impl TryFrom<&Command> for StoredCommand {
@@ -1573,6 +1578,10 @@ impl TryFrom<&Command> for StoredCommand {
                     survey_point_m: coords.survey_point_m,
                     true_north_rad: coords.true_north_rad,
                 },
+            },
+            Command::SetMaterialOverride { id, spec } => Self::SetMaterialOverride {
+                id: id.0,
+                spec: spec.as_ref().map(StoredPbrMaterialSpec::from),
             },
         })
     }
@@ -1621,6 +1630,10 @@ impl TryFrom<StoredCommand> for Command {
                     survey_point_m: coords.survey_point_m,
                     true_north_rad: coords.true_north_rad,
                 },
+            },
+            StoredCommand::SetMaterialOverride { id, spec } => Self::SetMaterialOverride {
+                id: NodeId(id),
+                spec: spec.map(PbrMaterialSpec::from),
             },
         })
     }
@@ -1737,6 +1750,47 @@ impl Default for StoredSharedCoordinates {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
+struct StoredPbrMaterialSpec {
+    base_color_rgba: [f32; 4],
+    roughness: f32,
+    metallic: f32,
+    normal_strength: f32,
+    texture_atlas_tag: Option<String>,
+}
+
+impl From<&PbrMaterialSpec> for StoredPbrMaterialSpec {
+    fn from(spec: &PbrMaterialSpec) -> Self {
+        Self {
+            base_color_rgba: spec.base_color_rgba,
+            roughness: spec.roughness,
+            metallic: spec.metallic,
+            normal_strength: spec.normal_strength,
+            texture_atlas_tag: spec.texture_atlas_tag.clone(),
+        }
+    }
+}
+
+impl From<StoredPbrMaterialSpec> for PbrMaterialSpec {
+    fn from(stored: StoredPbrMaterialSpec) -> Self {
+        Self {
+            base_color_rgba: stored.base_color_rgba,
+            roughness: stored.roughness,
+            metallic: stored.metallic,
+            normal_strength: stored.normal_strength,
+            texture_atlas_tag: stored.texture_atlas_tag,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
+struct StoredNodeMaterialOverride {
+    node_id: u64,
+    spec: StoredPbrMaterialSpec,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(derive(Debug))]
 struct StoredBimContext {
@@ -1745,6 +1799,7 @@ struct StoredBimContext {
     design_options: Vec<StoredDesignOption>,
     worksets: Vec<StoredWorksetDefinition>,
     shared_coords: StoredSharedCoordinates,
+    material_overrides: Vec<StoredNodeMaterialOverride>,
 }
 
 impl From<&ProjectBimContext> for StoredBimContext {
@@ -1796,6 +1851,14 @@ impl From<&ProjectBimContext> for StoredBimContext {
                 survey_point_m: bim.shared_coords.survey_point_m,
                 true_north_rad: bim.shared_coords.true_north_rad,
             },
+            material_overrides: bim
+                .material_overrides
+                .iter()
+                .map(|(&id, spec)| StoredNodeMaterialOverride {
+                    node_id: id.0,
+                    spec: StoredPbrMaterialSpec::from(spec),
+                })
+                .collect(),
         }
     }
 }
@@ -1815,6 +1878,10 @@ impl From<StoredBimContext> for ProjectBimContext {
                     workset: WorksetId(entry.workset),
                 },
             );
+        }
+        let mut material_overrides = BTreeMap::new();
+        for entry in stored.material_overrides {
+            material_overrides.insert(NodeId(entry.node_id), PbrMaterialSpec::from(entry.spec));
         }
         Self {
             node_meta,
@@ -1853,6 +1920,7 @@ impl From<StoredBimContext> for ProjectBimContext {
                 survey_point_m: stored.shared_coords.survey_point_m,
                 true_north_rad: stored.shared_coords.true_north_rad,
             },
+            material_overrides,
         }
     }
 }

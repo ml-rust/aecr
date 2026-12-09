@@ -11,6 +11,7 @@ use crate::bim_context::{
 use crate::datum::{DatumAnchor, FaceSignatureRef, SurfaceKindRef};
 use crate::error::PigError;
 use crate::ids::{ContentHash, ElementGuid, NodeId, RevisionId, Sha256Hasher};
+use crate::material::PbrMaterialSpec;
 use crate::view::{LevelCutPlaneFilter, node_z_interval};
 
 /// Semantic category of a node in a [`PigGraph`].
@@ -307,6 +308,7 @@ impl PigGraph {
         }
         self.dirty_set.remove(&id);
         self.bim_context.node_meta.remove(&id);
+        self.bim_context.material_overrides.remove(&id);
         for dep_id in downstream {
             if dep_id != id && self.nodes.contains_key(&dep_id) {
                 if let Some(pd) = pre_dirty.as_deref_mut() {
@@ -463,6 +465,9 @@ impl PigGraph {
                 }
             }
         }
+        for spec in snapshot.bim_context.material_overrides.values() {
+            spec.validate()?;
+        }
         let expected_root = compute_root_hash_with_bim(&snapshot.nodes, &snapshot.bim_context);
         if expected_root != snapshot.root_hash {
             return Err(PigError::InvalidParameter(format!(
@@ -573,6 +578,40 @@ impl PigGraph {
         Ok(())
     }
 
+    /// Returns the per-node [`PbrMaterialSpec`] override for `id`, if any.
+    #[inline]
+    pub fn material_override(&self, id: NodeId) -> Option<&PbrMaterialSpec> {
+        self.bim_context.material_overrides.get(&id)
+    }
+
+    /// Sets or clears a validated per-node [`PbrMaterialSpec`] override, updating hashes and revision.
+    pub fn set_material_override(
+        &mut self,
+        id: NodeId,
+        spec: Option<PbrMaterialSpec>,
+    ) -> Result<(), PigError> {
+        self.set_material_override_deferred(id, spec)?;
+        self.mark_dirty_closure(&[id], &[]);
+        self.recompute_dirty_hashes(&[]);
+        self.revision = self.revision.next();
+        Ok(())
+    }
+
+    pub(crate) fn set_material_override_deferred(
+        &mut self,
+        id: NodeId,
+        spec: Option<PbrMaterialSpec>,
+    ) -> Result<(), PigError> {
+        if let Some(ref mat) = spec {
+            mat.validate()?;
+        }
+        if !self.nodes.contains_key(&id) {
+            return Err(PigError::NodeNotFound(id));
+        }
+        self.apply_material_override_raw(id, spec);
+        Ok(())
+    }
+
     /// Filters all graph nodes for a phased/optioned/workset-filtered view or BOQ.
     ///
     /// Returns visible `(NodeId, PhaseGraphicStatus)` pairs in deterministic [`NodeId`] order.
@@ -662,6 +701,21 @@ impl PigGraph {
             }
             _ => {
                 self.bim_context.node_meta.remove(&id);
+            }
+        }
+    }
+
+    pub(crate) fn apply_material_override_raw(
+        &mut self,
+        id: NodeId,
+        spec: Option<PbrMaterialSpec>,
+    ) {
+        match spec {
+            Some(mat) => {
+                self.bim_context.material_overrides.insert(id, mat);
+            }
+            None => {
+                self.bim_context.material_overrides.remove(&id);
             }
         }
     }
@@ -965,6 +1019,27 @@ fn hash_bim_context(hasher: &mut Sha256Hasher, bim: &ProjectBimContext) {
     hash_f64_slice(hasher, &bim.shared_coords.project_base_point_m);
     hash_f64_slice(hasher, &bim.shared_coords.survey_point_m);
     hash_f64(hasher, bim.shared_coords.true_north_rad);
+
+    if !bim.material_overrides.is_empty() {
+        hasher.update(b"aecr-pig-mat-v1");
+        hash_u64(hasher, bim.material_overrides.len() as u64);
+        for (&id, spec) in &bim.material_overrides {
+            hash_u64(hasher, id.0);
+            for &channel in &spec.base_color_rgba {
+                hash_f32(hasher, channel);
+            }
+            hash_f32(hasher, spec.roughness);
+            hash_f32(hasher, spec.metallic);
+            hash_f32(hasher, spec.normal_strength);
+            match &spec.texture_atlas_tag {
+                Some(tag) => {
+                    hasher.update(&[1]);
+                    hash_str(hasher, tag);
+                }
+                None => hasher.update(&[0]),
+            }
+        }
+    }
 }
 
 pub(crate) fn kahn_topo_sort(
@@ -1431,6 +1506,12 @@ fn hash_u64(hasher: &mut Sha256Hasher, v: u64) {
 fn hash_str(hasher: &mut Sha256Hasher, s: &str) {
     hash_u64(hasher, s.len() as u64);
     hasher.update(s.as_bytes());
+}
+
+#[inline]
+fn hash_f32(hasher: &mut Sha256Hasher, v: f32) {
+    let canonical = if v == 0.0 { 0.0_f32 } else { v };
+    hasher.update(&canonical.to_bits().to_le_bytes());
 }
 
 #[inline]

@@ -581,7 +581,8 @@ fn collect_working_nodes_and_overlays<'a>(
                     Command::AttachAnchor { .. }
                     | Command::RehostOrphan { .. }
                     | Command::ResolveConstraintConflict { .. }
-                    | Command::SetSharedCoordinates { .. } => {}
+                    | Command::SetSharedCoordinates { .. }
+                    | Command::SetMaterialOverride { .. } => {}
                 }
             }
         }
