@@ -1,10 +1,14 @@
 //! Tier 2 background physics verification wiring (`femr`, `electr`, `mepr`) over PIG snapshots.
 
+pub mod acoustics;
 pub mod electrical;
 pub mod mep;
 pub mod runner;
 pub mod schema;
 pub mod structural;
+mod structural_advanced;
+
+pub use acoustics::{MepAcousticsReport, MepAcousticsSummary, verify_mep_acoustics};
 
 pub use electrical::{
     ElectricalEvalConfig, ElectricalReport, ElectricalSummary, PanelCircuitRow, PanelSchedule,
@@ -24,11 +28,12 @@ pub use runner::{
     register_and_run_tier2_cpu, verify_snapshot_tier2, verify_snapshot_tier2_cpu,
 };
 pub use schema::{
-    DuctFittingKind, DuctFittingSpec, ElectricalGeneratorSpec, ElectricalVoltageFactor,
-    FinalCircuitSpec, FixtureSizingStandard, FrictionFormulaDto, MepPipeLinkKindDto,
-    MepPipeNodeKindDto, MepPortConnection, MepPortDirection, MepPortSpec, MepSystemKind,
-    PhaseAssignment, PigBeamDistributedLoad, PigNodalLoad, PigPhysicsSpec, PumpCurveDto,
-    StructuralMaterialSpec, StructuralMemberDesign, StructuralSectionSpec,
+    AcousticSurfaceSpec, DesignSpectrumSpec, DuctFittingKind, DuctFittingSpec,
+    ElectricalGeneratorSpec, ElectricalVoltageFactor, FinalCircuitSpec, FixtureSizingStandard,
+    FrictionFormulaDto, MepPipeLinkKindDto, MepPipeNodeKindDto, MepPortConnection,
+    MepPortDirection, MepPortSpec, MepSystemKind, ModalCombinationRuleSpec, PhaseAssignment,
+    PigBeamDistributedLoad, PigNodalLoad, PigPhysicsSpec, PumpCurveDto, PushoverHingeSpec,
+    PushoverLateralLoadSpec, StructuralMaterialSpec, StructuralMemberDesign, StructuralSectionSpec,
     check_port_compatibility, collect_anchor_target_ids, parse_physics_spec,
     resolve_grid_intersection_xy, resolve_grid_intersection_xyz, resolve_level_elevation,
     resolve_node_elevation, resolve_node_position,

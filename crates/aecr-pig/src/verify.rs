@@ -58,6 +58,8 @@ pub enum CheckKind {
     MepHydraulics,
     /// Background fire sprinkler remote-area hydraulic and water-supply checks.
     FireSprinkler,
+    /// Background ISO 3382 room acoustics reverberation time and IEC 60268-16 STI checks.
+    MepAcoustics,
 }
 
 impl CheckKind {
@@ -74,7 +76,8 @@ impl CheckKind {
             | Self::MepThermal
             | Self::ElectricalPower
             | Self::MepHydraulics
-            | Self::FireSprinkler => VerificationTier::Tier2Background,
+            | Self::FireSprinkler
+            | Self::MepAcoustics => VerificationTier::Tier2Background,
         }
     }
 }

@@ -117,6 +117,10 @@ pub enum PigError {
     #[error("MEP fire sprinkler error: {0}")]
     MeprFire(#[from] mepr::fire::FireError),
 
+    /// Underlying ISO 3382 room acoustics or IEC 60268-16 STI error.
+    #[error("MEP acoustics error: {0}")]
+    MeprAcoustics(#[from] mepr::acoustics::AcousticsError),
+
     /// Persistent `redb` + `rkyv` project store error.
     #[cfg(feature = "store")]
     #[error("project store error: {0}")]

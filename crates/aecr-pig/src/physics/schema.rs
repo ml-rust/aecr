@@ -7,6 +7,8 @@ use electr::fault::VoltageFactorMode;
 use electr::protect::{CableSpec, InstallationMethod};
 use femr::core::{BeamSection, DofMask, Material, MaterialId, MaterialKind, Section, SectionId};
 use femr::design::DesignCodePack;
+use femr::solver::{DesignSpectrum, ModalCombinationRule};
+use mepr::acoustics::{AcousticSurface, SurfaceAxis};
 use mepr::core::{FluidSpec, PipeRoughness};
 use mepr::fire::HazardClassSpec;
 use mepr::fluid::{FrictionFormula, LinkKind, NodeKind as FluidNodeKind, PumpCurve};
@@ -67,6 +69,30 @@ const fn default_max_vdrop() -> f64 {
 
 fn default_vector_group() -> String {
     "Dyn11".to_owned()
+}
+
+const fn default_heating_setpoint_c() -> f64 {
+    20.0
+}
+
+const fn default_cooling_setpoint_c() -> f64 {
+    27.0
+}
+
+const fn default_warmup_days() -> usize {
+    7
+}
+
+const fn default_ground_temp_c() -> f64 {
+    10.0
+}
+
+const fn default_occupied_start_hour() -> u8 {
+    8
+}
+
+const fn default_occupied_end_hour() -> u8 {
+    18
 }
 
 /// Material specification carried on structural PIG elements.
@@ -1045,6 +1071,160 @@ impl FinalCircuitSpec {
     }
 }
 
+/// Seismic design response spectrum specification (Eurocode 8 or ASCE 7-22).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum DesignSpectrumSpec {
+    /// Eurocode 8 (EN 1998-1) 4-branch horizontal design acceleration spectrum.
+    Eurocode8 {
+        /// Reference peak ground acceleration `a_gR` in `m/s^2` (`>= 0`).
+        ag_m_s2: f64,
+        /// Soil factor `S` (`> 0`).
+        soil_s: f64,
+        /// Lower limit of the constant spectral acceleration branch `T_B` in seconds (`> 0`).
+        tb_s: f64,
+        /// Upper limit of the constant spectral acceleration branch `T_C` in seconds (`>= tb_s`).
+        tc_s: f64,
+        /// Beginning of the constant displacement response range `T_D` in seconds (`>= tc_s`).
+        td_s: f64,
+        /// Behavior factor `q` (`>= 1.0`).
+        behavior_q: f64,
+        /// Importance factor `gamma_I` (`> 0`).
+        importance_gamma_i: f64,
+    },
+    /// ASCE 7-22 (§11.4.5) 4-branch horizontal design response spectrum.
+    Asce7 {
+        /// Design spectral response acceleration parameter at short periods `S_DS` in `g` (`> 0`).
+        sds_g: f64,
+        /// Design spectral response acceleration parameter at 1-second period `S_D1` in `g` (`> 0`).
+        sd1_g: f64,
+        /// Long-period transition period `T_L` in seconds (`>= S_D1 / S_DS`).
+        tl_s: f64,
+        /// Response modification coefficient `R` (`>= 1.0`).
+        r_factor: f64,
+        /// Seismic importance factor `I_e` (`> 0`).
+        importance_ie: f64,
+    },
+}
+
+impl DesignSpectrumSpec {
+    /// Converts this DTO into a [`femr::solver::DesignSpectrum`].
+    #[must_use]
+    pub const fn to_femr(self) -> DesignSpectrum {
+        match self {
+            Self::Eurocode8 {
+                ag_m_s2,
+                soil_s,
+                tb_s,
+                tc_s,
+                td_s,
+                behavior_q,
+                importance_gamma_i,
+            } => DesignSpectrum::Eurocode8 {
+                ag_m_s2,
+                soil_s,
+                tb_s,
+                tc_s,
+                td_s,
+                behavior_q,
+                importance_gamma_i,
+            },
+            Self::Asce7 {
+                sds_g,
+                sd1_g,
+                tl_s,
+                r_factor,
+                importance_ie,
+            } => DesignSpectrum::Asce7 {
+                sds_g,
+                sd1_g,
+                tl_s,
+                r_factor,
+                importance_ie,
+            },
+        }
+    }
+}
+
+/// Modal response combination rule for seismic response-spectrum analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "rule", rename_all = "snake_case")]
+pub enum ModalCombinationRuleSpec {
+    /// Square Root of Sum of Squares (SRSS).
+    Srss,
+    /// Complete Quadratic Combination (Der Kiureghian, 1981) with uniform damping ratio.
+    Cqc {
+        /// Viscous modal damping ratio `zeta` in `(0, 1)`.
+        damping_ratio: f64,
+    },
+}
+
+impl ModalCombinationRuleSpec {
+    /// Converts this DTO into a [`femr::solver::ModalCombinationRule`].
+    #[must_use]
+    pub const fn to_femr(self) -> ModalCombinationRule {
+        match self {
+            Self::Srss => ModalCombinationRule::Srss,
+            Self::Cqc { damping_ratio } => ModalCombinationRule::Cqc { damping_ratio },
+        }
+    }
+}
+
+/// Reference invariant lateral load entry for nonlinear pushover analysis.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PushoverLateralLoadSpec {
+    /// Target structural node key (matching [`PigNode::name`] or numeric [`NodeId`]).
+    pub node_key: String,
+    /// Reference force along global `+X` in Newtons.
+    #[serde(default)]
+    pub fx_n: f64,
+    /// Reference force along global `+Y` in Newtons.
+    #[serde(default)]
+    pub fy_n: f64,
+    /// Reference force along global `+Z` in Newtons.
+    #[serde(default)]
+    pub fz_n: f64,
+}
+
+/// Concentrated flexural plastic-hinge specification referencing a structural beam or column.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PushoverHingeSpec {
+    /// Target structural member key (matching [`PigNode::name`] or numeric [`NodeId`]).
+    pub member_key: String,
+    /// Flexural yield moment capacity `M_y` in `N*m` (`> 0`).
+    pub yield_moment_n_m: f64,
+    /// Post-yield flexural hardening ratio `alpha` in `[1e-3, 1.0]`.
+    pub post_yield_hardening_alpha: f64,
+    /// Ultimate plastic hinge rotation capacity `theta_u` in radians (`> 0`).
+    pub ultimate_rotation_rad: f64,
+}
+
+/// Room boundary surface specification for ISO 3382 room acoustics analysis.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AcousticSurfaceSpec {
+    /// Human-readable surface identifier (for example, `"Ceiling"` or `"NorthWall"`).
+    pub name: String,
+    /// Surface area in square meters (`> 0`).
+    pub area_m2: f64,
+    /// Random-incidence sound absorption coefficients (`0.0..=1.0`) for `[125, 250, 500, 1000, 2000, 4000]` Hz.
+    pub absorption_alpha: [f64; 6],
+    /// Orthogonal room axis used by the Fitzroy reverberation time formula.
+    pub axis: SurfaceAxis,
+}
+
+impl AcousticSurfaceSpec {
+    /// Converts this DTO into a [`mepr::acoustics::AcousticSurface`].
+    #[must_use]
+    pub fn to_mepr(&self) -> AcousticSurface {
+        AcousticSurface {
+            name: self.name.clone(),
+            area_m2: self.area_m2,
+            absorption_alpha: self.absorption_alpha,
+            axis: self.axis,
+        }
+    }
+}
+
 /// Tagged engineering physics DTOs carried inside [`NodePayload::CustomJson`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "pig_domain", rename_all = "snake_case")]
@@ -1495,6 +1675,182 @@ pub enum PigPhysicsSpec {
         /// Typed physical connection ports on this fixture.
         #[serde(default)]
         ports: Vec<MepPortSpec>,
+    },
+    /// Seismic modal response-spectrum analysis configuration (Eurocode 8 / ASCE 7, SRSS / CQC).
+    StructuralResponseSpectrum {
+        /// Horizontal design or elastic acceleration response spectrum.
+        spectrum: DesignSpectrumSpec,
+        /// Seismic excitation direction vector `[dx, dy, dz]`.
+        direction: [f64; 3],
+        /// Modal response combination rule (`Srss` or `Cqc`).
+        combination: ModalCombinationRuleSpec,
+        /// Optional maximum allowable combined base shear magnitude in kN.
+        #[serde(default)]
+        max_base_shear_kn: Option<f64>,
+        /// Optional minimum required cumulative effective modal mass ratio (defaults to `0.90`).
+        #[serde(default)]
+        min_effective_mass_ratio: Option<f64>,
+    },
+    /// Displacement-controlled nonlinear inelastic plastic-hinge pushover analysis specification.
+    StructuralPushover {
+        /// Control structural node key (matching [`PigNode::name`] or numeric [`NodeId`]).
+        control_node_key: String,
+        /// Local DOF index (`0..6` for `[ux, uy, uz, rx, ry, rz]`) on the control node.
+        control_dof: usize,
+        /// Target control-node displacement in meters (or radians for rotational DOFs).
+        target_displacement_m: f64,
+        /// Initial number of equal displacement increments (`>= 1`).
+        initial_steps: usize,
+        /// Reference invariant lateral load pattern entries.
+        lateral_loads: Vec<PushoverLateralLoadSpec>,
+        /// Concentrated flexural plastic hinges assigned to structural members.
+        hinges: Vec<PushoverHingeSpec>,
+        /// Optional maximum allowable equivalent SDOF displacement ductility demand `mu`.
+        #[serde(default)]
+        max_ductility_demand: Option<f64>,
+    },
+    /// Isolated rectangular shallow footing geotechnical and punching shear check specification.
+    StructuralShallowFoundation {
+        /// Footing width `B_x` along global `X` in meters (`> 0`).
+        width_bx_m: f64,
+        /// Footing length `L_y` along global `Y` in meters (`> 0`).
+        length_ly_m: f64,
+        /// Footing slab thickness `h` in meters (`> 0`).
+        thickness_h_m: f64,
+        /// Embedment depth `D_f` from ground surface to footing base in meters (`>= 0`).
+        embedment_d_m: f64,
+        /// Supported column dimension `c_x` along `X` in meters (`0 < c_x <= width_bx_m`).
+        column_cx_m: f64,
+        /// Supported column dimension `c_y` along `Y` in meters (`0 < c_y <= length_ly_m`).
+        column_cy_m: f64,
+        /// Effective slab flexural/shear depth `d` in meters (`0 < d < thickness_h_m`).
+        effective_depth_d_m: f64,
+        /// Effective soil cohesion `c'` (or undrained shear strength `c_u` when `phi = 0`) in kPa (`>= 0`).
+        cohesion_kpa: f64,
+        /// Effective soil internal friction angle `phi'` in degrees (`0 <= phi < 85`).
+        friction_angle_deg: f64,
+        /// Effective soil unit weight `gamma` in `kN/m^3` (`> 0`).
+        unit_weight_kn_m3: f64,
+        /// Footing-base to soil sliding friction coefficient `mu` (`>= 0`).
+        base_friction_coeff: f64,
+        /// Global bearing safety factor `FS` applied to `q_ult` (`> 0`).
+        bearing_safety_factor: f64,
+        /// Factored vertical axial load `N` at top of footing in kN (compression positive).
+        axial_n_kn: f64,
+        /// Factored horizontal shear force `V_x` at top of footing along `+X` in kN.
+        #[serde(default)]
+        shear_vx_kn: f64,
+        /// Factored horizontal shear force `V_y` at top of footing along `+Y` in kN.
+        #[serde(default)]
+        shear_vy_kn: f64,
+        /// Factored bending moment `M_x` at top of footing about `+X` in `kN*m`.
+        #[serde(default)]
+        moment_mx_knm: f64,
+        /// Factored bending moment `M_y` at top of footing about `+Y` in `kN*m`.
+        #[serde(default)]
+        moment_my_knm: f64,
+        /// Characteristic concrete cylinder compressive strength `f_ck` / `f'_c` in MPa (`> 0`).
+        fck_mpa: f64,
+        /// Optional built-in design code pack override (`"eurocode-generic"`, `"aci-generic"`, etc.).
+        #[serde(default)]
+        code_pack_id: Option<String>,
+    },
+    /// Rigid-cap pile group foundation check specification.
+    StructuralPileFoundation {
+        /// Plan coordinates `[x_m, y_m]` of each pile relative to the pile-cap load reference point.
+        piles: Vec<[f64; 2]>,
+        /// Single-pile design axial compression capacity in kN (`> 0`).
+        axial_capacity_kn: f64,
+        /// Single-pile design axial tension (uplift) capacity in kN (`>= 0`).
+        tension_capacity_kn: f64,
+        /// Single-pile design lateral shear capacity in kN (`> 0`).
+        lateral_capacity_kn: f64,
+        /// Single-pile elastic axial stiffness `k_p` in `kN/m` (`> 0`).
+        pile_axial_stiffness_kn_m: f64,
+        /// Pile group efficiency factor `eta_g` in `(0, 1]`.
+        group_efficiency: f64,
+        /// Factored vertical axial load `N` on the pile cap in kN (compression positive).
+        axial_n_kn: f64,
+        /// Factored horizontal shear `V_x` along `+X` in kN.
+        #[serde(default)]
+        shear_vx_kn: f64,
+        /// Factored horizontal shear `V_y` along `+Y` in kN.
+        #[serde(default)]
+        shear_vy_kn: f64,
+        /// Factored bending moment `M_x` about `+X` in `kN*m`.
+        #[serde(default)]
+        moment_mx_knm: f64,
+        /// Factored bending moment `M_y` about `+Y` in `kN*m`.
+        #[serde(default)]
+        moment_my_knm: f64,
+    },
+    /// ISO 52016-1 8760-hour annual multi-node RC thermal simulation configuration.
+    MepAnnualThermalConfig {
+        /// Indoor sensible heating setpoint temperature in degrees Celsius (default `20.0`).
+        #[serde(default = "default_heating_setpoint_c")]
+        heating_setpoint_c: f64,
+        /// Indoor sensible cooling setpoint temperature in degrees Celsius (default `27.0`).
+        #[serde(default = "default_cooling_setpoint_c")]
+        cooling_setpoint_c: f64,
+        /// Number of warmup days simulated prior to recording annual totals (default `7`).
+        #[serde(default = "default_warmup_days")]
+        warmup_days: usize,
+        /// Undisturbed deep ground boundary temperature in degrees Celsius (default `10.0`).
+        #[serde(default = "default_ground_temp_c")]
+        ground_temp_c: f64,
+        /// Optional raw EnergyPlus Weather (EPW) text content.
+        #[serde(default)]
+        epw_content: Option<String>,
+        /// Optional raw TMY3 CSV text content (used when `epw_content` is `None`).
+        #[serde(default)]
+        tmy3_content: Option<String>,
+        /// Optional maximum allowable annual heating energy demand per zone in `kWh`.
+        #[serde(default)]
+        max_annual_heating_kwh: Option<f64>,
+        /// Optional maximum allowable annual cooling energy demand per zone in `kWh`.
+        #[serde(default)]
+        max_annual_cooling_kwh: Option<f64>,
+    },
+    /// Perez-sky annual daylight autonomy (`sDA` / `ASE`) evaluation zone specification.
+    MepDaylightZone {
+        /// Rectangular room interior dimensions `[width_x_m, depth_y_m, height_z_m]` in meters.
+        room_dims_m: [f64; 3],
+        /// Workplane horizontal illuminance sensor coordinates `[x_m, y_m, z_m]` in room-local meters.
+        sensors: Vec<[f64; 3]>,
+        /// First occupied hour of day inclusive (`1..=24`, default `8`).
+        #[serde(default = "default_occupied_start_hour")]
+        occupied_start_hour: u8,
+        /// Last occupied hour of day inclusive (`1..=24`, default `18`).
+        #[serde(default = "default_occupied_end_hour")]
+        occupied_end_hour: u8,
+        /// Optional minimum required Spatial Daylight Autonomy (`sDA`) in percent (defaults to `55.0`).
+        #[serde(default)]
+        min_sda_percent: Option<f64>,
+        /// Optional maximum allowable Annual Sunlight Exposure (`ASE`) in percent (defaults to `10.0`).
+        #[serde(default)]
+        max_ase_percent: Option<f64>,
+    },
+    /// ISO 3382-1/2 octave-band room acoustics and IEC 60268-16 STI evaluation room.
+    MepAcousticRoom {
+        /// Enclosed room air volume in cubic meters (`> 0`).
+        volume_m3: f64,
+        /// Bounding room surfaces with areas, absorption spectra, and Fitzroy axis orientations.
+        surfaces: Vec<AcousticSurfaceSpec>,
+        /// Air sound energy attenuation coefficient `m` in `m^-1` for 6 octave bands (`>= 0`).
+        #[serde(default)]
+        air_absorption_m: [f64; 6],
+        /// Ambient background noise sound pressure level in dB for 6 octave bands.
+        background_noise_db: [f64; 6],
+        /// Sound source power level `L_w` in dB re `1e-12 W` for 6 octave bands.
+        source_power_db: [f64; 6],
+        /// Source-to-listener distance in meters (`> 0`).
+        listener_distance_m: f64,
+        /// Optional maximum allowable mid-frequency reverberation time (`RT60`) in seconds.
+        #[serde(default)]
+        max_rt60_s: Option<f64>,
+        /// Optional minimum required IEC 60268-16 Speech Transmission Index (`STI`, `0.0..=1.0`).
+        #[serde(default)]
+        min_sti: Option<f64>,
     },
 }
 

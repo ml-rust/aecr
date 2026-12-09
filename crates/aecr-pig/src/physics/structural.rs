@@ -8,14 +8,15 @@ use femr::core::{
     SectionId, StructuralModel,
 };
 use femr::design::{
-    DesignCodePack, RcBeamInput, RcColumnInput, SteelMemberInput, check_rc_column_pm,
-    check_steel_member, design_rc_beam,
+    DesignCodePack, PileGroupInput, RcBeamInput, RcColumnInput, ShallowFootingInput,
+    SteelMemberInput, check_rc_column_pm, check_steel_member, design_rc_beam,
 };
 use femr::elements::beam_local_frame;
 use femr::solver::{
-    MassFormulation, ModalConfig, PDeltaConfig, SolverConfig, solve_modal_analysis, solve_pdelta,
-    solve_static,
+    GlobalDofMap, MassFormulation, ModalConfig, PDeltaConfig, SolverConfig, solve_modal_analysis,
+    solve_pdelta, solve_static,
 };
+use numr::algorithm::iterative::IterativeSolvers;
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::dtype::DType;
 use numr::ops::{ScalarOps, TensorOps};
@@ -28,6 +29,11 @@ use crate::physics::schema::{
     PigBeamDistributedLoad, PigNodalLoad, PigPhysicsSpec, StructuralMaterialSpec,
     StructuralMemberDesign, StructuralSectionSpec, collect_anchor_target_ids, parse_physics_spec,
     resolve_node_position,
+};
+use crate::physics::structural_advanced::{
+    AdvancedStructuralMetrics, ParsedPileFoundation, ParsedPushover, ParsedResponseSpectrum,
+    ParsedShallowFoundation, StructuralKeyLookup, evaluate_foundations, evaluate_pushovers,
+    evaluate_response_spectra, to_pile_coordinates,
 };
 use crate::verify::{Diagnostic, DiagnosticSeverity};
 
@@ -91,6 +97,18 @@ pub struct StructuralSummary {
     pub modal_mass_participation_x: Option<f64>,
     /// Cumulative modal mass participation ratio along global Y across extracted modes.
     pub modal_mass_participation_y: Option<f64>,
+    /// Peak combined seismic response-spectrum base shear magnitude in kN.
+    pub seismic_base_shear_kn: Option<f64>,
+    /// Minimum cumulative seismic effective modal mass participation ratio along excitation axis.
+    pub seismic_effective_mass_ratio: Option<f64>,
+    /// Peak resisting base shear reached during nonlinear pushover analysis in kN.
+    pub pushover_peak_base_shear_kn: Option<f64>,
+    /// Equivalent SDOF displacement ductility demand `mu` at the N2 performance point.
+    pub pushover_ductility_demand: Option<f64>,
+    /// Maximum governing utilization ratio across checked shallow and pile foundations.
+    pub max_foundation_utilization: Option<f64>,
+    /// Number of shallow footing and pile group foundations checked.
+    pub foundations_checked: usize,
 }
 
 /// Complete output of [`verify_structural`].
@@ -108,6 +126,7 @@ pub struct StructuralReport {
 
 struct ParsedStructuralNode {
     pig_id: NodeId,
+    name: String,
     coords_m: [f64; 3],
     restraint: DofMask,
     lumped_mass_kg: [f64; 6],
@@ -115,6 +134,7 @@ struct ParsedStructuralNode {
 
 struct ParsedMemberSpec {
     pig_id: NodeId,
+    name: String,
     is_column: bool,
     start_node: NodeId,
     end_node: NodeId,
@@ -168,6 +188,10 @@ struct CollectedStructural {
     slabs: Vec<ParsedSlabSpec>,
     load_cases: Vec<ParsedLoadCaseSpec>,
     code_pack: Option<(NodeId, DesignCodePack, Option<f64>)>,
+    response_spectra: Vec<ParsedResponseSpectrum>,
+    pushovers: Vec<ParsedPushover>,
+    shallow_foundations: Vec<ParsedShallowFoundation>,
+    pile_foundations: Vec<ParsedPileFoundation>,
     has_any_spec: bool,
 }
 
@@ -179,7 +203,7 @@ pub fn verify_structural<R>(
 ) -> Result<StructuralReport, PigError>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
     let collected = collect_structural(snapshot)?;
     if !collected.has_any_spec {
@@ -226,7 +250,49 @@ where
         &mut watched_nodes,
     )?;
 
+    let mut diagnostics: Vec<Diagnostic> = Vec::new();
+    let mut adv_metrics = AdvancedStructuralMetrics::default();
+    let has_foundations =
+        !collected.shallow_foundations.is_empty() || !collected.pile_foundations.is_empty();
+
     if model.elements.is_empty() {
+        if has_foundations
+            && collected.nodes.is_empty()
+            && collected.response_spectra.is_empty()
+            && collected.pushovers.is_empty()
+        {
+            evaluate_foundations(
+                &collected.shallow_foundations,
+                &collected.pile_foundations,
+                &pack,
+                &mut diagnostics,
+                &mut adv_metrics,
+            )?;
+            return Ok(StructuralReport {
+                active: true,
+                watched_nodes: watched_nodes.into_iter().collect(),
+                diagnostics,
+                summary: Some(StructuralSummary {
+                    max_displacement_m: 0.0,
+                    max_equilibrium_residual: 0.0,
+                    max_drift_ratio: 0.0,
+                    max_utilization_ratio: 0.0,
+                    load_cases_evaluated: 0,
+                    members_checked: 0,
+                    pdelta_converged: None,
+                    fundamental_freq_hz: None,
+                    fundamental_period_s: None,
+                    modal_mass_participation_x: None,
+                    modal_mass_participation_y: None,
+                    seismic_base_shear_kn: None,
+                    seismic_effective_mass_ratio: None,
+                    pushover_peak_base_shear_kn: None,
+                    pushover_ductility_demand: None,
+                    max_foundation_utilization: adv_metrics.max_foundation_utilization,
+                    foundations_checked: adv_metrics.foundations_checked,
+                }),
+            });
+        }
         let diag = Diagnostic {
             node: collected.nodes.first().map(|n| n.pig_id),
             code: "FEMR_SOLVE_FAILED".to_owned(),
@@ -255,7 +321,6 @@ where
         collected.load_cases
     };
 
-    let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut drift_failures: BTreeMap<NodeId, (f64, Diagnostic)> = BTreeMap::new();
     let mut member_failures: BTreeMap<NodeId, (f64, Diagnostic)> = BTreeMap::new();
 
@@ -419,11 +484,22 @@ where
     let mut fundamental_period_s = None;
     let mut modal_mass_participation_x = None;
     let mut modal_mass_participation_y = None;
+    let mut modal_solution = None;
 
-    if config.modal_modes > 0 {
+    let effective_modal_modes = if config.modal_modes > 0 {
+        config.modal_modes
+    } else if !collected.response_spectra.is_empty() {
+        GlobalDofMap::from_model(&model)
+            .map(|dm| dm.n_free().min(6))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    if effective_modal_modes > 0 {
         let modal_cfg = ModalConfig {
             dtype: config.dtype,
-            num_modes: config.modal_modes,
+            num_modes: effective_modal_modes,
             mass_formulation: MassFormulation::Consistent,
         };
         let modal_fallback_node = records
@@ -452,6 +528,7 @@ where
                         });
                     }
                 }
+                modal_solution = Some(modal_sol);
             }
             Err(err) => {
                 diagnostics.push(Diagnostic {
@@ -464,7 +541,65 @@ where
         }
     }
 
-    let summary = if solved_cases > 0 {
+    let first_spectrum = if let Some(ref modal_sol) = modal_solution {
+        evaluate_response_spectra(
+            &model,
+            modal_sol,
+            &collected.response_spectra,
+            &mut diagnostics,
+            &mut adv_metrics,
+        )
+    } else {
+        None
+    };
+
+    if !collected.pushovers.is_empty() {
+        let node_name_to_femr: BTreeMap<String, FemrNodeId> = collected
+            .nodes
+            .iter()
+            .filter_map(|n| {
+                pig_to_femr_node
+                    .get(&n.pig_id)
+                    .map(|&fid| (n.name.clone(), fid))
+            })
+            .collect();
+        let member_name_to_elem: BTreeMap<String, ElementId> = collected
+            .members
+            .iter()
+            .filter_map(|m| {
+                pig_to_femr_elem
+                    .get(&m.pig_id)
+                    .map(|&eid| (m.name.clone(), eid))
+            })
+            .collect();
+        let lookup = StructuralKeyLookup {
+            node_name_to_femr: &node_name_to_femr,
+            pig_to_femr_node: &pig_to_femr_node,
+            member_name_to_elem: &member_name_to_elem,
+            pig_to_femr_elem: &pig_to_femr_elem,
+        };
+        let modal_and_spec = modal_solution.as_ref().zip(first_spectrum.as_ref());
+        evaluate_pushovers(
+            &model,
+            &collected.pushovers,
+            &lookup,
+            modal_and_spec,
+            &mut diagnostics,
+            &mut adv_metrics,
+        );
+    }
+
+    if has_foundations {
+        evaluate_foundations(
+            &collected.shallow_foundations,
+            &collected.pile_foundations,
+            &pack,
+            &mut diagnostics,
+            &mut adv_metrics,
+        )?;
+    }
+
+    let summary = if solved_cases > 0 || adv_metrics.foundations_checked > 0 {
         Some(StructuralSummary {
             max_displacement_m,
             max_equilibrium_residual,
@@ -477,6 +612,12 @@ where
             fundamental_period_s,
             modal_mass_participation_x,
             modal_mass_participation_y,
+            seismic_base_shear_kn: adv_metrics.seismic_base_shear_kn,
+            seismic_effective_mass_ratio: adv_metrics.seismic_effective_mass_ratio,
+            pushover_peak_base_shear_kn: adv_metrics.pushover_peak_base_shear_kn,
+            pushover_ductility_demand: adv_metrics.pushover_ductility_demand,
+            max_foundation_utilization: adv_metrics.max_foundation_utilization,
+            foundations_checked: adv_metrics.foundations_checked,
         })
     } else {
         None
@@ -497,6 +638,10 @@ fn collect_structural(snapshot: &PigSnapshot) -> Result<CollectedStructural, Pig
     let mut slabs = Vec::new();
     let mut load_cases = Vec::new();
     let mut code_pack: Option<(NodeId, DesignCodePack, Option<f64>)> = None;
+    let mut response_spectra = Vec::new();
+    let mut pushovers = Vec::new();
+    let mut shallow_foundations = Vec::new();
+    let mut pile_foundations = Vec::new();
     let mut has_any_spec = false;
 
     for (&id, node) in &snapshot.nodes {
@@ -514,6 +659,7 @@ fn collect_structural(snapshot: &PigSnapshot) -> Result<CollectedStructural, Pig
                 let resolved_coords = resolve_node_position(snapshot, node, coords_m)?;
                 nodes.push(ParsedStructuralNode {
                     pig_id: id,
+                    name: node.name.clone(),
                     coords_m: resolved_coords,
                     restraint,
                     lumped_mass_kg,
@@ -540,6 +686,7 @@ fn collect_structural(snapshot: &PigSnapshot) -> Result<CollectedStructural, Pig
                 }
                 members.push(ParsedMemberSpec {
                     pig_id: id,
+                    name: node.name.clone(),
                     is_column: true,
                     start_node,
                     end_node,
@@ -564,6 +711,7 @@ fn collect_structural(snapshot: &PigSnapshot) -> Result<CollectedStructural, Pig
                 collect_anchor_target_ids(node, &mut watched_nodes);
                 members.push(ParsedMemberSpec {
                     pig_id: id,
+                    name: node.name.clone(),
                     is_column: false,
                     start_node,
                     end_node,
@@ -642,6 +790,126 @@ fn collect_structural(snapshot: &PigSnapshot) -> Result<CollectedStructural, Pig
                 };
                 code_pack = Some((id, resolved_pack, max_drift_ratio));
             }
+            PigPhysicsSpec::StructuralResponseSpectrum {
+                spectrum,
+                direction,
+                combination,
+                max_base_shear_kn,
+                min_effective_mass_ratio,
+            } => {
+                has_any_spec = true;
+                collect_anchor_target_ids(node, &mut watched_nodes);
+                response_spectra.push(ParsedResponseSpectrum {
+                    pig_id: id,
+                    spectrum,
+                    direction,
+                    combination,
+                    max_base_shear_kn,
+                    min_effective_mass_ratio,
+                });
+            }
+            PigPhysicsSpec::StructuralPushover {
+                control_node_key,
+                control_dof,
+                target_displacement_m,
+                initial_steps,
+                lateral_loads,
+                hinges,
+                max_ductility_demand,
+            } => {
+                has_any_spec = true;
+                collect_anchor_target_ids(node, &mut watched_nodes);
+                pushovers.push(ParsedPushover {
+                    pig_id: id,
+                    control_node_key,
+                    control_dof,
+                    target_displacement_m,
+                    initial_steps,
+                    lateral_loads,
+                    hinges,
+                    max_ductility_demand,
+                });
+            }
+            PigPhysicsSpec::StructuralShallowFoundation {
+                width_bx_m,
+                length_ly_m,
+                thickness_h_m,
+                embedment_d_m,
+                column_cx_m,
+                column_cy_m,
+                effective_depth_d_m,
+                cohesion_kpa,
+                friction_angle_deg,
+                unit_weight_kn_m3,
+                base_friction_coeff,
+                bearing_safety_factor,
+                axial_n_kn,
+                shear_vx_kn,
+                shear_vy_kn,
+                moment_mx_knm,
+                moment_my_knm,
+                fck_mpa,
+                code_pack_id,
+            } => {
+                has_any_spec = true;
+                collect_anchor_target_ids(node, &mut watched_nodes);
+                shallow_foundations.push(ParsedShallowFoundation {
+                    pig_id: id,
+                    input: ShallowFootingInput {
+                        width_bx_m,
+                        length_ly_m,
+                        thickness_h_m,
+                        embedment_d_m,
+                        column_cx_m,
+                        column_cy_m,
+                        effective_depth_d_m,
+                        cohesion_kpa,
+                        friction_angle_deg,
+                        unit_weight_kn_m3,
+                        base_friction_coeff,
+                        bearing_safety_factor,
+                        axial_n_kn,
+                        shear_vx_kn,
+                        shear_vy_kn,
+                        moment_mx_knm,
+                        moment_my_knm,
+                        fck_mpa,
+                    },
+                    code_pack_id,
+                });
+            }
+            PigPhysicsSpec::StructuralPileFoundation {
+                piles,
+                axial_capacity_kn,
+                tension_capacity_kn,
+                lateral_capacity_kn,
+                pile_axial_stiffness_kn_m,
+                group_efficiency,
+                axial_n_kn,
+                shear_vx_kn,
+                shear_vy_kn,
+                moment_mx_knm,
+                moment_my_knm,
+            } => {
+                has_any_spec = true;
+                collect_anchor_target_ids(node, &mut watched_nodes);
+                pile_foundations.push(ParsedPileFoundation {
+                    pig_id: id,
+                    input: PileGroupInput {
+                        piles: to_pile_coordinates(&piles),
+                        axial_capacity_kn,
+                        tension_capacity_kn,
+                        lateral_capacity_kn,
+                        pile_axial_stiffness_kn_m,
+                        group_efficiency,
+                        axial_n_kn,
+                        shear_vx_kn,
+                        shear_vy_kn,
+                        moment_mx_knm,
+                        moment_my_knm,
+                    },
+                });
+            }
             _ => {}
         }
     }
@@ -653,6 +921,10 @@ fn collect_structural(snapshot: &PigSnapshot) -> Result<CollectedStructural, Pig
         slabs,
         load_cases,
         code_pack,
+        response_spectra,
+        pushovers,
+        shallow_foundations,
+        pile_foundations,
         has_any_spec,
     })
 }

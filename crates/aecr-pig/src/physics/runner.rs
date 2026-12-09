@@ -1,6 +1,7 @@
 //! Unified Tier 2 multi-physics verification orchestrator over [`PigSnapshot`] and
 //! [`VerificationPipeline`].
 
+use numr::algorithm::iterative::IterativeSolvers;
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::dtype::DType;
 use numr::ops::{ScalarOps, TensorOps};
@@ -10,6 +11,7 @@ use numr::runtime::cpu::{CpuDevice, CpuRuntime};
 use crate::error::PigError;
 use crate::graph::PigSnapshot;
 use crate::ids::{NodeId, RevisionId};
+use crate::physics::acoustics::{MepAcousticsSummary, verify_mep_acoustics};
 use crate::physics::electrical::{ElectricalEvalConfig, ElectricalSummary, verify_electrical};
 use crate::physics::mep::{
     FireSprinklerEvalConfig, FireSprinklerSummary, MepHydraulicsEvalConfig, MepHydraulicsSummary,
@@ -109,17 +111,22 @@ pub struct Tier2Report {
     pub fire_sprinkler: DisciplineRunReport,
     /// Quantitative fire sprinkler summary when sprinkler systems evaluated cleanly.
     pub fire_sprinkler_summary: Option<FireSprinklerSummary>,
+    /// ISO 3382 room acoustics and IEC 60268-16 STI outcome (`CheckKind::MepAcoustics`).
+    pub mep_acoustics: DisciplineRunReport,
+    /// Quantitative room acoustics summary when acoustic rooms were evaluated.
+    pub mep_acoustics_summary: Option<MepAcousticsSummary>,
 }
 
 impl Tier2Report {
-    /// Returns references to all five discipline reports in canonical order.
-    pub fn disciplines(&self) -> [&DisciplineRunReport; 5] {
+    /// Returns references to all six discipline reports in canonical order.
+    pub fn disciplines(&self) -> [&DisciplineRunReport; 6] {
         [
             &self.structural,
             &self.electrical,
             &self.mep_thermal,
             &self.mep_hydraulics,
             &self.fire_sprinkler,
+            &self.mep_acoustics,
         ]
     }
 
@@ -150,6 +157,7 @@ impl Tier2Report {
             CheckKind::MepThermal => Some(&self.mep_thermal),
             CheckKind::MepHydraulics => Some(&self.mep_hydraulics),
             CheckKind::FireSprinkler => Some(&self.fire_sprinkler),
+            CheckKind::MepAcoustics => Some(&self.mep_acoustics),
             _ => None,
         }
     }
@@ -163,7 +171,7 @@ pub fn verify_snapshot_tier2<R>(
 ) -> Result<Tier2Report, PigError>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
     let structural_cfg = StructuralEvalConfig {
         dtype: config.dtype,
@@ -195,6 +203,7 @@ where
     let t_rep = verify_mep_thermal(snapshot)?;
     let h_rep = verify_mep_hydraulics::<R>(client, snapshot, &hyd_cfg)?;
     let f_rep = verify_fire_sprinkler::<R>(client, snapshot, &fire_cfg)?;
+    let a_rep = verify_mep_acoustics(snapshot)?;
 
     Ok(Tier2Report {
         revision: snapshot.revision,
@@ -233,6 +242,13 @@ where
             diagnostics: f_rep.diagnostics,
         },
         fire_sprinkler_summary: f_rep.summary,
+        mep_acoustics: DisciplineRunReport {
+            check: CheckKind::MepAcoustics,
+            active: a_rep.active,
+            watched_nodes: a_rep.watched_nodes,
+            diagnostics: a_rep.diagnostics,
+        },
+        mep_acoustics_summary: a_rep.summary,
     })
 }
 
@@ -260,7 +276,7 @@ pub fn register_and_run_tier2<R>(
 ) -> Result<Tier2Report, PigError>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
     let report = verify_snapshot_tier2::<R>(client, snapshot, config)?;
     let revision_matches = snapshot.revision == current_revision;

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::PI;
 
-use mepr::core::FluidSpec;
+use mepr::core::{FluidSpec, WeatherYear, parse_epw, parse_tmy3, synthetic_bestest_denver_weather};
 use mepr::duct::{
     DuctSectionId, DuctSizingMethod, DuctTreeConfig, DuctTreeSection, size_duct_tree,
 };
@@ -16,7 +16,10 @@ use mepr::fluid::{
     FluidError, FrictionFormula, GRAVITY_M_S2, GgaConfig, LinkId, LinkKind, NodeId as FluidNodeId,
     NodeKind as FluidNodeKind, PipeNetwork, darcy_weisbach_headloss, solve_pipe_network,
 };
-use mepr::thermal::{OttvConfig, RtsConfig, ThermalZone, evaluate_ottv, solve_rts};
+use mepr::thermal::{
+    DaylightConfig, DaylightSensorPoint, Iso52016Config, OttvConfig, RtsConfig, ThermalZone,
+    evaluate_daylight_autonomy, evaluate_ottv, solve_iso52016_annual, solve_rts,
+};
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::dtype::DType;
 use numr::ops::{ScalarOps, TensorOps};
@@ -32,6 +35,9 @@ use crate::physics::schema::{
 };
 use crate::verify::{Diagnostic, DiagnosticSeverity};
 
+const DEFAULT_MIN_SDA_PERCENT: f64 = 55.0;
+const DEFAULT_MAX_ASE_PERCENT: f64 = 10.0;
+
 /// Quantitative summary produced by an MEP thermal Tier 2 verification pass.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MepThermalSummary {
@@ -43,6 +49,18 @@ pub struct MepThermalSummary {
     pub max_heating_load_w: f64,
     /// Maximum Overall Thermal Transfer Value (OTTV) across zones checked (`W/m^2`).
     pub max_ottv_w_m2: Option<f64>,
+    /// Total annual sensible heating energy demand from ISO 52016-1 in `kWh`.
+    pub annual_heating_kwh: Option<f64>,
+    /// Total annual sensible cooling energy demand from ISO 52016-1 in `kWh`.
+    pub annual_cooling_kwh: Option<f64>,
+    /// Peak hourly sensible heating load from ISO 52016-1 in `kW`.
+    pub peak_annual_heating_kw: Option<f64>,
+    /// Peak hourly sensible cooling load from ISO 52016-1 in `kW`.
+    pub peak_annual_cooling_kw: Option<f64>,
+    /// Minimum Spatial Daylight Autonomy (`sDA`) across evaluated daylight zones in percent.
+    pub daylight_sda_percent: Option<f64>,
+    /// Maximum Annual Sunlight Exposure (`ASE`) across evaluated daylight zones in percent.
+    pub daylight_ase_percent: Option<f64>,
 }
 
 /// Complete output of [`verify_mep_thermal`].
@@ -236,6 +254,24 @@ struct ParsedThermalZone {
     check_ottv: bool,
 }
 
+struct ParsedAnnualThermalConfig {
+    iso_config: Iso52016Config,
+    epw_content: Option<String>,
+    tmy3_content: Option<String>,
+    max_annual_heating_kwh: Option<f64>,
+    max_annual_cooling_kwh: Option<f64>,
+}
+
+struct ParsedDaylightZone {
+    pig_id: NodeId,
+    room_dims_m: [f64; 3],
+    sensors: Vec<[f64; 3]>,
+    occupied_start_hour: u8,
+    occupied_end_hour: u8,
+    min_sda_percent: Option<f64>,
+    max_ase_percent: Option<f64>,
+}
+
 struct ParsedFluidConfig {
     pig_id: NodeId,
     fluid: Option<FluidSpec>,
@@ -296,11 +332,14 @@ struct CollectedPiping {
     systems: Vec<ParsedSprinklerSystem>,
 }
 
-/// Evaluates ASHRAE RTS cooling/heating loads and OTTV envelope compliance across thermal zones.
+/// Evaluates ASHRAE RTS cooling/heating loads, OTTV envelope compliance, ISO 52016-1 annual
+/// energy, and Perez daylight autonomy across thermal zones.
 pub fn verify_mep_thermal(snapshot: &PigSnapshot) -> Result<MepThermalReport, PigError> {
     let mut watched_nodes = BTreeSet::new();
     let mut climates: BTreeMap<NodeId, ParsedClimate> = BTreeMap::new();
     let mut zones: Vec<ParsedThermalZone> = Vec::new();
+    let mut annual_config: Option<ParsedAnnualThermalConfig> = None;
+    let mut daylight_zones: Vec<ParsedDaylightZone> = Vec::new();
     let mut has_any = false;
 
     for (&id, node) in &snapshot.nodes {
@@ -341,6 +380,56 @@ pub fn verify_mep_thermal(snapshot: &PigSnapshot) -> Result<MepThermalReport, Pi
                     max_cooling_load_w,
                     max_heating_load_w,
                     check_ottv,
+                });
+            }
+            PigPhysicsSpec::MepAnnualThermalConfig {
+                heating_setpoint_c,
+                cooling_setpoint_c,
+                warmup_days,
+                ground_temp_c,
+                epw_content,
+                tmy3_content,
+                max_annual_heating_kwh,
+                max_annual_cooling_kwh,
+            } => {
+                has_any = true;
+                collect_anchor_target_ids(node, &mut watched_nodes);
+                if annual_config.is_some() {
+                    return Err(PigError::InvalidParameter(
+                        "snapshot contains multiple MepAnnualThermalConfig nodes".to_owned(),
+                    ));
+                }
+                annual_config = Some(ParsedAnnualThermalConfig {
+                    iso_config: Iso52016Config {
+                        heating_setpoint_c,
+                        cooling_setpoint_c,
+                        warmup_days,
+                        ground_temp_c,
+                    },
+                    epw_content,
+                    tmy3_content,
+                    max_annual_heating_kwh,
+                    max_annual_cooling_kwh,
+                });
+            }
+            PigPhysicsSpec::MepDaylightZone {
+                room_dims_m,
+                sensors,
+                occupied_start_hour,
+                occupied_end_hour,
+                min_sda_percent,
+                max_ase_percent,
+            } => {
+                has_any = true;
+                collect_anchor_target_ids(node, &mut watched_nodes);
+                daylight_zones.push(ParsedDaylightZone {
+                    pig_id: id,
+                    room_dims_m,
+                    sensors,
+                    occupied_start_hour,
+                    occupied_end_hour,
+                    min_sda_percent,
+                    max_ase_percent,
                 });
             }
             _ => {}
@@ -428,12 +517,139 @@ pub fn verify_mep_thermal(snapshot: &PigSnapshot) -> Result<MepThermalReport, Pi
         }
     }
 
+    let mut annual_heating_kwh: Option<f64> = None;
+    let mut annual_cooling_kwh: Option<f64> = None;
+    let mut peak_annual_heating_kw: Option<f64> = None;
+    let mut peak_annual_cooling_kw: Option<f64> = None;
+    let mut daylight_sda_percent: Option<f64> = None;
+    let mut daylight_ase_percent: Option<f64> = None;
+
+    let needs_weather =
+        !zones.is_empty() && (annual_config.is_some() || !daylight_zones.is_empty());
+    let weather: Option<WeatherYear> = if needs_weather {
+        Some(resolve_annual_weather(annual_config.as_ref())?)
+    } else {
+        None
+    };
+
+    if let (Some(annual_cfg), Some(weather_year)) = (&annual_config, &weather) {
+        let mut total_heat = 0.0_f64;
+        let mut total_cool = 0.0_f64;
+        let mut max_peak_heat = 0.0_f64;
+        let mut max_peak_cool = 0.0_f64;
+
+        for z in &zones {
+            let res = solve_iso52016_annual(&z.zone, weather_year, &annual_cfg.iso_config)?;
+            total_heat += res.annual_heating_kwh;
+            total_cool += res.annual_cooling_kwh;
+            max_peak_heat = max_peak_heat.max(res.peak_heating_kw);
+            max_peak_cool = max_peak_cool.max(res.peak_cooling_kw);
+
+            if let Some(limit) = annual_cfg.max_annual_heating_kwh
+                && res.annual_heating_kwh > limit
+            {
+                diagnostics.push(Diagnostic {
+                    node: Some(z.pig_id),
+                    code: "MEPR_ANNUAL_HEATING_EXCEEDED".to_owned(),
+                    message: format!(
+                        "zone '{}' annual heating energy {:.1} kWh exceeds limit {:.1} kWh",
+                        z.zone.name, res.annual_heating_kwh, limit
+                    ),
+                    severity: DiagnosticSeverity::Error,
+                });
+            }
+
+            if let Some(limit) = annual_cfg.max_annual_cooling_kwh
+                && res.annual_cooling_kwh > limit
+            {
+                diagnostics.push(Diagnostic {
+                    node: Some(z.pig_id),
+                    code: "MEPR_ANNUAL_COOLING_EXCEEDED".to_owned(),
+                    message: format!(
+                        "zone '{}' annual cooling energy {:.1} kWh exceeds limit {:.1} kWh",
+                        z.zone.name, res.annual_cooling_kwh, limit
+                    ),
+                    severity: DiagnosticSeverity::Error,
+                });
+            }
+        }
+
+        annual_heating_kwh = Some(total_heat);
+        annual_cooling_kwh = Some(total_cool);
+        peak_annual_heating_kw = Some(max_peak_heat);
+        peak_annual_cooling_kw = Some(max_peak_cool);
+    }
+
+    if let Some(ref weather_year) = weather
+        && !daylight_zones.is_empty()
+        && let Some(first_zone) = zones.first()
+    {
+        for dz in &daylight_zones {
+            let sensors: Vec<DaylightSensorPoint> = dz
+                .sensors
+                .iter()
+                .map(|&[x_m, y_m, z_m]| DaylightSensorPoint { x_m, y_m, z_m })
+                .collect();
+            let dl_cfg = DaylightConfig {
+                occupied_start_hour: dz.occupied_start_hour,
+                occupied_end_hour: dz.occupied_end_hour,
+                ..DaylightConfig::default()
+            };
+            let res = evaluate_daylight_autonomy(
+                &first_zone.zone.envelope,
+                dz.room_dims_m,
+                &sensors,
+                weather_year,
+                &dl_cfg,
+            )?;
+
+            daylight_sda_percent = Some(
+                daylight_sda_percent.map_or(res.sda_percent, |prev| prev.min(res.sda_percent)),
+            );
+            daylight_ase_percent = Some(
+                daylight_ase_percent.map_or(res.ase_percent, |prev| prev.max(res.ase_percent)),
+            );
+
+            let min_sda = dz.min_sda_percent.unwrap_or(DEFAULT_MIN_SDA_PERCENT);
+            if res.sda_percent < min_sda {
+                diagnostics.push(Diagnostic {
+                    node: Some(dz.pig_id),
+                    code: "MEPR_DAYLIGHT_SDA_LOW".to_owned(),
+                    message: format!(
+                        "daylight zone {} sDA {:.1}% is below minimum {:.1}%",
+                        dz.pig_id, res.sda_percent, min_sda
+                    ),
+                    severity: DiagnosticSeverity::Error,
+                });
+            }
+
+            let max_ase = dz.max_ase_percent.unwrap_or(DEFAULT_MAX_ASE_PERCENT);
+            if res.ase_percent > max_ase {
+                diagnostics.push(Diagnostic {
+                    node: Some(dz.pig_id),
+                    code: "MEPR_DAYLIGHT_ASE_HIGH".to_owned(),
+                    message: format!(
+                        "daylight zone {} ASE {:.1}% exceeds limit {:.1}%",
+                        dz.pig_id, res.ase_percent, max_ase
+                    ),
+                    severity: DiagnosticSeverity::Error,
+                });
+            }
+        }
+    }
+
     let summary = if !zones.is_empty() {
         Some(MepThermalSummary {
             zones_checked: zones.len(),
             max_peak_cooling_w,
             max_heating_load_w,
             max_ottv_w_m2,
+            annual_heating_kwh,
+            annual_cooling_kwh,
+            peak_annual_heating_kw,
+            peak_annual_cooling_kw,
+            daylight_sda_percent,
+            daylight_ase_percent,
         })
     } else {
         None
@@ -445,6 +661,20 @@ pub fn verify_mep_thermal(snapshot: &PigSnapshot) -> Result<MepThermalReport, Pi
         diagnostics,
         summary,
     })
+}
+
+fn resolve_annual_weather(
+    annual_cfg: Option<&ParsedAnnualThermalConfig>,
+) -> Result<WeatherYear, PigError> {
+    if let Some(cfg) = annual_cfg {
+        if let Some(ref epw) = cfg.epw_content {
+            return Ok(parse_epw(epw)?);
+        }
+        if let Some(ref tmy3) = cfg.tmy3_content {
+            return Ok(parse_tmy3(tmy3)?);
+        }
+    }
+    Ok(synthetic_bestest_denver_weather())
 }
 
 /// Evaluates pressurized MEP pipe networks using `mepr::fluid::solve_pipe_network`.
