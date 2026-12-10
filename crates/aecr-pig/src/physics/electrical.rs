@@ -11,7 +11,7 @@ use electr::fault::{FaultOptions, FaultResult, VoltageFactorMode, calculate_all_
 use electr::flow::{BranchFlowResult, FlowError, PowerFlowOptions, solve_newton_raphson};
 use electr::protect::{
     CableCatalog, CableSizingInput, CableSpec, InstallationMethod, PanelCircuitLoad, PanelPhase,
-    ProtectError, evaluate_cable,
+    PhaseBalance, ProtectError, evaluate_cable, summarize_panel_phases,
 };
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::dtype::DType;
@@ -1083,7 +1083,17 @@ pub fn balance_panel_phases_at_voltage(
     let loads: Vec<PanelCircuitLoad> = circuits.iter().map(panel_circuit_load).collect();
     let Ok(balance) = electr::protect::balance_panel_phases(&loads, v_ll) else {
         // Unreachable after clamping; leave phases untouched and report an unloaded panel.
-        return build_phase_balance_report([0.0; 3], v_ll);
+        return PhaseBalanceReport {
+            l1_va: 0.0,
+            l2_va: 0.0,
+            l3_va: 0.0,
+            l1_current_a: 0.0,
+            l2_current_a: 0.0,
+            l3_current_a: 0.0,
+            imbalance_pct: 0.0,
+            max_phase_current_a: 0.0,
+            min_phase_current_a: 0.0,
+        };
     };
 
     for (circ, phase) in circuits.iter_mut().zip(&balance.assignments) {
@@ -1095,6 +1105,10 @@ pub fn balance_panel_phases_at_voltage(
         };
     }
 
+    phase_balance_report(&balance)
+}
+
+fn phase_balance_report(balance: &PhaseBalance) -> PhaseBalanceReport {
     let [l1_current_a, l2_current_a, l3_current_a] = balance.phase_current_a;
     PhaseBalanceReport {
         l1_va: balance.phase_va[0],
@@ -1170,7 +1184,8 @@ pub fn evaluate_panel_schedule(
     let mut diagnostics = Vec::new();
     let mut total_connected_va = 0.0_f64;
     let mut total_demand_va = 0.0_f64;
-    let mut phase_totals_va = [0.0_f64; 3];
+    let mut loads = Vec::with_capacity(circuits.len());
+    let mut assignments = Vec::with_capacity(circuits.len());
     let mut max_observed_cumulative_v_drop_pct = feeder_v_drop_pct;
 
     for circ in circuits {
@@ -1184,17 +1199,13 @@ pub fn evaluate_panel_schedule(
         total_connected_va += circ.load_va;
         total_demand_va += demand_va;
 
-        match circ.phase {
-            PhaseAssignment::L1 => phase_totals_va[0] += demand_va,
-            PhaseAssignment::L2 => phase_totals_va[1] += demand_va,
-            PhaseAssignment::L3 => phase_totals_va[2] += demand_va,
-            PhaseAssignment::ThreePhase => {
-                let third = demand_va / 3.0;
-                phase_totals_va[0] += third;
-                phase_totals_va[1] += third;
-                phase_totals_va[2] += third;
-            }
-        }
+        loads.push(panel_circuit_load(circ));
+        assignments.push(match circ.phase {
+            PhaseAssignment::L1 => PanelPhase::L1,
+            PhaseAssignment::L2 => PanelPhase::L2,
+            PhaseAssignment::L3 => PanelPhase::L3,
+            PhaseAssignment::ThreePhase => PanelPhase::ThreePhase,
+        });
 
         let spec = resolve_final_circuit_cable(circ, &mut catalog)?;
         let is_three_phase = circ.phase.is_three_phase();
@@ -1312,7 +1323,8 @@ pub fn evaluate_panel_schedule(
         });
     }
 
-    let phase_balance = build_phase_balance_report(phase_totals_va, line_to_line_v);
+    let balance = summarize_panel_phases(&loads, &assignments, line_to_line_v)?;
+    let phase_balance = phase_balance_report(&balance);
     let passed = !diagnostics
         .iter()
         .any(|d| d.severity == DiagnosticSeverity::Error);
@@ -1330,36 +1342,6 @@ pub fn evaluate_panel_schedule(
         passed,
         diagnostics,
     })
-}
-
-fn build_phase_balance_report(totals_va: [f64; 3], line_to_line_v: f64) -> PhaseBalanceReport {
-    let v_ll = if line_to_line_v.is_finite() && line_to_line_v > 0.0 {
-        line_to_line_v
-    } else {
-        DEFAULT_PANEL_LINE_TO_LINE_V
-    };
-    let v_ln = v_ll / 3.0_f64.sqrt();
-    let l1_current_a = totals_va[0] / v_ln;
-    let l2_current_a = totals_va[1] / v_ln;
-    let l3_current_a = totals_va[2] / v_ln;
-    let max_phase_current_a = l1_current_a.max(l2_current_a).max(l3_current_a);
-    let min_phase_current_a = l1_current_a.min(l2_current_a).min(l3_current_a);
-    let imbalance_pct = if max_phase_current_a > 1.0e-12 {
-        ((max_phase_current_a - min_phase_current_a) / max_phase_current_a) * 100.0
-    } else {
-        0.0
-    };
-    PhaseBalanceReport {
-        l1_va: totals_va[0],
-        l2_va: totals_va[1],
-        l3_va: totals_va[2],
-        l1_current_a,
-        l2_current_a,
-        l3_current_a,
-        imbalance_pct,
-        max_phase_current_a,
-        min_phase_current_a,
-    }
 }
 
 fn resolve_final_circuit_cable(
