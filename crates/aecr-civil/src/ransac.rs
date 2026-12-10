@@ -3,11 +3,13 @@
 
 use std::collections::BTreeMap;
 
+use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
+use numr::tensor::Tensor;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use solvr::spatial::{IcpAlgorithms, RansacAlgorithms, RansacConfig as SolvrRansacConfig};
 
 use crate::error::CivilError;
-use crate::icp::{estimate_pca_normals, smallest_eigenvector_sym3};
 use crate::octree::OctreeTile;
 
 /// Configuration for tile-local RANSAC Scan-to-BIM extraction ([`extract_primitives_from_tiles`]).
@@ -181,7 +183,7 @@ pub fn extract_primitives_from_tiles(
     let per_tile: Vec<(Vec<ExtractedPlane>, Vec<ExtractedCylinder>)> = tiles
         .par_iter()
         .map(|tile| extract_tile_primitives(tile, config))
-        .collect();
+        .collect::<Result<Vec<_>, CivilError>>()?;
 
     let mut raw_planes = Vec::new();
     let mut raw_cylinders = Vec::new();
@@ -204,40 +206,113 @@ pub fn extract_primitives_from_tiles(
 fn extract_tile_primitives(
     tile: &OctreeTile,
     config: &RansacConfig,
-) -> (Vec<ExtractedPlane>, Vec<ExtractedCylinder>) {
+) -> Result<(Vec<ExtractedPlane>, Vec<ExtractedCylinder>), CivilError> {
     let pts = voxel_downsample_tile(tile, config.voxel_size_m);
     if pts.len() < config.min_plane_inliers.min(config.min_cylinder_inliers) {
-        return (Vec::new(), Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
-    let normals = estimate_pca_normals(&pts, config.normal_k_neighbors.min(pts.len()));
+    let device = CpuDevice::new();
+    let client = CpuClient::new(device.clone());
+    let pts_tensor = Tensor::<CpuRuntime>::from_slice(pts.as_flattened(), &[pts.len(), 3], &device)
+        .map_err(|e| CivilError::InvalidTerrain(e.to_string()))?;
+    let Ok(normals_tensor) =
+        client.estimate_normals(&pts_tensor, config.normal_k_neighbors.min(pts.len()))
+    else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let normals_flat = normals_tensor.to_vec::<f64>();
+    let normals = normals_flat.as_chunks::<3>().0;
+
     let mut active: Vec<usize> = (0..pts.len()).collect();
-    let mut rng = SplitMix64::new(config.seed ^ tile.tile_id.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    let cos_thresh = config.normal_angle_threshold_deg.to_radians().cos();
+    let mut round_seed = config.seed ^ tile.tile_id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+
+    let build_active_tensors =
+        |active: &[usize]| -> Result<(Tensor<CpuRuntime>, Tensor<CpuRuntime>), CivilError> {
+            let mut p_flat = Vec::with_capacity(active.len() * 3);
+            let mut n_flat = Vec::with_capacity(active.len() * 3);
+            for &idx in active {
+                p_flat.extend_from_slice(&pts[idx]);
+                n_flat.extend_from_slice(&normals[idx]);
+            }
+            let p_tensor = Tensor::<CpuRuntime>::from_slice(&p_flat, &[active.len(), 3], &device)
+                .map_err(|e| CivilError::InvalidTerrain(e.to_string()))?;
+            let n_tensor = Tensor::<CpuRuntime>::from_slice(&n_flat, &[active.len(), 3], &device)
+                .map_err(|e| CivilError::InvalidTerrain(e.to_string()))?;
+            Ok((p_tensor, n_tensor))
+        };
 
     let mut planes = Vec::new();
     while active.len() >= config.min_plane_inliers {
-        let Some((plane, inlier_pos)) =
-            fit_best_plane_ransac(&pts, &normals, &active, config, cos_thresh, &mut rng)
-        else {
+        let (act_pts, act_norms) = build_active_tensors(&active)?;
+        let solvr_cfg = SolvrRansacConfig {
+            distance_threshold: config.plane_distance_threshold_m,
+            normal_angle_threshold_deg: config.normal_angle_threshold_deg,
+            min_inliers: config.min_plane_inliers,
+            max_iterations: config.max_plane_iterations,
+            min_radius: config.min_cylinder_radius_m,
+            max_radius: config.max_cylinder_radius_m,
+            normal_k_neighbors: config.normal_k_neighbors.min(active.len()),
+            seed: round_seed,
+        };
+        round_seed = round_seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let Ok(Some(fit)) = client.fit_plane_ransac(&act_pts, Some(&act_norms), &solvr_cfg) else {
             break;
         };
-        planes.push(plane);
-        remove_sorted_positions(&mut active, &inlier_pos);
+        let mut aabb_min_m = [f64::INFINITY; 3];
+        let mut aabb_max_m = [f64::NEG_INFINITY; 3];
+        for &pos in &fit.inlier_indices {
+            let p = pts[active[pos]];
+            for axis in 0..3 {
+                aabb_min_m[axis] = aabb_min_m[axis].min(p[axis]);
+                aabb_max_m[axis] = aabb_max_m[axis].max(p[axis]);
+            }
+        }
+        planes.push(ExtractedPlane {
+            normal: fit.normal,
+            offset_m: fit.offset,
+            centroid_m: fit.centroid,
+            aabb_min_m,
+            aabb_max_m,
+            inlier_count: fit.inlier_indices.len(),
+            rms_error_m: fit.rms_residual,
+        });
+        remove_sorted_positions(&mut active, &fit.inlier_indices);
     }
 
     let mut cylinders = Vec::new();
     while active.len() >= config.min_cylinder_inliers {
-        let Some((cyl, inlier_pos)) =
-            fit_best_cylinder_ransac(&pts, &normals, &active, config, cos_thresh, &mut rng)
+        let (act_pts, act_norms) = build_active_tensors(&active)?;
+        let solvr_cfg = SolvrRansacConfig {
+            distance_threshold: config.cylinder_distance_threshold_m,
+            normal_angle_threshold_deg: config.normal_angle_threshold_deg,
+            min_inliers: config.min_cylinder_inliers,
+            max_iterations: config.max_cylinder_iterations,
+            min_radius: config.min_cylinder_radius_m,
+            max_radius: config.max_cylinder_radius_m,
+            normal_k_neighbors: config.normal_k_neighbors.min(active.len()),
+            seed: round_seed,
+        };
+        round_seed = round_seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let Ok(Some(fit)) = client.fit_cylinder_ransac(&act_pts, Some(&act_norms), &solvr_cfg)
         else {
             break;
         };
-        cylinders.push(cyl);
-        remove_sorted_positions(&mut active, &inlier_pos);
+        let t_mid = 0.5 * (fit.height_min + fit.height_max);
+        let axis_origin_m = add3(fit.axis_point, scale3(fit.axis_dir, t_mid));
+        let length_m = (fit.height_max - fit.height_min).max(0.0);
+        cylinders.push(ExtractedCylinder {
+            axis_origin_m,
+            axis_dir: fit.axis_dir,
+            radius_m: fit.radius,
+            length_m,
+            inlier_count: fit.inlier_indices.len(),
+            rms_error_m: fit.rms_residual,
+        });
+        remove_sorted_positions(&mut active, &fit.inlier_indices);
     }
 
-    (planes, cylinders)
+    Ok((planes, cylinders))
 }
 
 fn voxel_downsample_tile(tile: &OctreeTile, voxel_size_m: f64) -> Vec<[f64; 3]> {
@@ -269,297 +344,6 @@ fn voxel_downsample_tile(tile: &OctreeTile, voxel_size_m: f64) -> Vec<[f64; 3]> 
             [sum[0] * inv_c, sum[1] * inv_c, sum[2] * inv_c]
         })
         .collect()
-}
-
-fn fit_best_plane_ransac(
-    pts: &[[f64; 3]],
-    normals: &[[f64; 3]],
-    active: &[usize],
-    config: &RansacConfig,
-    cos_thresh: f64,
-    rng: &mut SplitMix64,
-) -> Option<(ExtractedPlane, Vec<usize>)> {
-    let n_act = active.len();
-    if n_act < config.min_plane_inliers {
-        return None;
-    }
-
-    let mut best_count = 0usize;
-    let mut best_model: Option<([f64; 3], f64)> = None;
-
-    for _ in 0..config.max_plane_iterations {
-        let a = rng.next_usize(n_act);
-        let b = rng.next_usize(n_act);
-        let c = rng.next_usize(n_act);
-        if a == b || b == c || a == c {
-            continue;
-        }
-        let i0 = active[a];
-        let i1 = active[b];
-        let i2 = active[c];
-        let p0 = pts[i0];
-        let Some(n) = normalize3(cross3(sub3(pts[i1], p0), sub3(pts[i2], p0))) else {
-            continue;
-        };
-
-        // Fast normal-guided sample validation.
-        if dot3(n, normals[i0]).abs() < cos_thresh
-            || dot3(n, normals[i1]).abs() < cos_thresh
-            || dot3(n, normals[i2]).abs() < cos_thresh
-        {
-            continue;
-        }
-        let d = dot3(n, p0);
-
-        let mut count = 0usize;
-        for &idx in active {
-            if (dot3(n, pts[idx]) - d).abs() <= config.plane_distance_threshold_m
-                && dot3(n, normals[idx]).abs() >= cos_thresh
-            {
-                count += 1;
-            }
-        }
-        if count > best_count {
-            best_count = count;
-            best_model = Some((n, d));
-        }
-    }
-
-    let (init_n, init_d) = best_model?;
-    if best_count < config.min_plane_inliers {
-        return None;
-    }
-
-    // Collect initial inliers and refine plane via PCA.
-    let mut init_pts = Vec::with_capacity(best_count);
-    for &idx in active {
-        if (dot3(init_n, pts[idx]) - init_d).abs() <= config.plane_distance_threshold_m
-            && dot3(init_n, normals[idx]).abs() >= cos_thresh
-        {
-            init_pts.push(pts[idx]);
-        }
-    }
-    let (refined_n, refined_centroid) = fit_plane_pca(&init_pts)?;
-    let refined_n = canonicalize_dir(refined_n);
-    let refined_d = dot3(refined_n, refined_centroid);
-
-    // Final inlier set and error metrics.
-    let mut inlier_pos = Vec::with_capacity(best_count);
-    let mut centroid = [0.0; 3];
-    let mut aabb_min = [f64::INFINITY; 3];
-    let mut aabb_max = [f64::NEG_INFINITY; 3];
-    let mut sq_err = 0.0f64;
-
-    for (pos, &idx) in active.iter().enumerate() {
-        let p = pts[idx];
-        let dist = dot3(refined_n, p) - refined_d;
-        if dist.abs() <= config.plane_distance_threshold_m
-            && dot3(refined_n, normals[idx]).abs() >= cos_thresh
-        {
-            inlier_pos.push(pos);
-            sq_err += dist * dist;
-            for k in 0..3 {
-                centroid[k] += p[k];
-                aabb_min[k] = aabb_min[k].min(p[k]);
-                aabb_max[k] = aabb_max[k].max(p[k]);
-            }
-        }
-    }
-
-    if inlier_pos.len() < config.min_plane_inliers {
-        return None;
-    }
-    let inv_n = 1.0 / (inlier_pos.len() as f64);
-    centroid[0] *= inv_n;
-    centroid[1] *= inv_n;
-    centroid[2] *= inv_n;
-    let offset_m = dot3(refined_n, centroid);
-    let rms_error_m = (sq_err * inv_n).sqrt();
-
-    Some((
-        ExtractedPlane {
-            normal: refined_n,
-            offset_m,
-            centroid_m: centroid,
-            aabb_min_m: aabb_min,
-            aabb_max_m: aabb_max,
-            inlier_count: inlier_pos.len(),
-            rms_error_m,
-        },
-        inlier_pos,
-    ))
-}
-
-fn fit_best_cylinder_ransac(
-    pts: &[[f64; 3]],
-    normals: &[[f64; 3]],
-    active: &[usize],
-    config: &RansacConfig,
-    cos_thresh: f64,
-    rng: &mut SplitMix64,
-) -> Option<(ExtractedCylinder, Vec<usize>)> {
-    let n_act = active.len();
-    if n_act < config.min_cylinder_inliers {
-        return None;
-    }
-
-    let mut best_count = 0usize;
-    let mut best_cand: Option<([f64; 3], [f64; 3], f64)> = None;
-
-    for _ in 0..config.max_cylinder_iterations {
-        let a = rng.next_usize(n_act);
-        let b = rng.next_usize(n_act);
-        if a == b {
-            continue;
-        }
-        let i0 = active[a];
-        let i1 = active[b];
-        let n0 = normals[i0];
-        let n1 = normals[i1];
-        let cross_n = cross3(n0, n1);
-        let cross_len = norm3(cross_n);
-        if cross_len < 0.15 {
-            continue;
-        }
-        let axis = scale3(cross_n, 1.0 / cross_len);
-        let (u, v) = orthonormal_basis(axis);
-
-        let p0 = pts[i0];
-        let p1 = pts[i1];
-        let p0_2d = [dot3(p0, u), dot3(p0, v)];
-        let p1_2d = [dot3(p1, u), dot3(p1, v)];
-        let Some(d0_2d) = normalize2([dot3(n0, u), dot3(n0, v)]) else {
-            continue;
-        };
-        let Some(d1_2d) = normalize2([dot3(n1, u), dot3(n1, v)]) else {
-            continue;
-        };
-
-        // Intersect 2D lines p0_2d + t0 * d0_2d = p1_2d + t1 * d1_2d.
-        let det = d0_2d[0] * (-d1_2d[1]) - d0_2d[1] * (-d1_2d[0]);
-        if det.abs() < 1e-6 {
-            continue;
-        }
-        let rhs = [p1_2d[0] - p0_2d[0], p1_2d[1] - p0_2d[1]];
-        let t0 = (rhs[0] * (-d1_2d[1]) - rhs[1] * (-d1_2d[0])) / det;
-        let c_2d = [p0_2d[0] + t0 * d0_2d[0], p0_2d[1] + t0 * d0_2d[1]];
-
-        let r0 = (p0_2d[0] - c_2d[0]).hypot(p0_2d[1] - c_2d[1]);
-        let r1 = (p1_2d[0] - c_2d[0]).hypot(p1_2d[1] - c_2d[1]);
-        let radius = 0.5 * (r0 + r1);
-        if radius < config.min_cylinder_radius_m || radius > config.max_cylinder_radius_m {
-            continue;
-        }
-        if (r0 - r1).abs() > config.cylinder_distance_threshold_m {
-            continue;
-        }
-
-        let origin = add3(scale3(u, c_2d[0]), scale3(v, c_2d[1]));
-
-        let mut count = 0usize;
-        for &idx in active {
-            let p = pts[idx];
-            let rel = sub3(p, origin);
-            let axial = dot3(rel, axis);
-            let radial = sub3(rel, scale3(axis, axial));
-            let rad_len = norm3(radial);
-            if (rad_len - radius).abs() <= config.cylinder_distance_threshold_m && rad_len > 1e-6 {
-                let rad_dir = scale3(radial, 1.0 / rad_len);
-                if dot3(rad_dir, normals[idx]).abs() >= cos_thresh {
-                    count += 1;
-                }
-            }
-        }
-
-        if count > best_count {
-            best_count = count;
-            best_cand = Some((origin, axis, radius));
-        }
-    }
-
-    let (init_origin, init_axis, init_radius) = best_cand?;
-    if best_count < config.min_cylinder_inliers {
-        return None;
-    }
-
-    // Refine axis direction from smallest eigenvector of sum(n_i * n_i^T).
-    let mut n_cov = [[0.0f64; 3]; 3];
-    let mut init_pts = Vec::with_capacity(best_count);
-    for &idx in active {
-        let p = pts[idx];
-        let rel = sub3(p, init_origin);
-        let axial = dot3(rel, init_axis);
-        let radial = sub3(rel, scale3(init_axis, axial));
-        let rad_len = norm3(radial);
-        if (rad_len - init_radius).abs() <= config.cylinder_distance_threshold_m && rad_len > 1e-6 {
-            let rad_dir = scale3(radial, 1.0 / rad_len);
-            if dot3(rad_dir, normals[idx]).abs() >= cos_thresh {
-                init_pts.push(p);
-                let n = normals[idx];
-                for r in 0..3 {
-                    for c in 0..3 {
-                        n_cov[r][c] += n[r] * n[c];
-                    }
-                }
-            }
-        }
-    }
-    if init_pts.len() < config.min_cylinder_inliers {
-        return None;
-    }
-
-    let ref_axis = canonicalize_dir(smallest_eigenvector_sym3(n_cov));
-    let (u, v) = orthonormal_basis(ref_axis);
-    let (cx, cy, ref_radius) = fit_circle_kasa_projected(&init_pts, u, v)?;
-    if ref_radius < config.min_cylinder_radius_m || ref_radius > config.max_cylinder_radius_m {
-        return None;
-    }
-    let base_origin = add3(scale3(u, cx), scale3(v, cy));
-
-    // Re-collect final inliers and compute axial length + RMS radial error.
-    let mut inlier_pos = Vec::with_capacity(best_count);
-    let mut t_min = f64::INFINITY;
-    let mut t_max = f64::NEG_INFINITY;
-    let mut sq_err = 0.0f64;
-
-    for (pos, &idx) in active.iter().enumerate() {
-        let p = pts[idx];
-        let rel = sub3(p, base_origin);
-        let axial = dot3(rel, ref_axis);
-        let radial = sub3(rel, scale3(ref_axis, axial));
-        let rad_len = norm3(radial);
-        let err = rad_len - ref_radius;
-        if err.abs() <= config.cylinder_distance_threshold_m && rad_len > 1e-6 {
-            let rad_dir = scale3(radial, 1.0 / rad_len);
-            if dot3(rad_dir, normals[idx]).abs() >= cos_thresh {
-                inlier_pos.push(pos);
-                sq_err += err * err;
-                t_min = t_min.min(axial);
-                t_max = t_max.max(axial);
-            }
-        }
-    }
-
-    if inlier_pos.len() < config.min_cylinder_inliers {
-        return None;
-    }
-
-    let t_mid = 0.5 * (t_min + t_max);
-    let axis_origin_m = add3(base_origin, scale3(ref_axis, t_mid));
-    let length_m = (t_max - t_min).max(0.0);
-    let rms_error_m = (sq_err / (inlier_pos.len() as f64)).sqrt();
-
-    Some((
-        ExtractedCylinder {
-            axis_origin_m,
-            axis_dir: ref_axis,
-            radius_m: ref_radius,
-            length_m,
-            inlier_count: inlier_pos.len(),
-            rms_error_m,
-        },
-        inlier_pos,
-    ))
 }
 
 fn merge_coplanar_planes(
@@ -719,115 +503,6 @@ fn merge_coaxial_cylinders(
     merged
 }
 
-fn fit_plane_pca(points: &[[f64; 3]]) -> Option<([f64; 3], [f64; 3])> {
-    if points.len() < 3 {
-        return None;
-    }
-    let inv_n = 1.0 / (points.len() as f64);
-    let mut mean = [0.0; 3];
-    for &p in points {
-        mean[0] += p[0];
-        mean[1] += p[1];
-        mean[2] += p[2];
-    }
-    mean[0] *= inv_n;
-    mean[1] *= inv_n;
-    mean[2] *= inv_n;
-
-    let mut cov = [[0.0; 3]; 3];
-    for &p in points {
-        let d = sub3(p, mean);
-        for r in 0..3 {
-            for c in r..3 {
-                cov[r][c] += d[r] * d[c];
-            }
-        }
-    }
-    cov[1][0] = cov[0][1];
-    cov[2][0] = cov[0][2];
-    cov[2][1] = cov[1][2];
-
-    let normal = smallest_eigenvector_sym3(cov);
-    Some((normal, mean))
-}
-
-/// Algebraic Kåsa least-squares circle fit in 2D over points projected onto `(u, v)`:
-/// solves `2*x*cx + 2*y*cy + c = x^2 + y^2`.
-fn fit_circle_kasa_projected(
-    pts: &[[f64; 3]],
-    u: [f64; 3],
-    v: [f64; 3],
-) -> Option<(f64, f64, f64)> {
-    if pts.len() < 3 {
-        return None;
-    }
-    let mut ata = [[0.0f64; 3]; 3];
-    let mut atb = [0.0f64; 3];
-    for &p in pts {
-        let x = dot3(p, u);
-        let y = dot3(p, v);
-        let row = [2.0 * x, 2.0 * y, 1.0];
-        let rhs = x * x + y * y;
-        for r in 0..3 {
-            atb[r] += row[r] * rhs;
-            for c in 0..3 {
-                ata[r][c] += row[r] * row[c];
-            }
-        }
-    }
-    let sol = solve_linear_3x3(ata, atb)?;
-    let cx = sol[0];
-    let cy = sol[1];
-    let r2 = cx * cx + cy * cy + sol[2];
-    if r2 <= 0.0 || !r2.is_finite() {
-        return None;
-    }
-    Some((cx, cy, r2.sqrt()))
-}
-
-fn solve_linear_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
-    for col in 0..3 {
-        let mut pivot_row = col;
-        let mut pivot_val = a[col][col].abs();
-        for (row, a_row) in a.iter().enumerate().skip(col + 1) {
-            let v = a_row[col].abs();
-            if v > pivot_val {
-                pivot_val = v;
-                pivot_row = row;
-            }
-        }
-        if pivot_val < 1e-14 || !pivot_val.is_finite() {
-            return None;
-        }
-        if pivot_row != col {
-            a.swap(col, pivot_row);
-            b.swap(col, pivot_row);
-        }
-        let diag = a[col][col];
-        for row in (col + 1)..3 {
-            let factor = a[row][col] / diag;
-            a[row][col] = 0.0;
-            for k in (col + 1)..3 {
-                a[row][k] -= factor * a[col][k];
-            }
-            b[row] -= factor * b[col];
-        }
-    }
-    let mut x = [0.0; 3];
-    for row in (0..3).rev() {
-        let mut sum = b[row];
-        for k in (row + 1)..3 {
-            sum -= a[row][k] * x[k];
-        }
-        let val = sum / a[row][row];
-        if !val.is_finite() {
-            return None;
-        }
-        x[row] = val;
-    }
-    Some(x)
-}
-
 fn remove_sorted_positions(active: &mut Vec<usize>, sorted_pos: &[usize]) {
     if sorted_pos.is_empty() {
         return;
@@ -845,17 +520,6 @@ fn remove_sorted_positions(active: &mut Vec<usize>, sorted_pos: &[usize]) {
     active.truncate(write_idx);
 }
 
-fn orthonormal_basis(axis: [f64; 3]) -> ([f64; 3], [f64; 3]) {
-    let ref_vec = if axis[0].abs() < 0.9 {
-        [1.0, 0.0, 0.0]
-    } else {
-        [0.0, 1.0, 0.0]
-    };
-    let u = normalize3(cross3(axis, ref_vec)).unwrap_or([1.0, 0.0, 0.0]);
-    let v = cross3(axis, u);
-    (u, v)
-}
-
 #[inline]
 fn canonicalize_dir(v: [f64; 3]) -> [f64; 3] {
     let mut best_idx = 0usize;
@@ -871,28 +535,6 @@ fn canonicalize_dir(v: [f64; 3]) -> [f64; 3] {
         [-v[0], -v[1], -v[2]]
     } else {
         v
-    }
-}
-
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    const fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn next_usize(&mut self, bound: usize) -> usize {
-        (self.next_u64() as usize) % bound
     }
 }
 
@@ -917,15 +559,6 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 #[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-#[inline]
 fn norm3(v: [f64; 3]) -> f64 {
     dot3(v, v).sqrt()
 }
@@ -935,16 +568,6 @@ fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
     let len = norm3(v);
     if len > 1e-15 && len.is_finite() {
         Some([v[0] / len, v[1] / len, v[2] / len])
-    } else {
-        None
-    }
-}
-
-#[inline]
-fn normalize2(v: [f64; 2]) -> Option<[f64; 2]> {
-    let len = v[0].hypot(v[1]);
-    if len > 1e-15 && len.is_finite() {
-        Some([v[0] / len, v[1] / len])
     } else {
         None
     }

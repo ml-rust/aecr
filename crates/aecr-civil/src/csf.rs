@@ -8,12 +8,14 @@
 
 use std::collections::HashMap;
 
-use serde::{Deserialize, Serialize};
-
 use crate::error::CivilError;
 use crate::las::LAS_GROUND_CLASS;
 use crate::octree::PointSample;
 use crate::tin::TinSurface;
+use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
+use numr::tensor::Tensor;
+use serde::{Deserialize, Serialize};
+use solvr::spatial::{CsfAlgorithms, CsfConfig as SolvrCsfConfig};
 
 /// ASPRS classification code assigned to off-ground (unclassified) points by CSF.
 pub const CSF_OFF_GROUND_CLASS: u8 = 1;
@@ -116,146 +118,47 @@ pub fn classify_ground_csf(
         ));
     }
 
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    let mut max_inv_z = f64::NEG_INFINITY;
-
+    let mut flat = Vec::with_capacity(points.len() * 3);
     for p in points {
-        let [x, y, z] = p.xyz_m;
-        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-            return Err(CivilError::InvalidTerrain(
-                "CSF input point coordinates must be finite".to_owned(),
-            ));
-        }
-        min_x = min_x.min(x);
-        max_x = max_x.max(x);
-        min_y = min_y.min(y);
-        max_y = max_y.max(y);
-        max_inv_z = max_inv_z.max(-z);
+        flat.extend_from_slice(&p.xyz_m);
     }
 
-    let res = config.cloth_resolution_m;
-    let origin_x = min_x - res;
-    let origin_y = min_y - res;
-    let nx = (((max_x - min_x) / res).ceil() as usize).saturating_add(3);
-    let ny = (((max_y - min_y) / res).ceil() as usize).saturating_add(3);
-    let total_nodes = nx.checked_mul(ny).ok_or_else(|| {
-        CivilError::InvalidTerrain("CSF cloth grid dimensions overflow usize".to_owned())
-    })?;
-    if total_nodes > 4_000_000 {
-        return Err(CivilError::InvalidTerrain(format!(
-            "CSF cloth grid ({nx}x{ny} = {total_nodes} nodes) exceeds 4M node safety cap; increase cloth_resolution_m"
-        )));
-    }
+    let device = CpuDevice::new();
+    let client = CpuClient::new(device.clone());
+    let pts_tensor = Tensor::<CpuRuntime>::from_slice(&flat, &[points.len(), 3], &device)
+        .map_err(|e| CivilError::InvalidTerrain(e.to_string()))?;
+    let solvr_cfg = SolvrCsfConfig {
+        cloth_resolution: config.cloth_resolution_m,
+        rigidness: config.rigidness,
+        time_step: config.time_step,
+        gravity: config.gravity,
+        max_iterations: config.max_iterations,
+        class_threshold: config.class_threshold_m,
+    };
 
-    // Build inverted-terrain height map: ground has the largest (-z) value per cloth node.
-    let mut terrain_inv_z = vec![f64::NEG_INFINITY; total_nodes];
-    for p in points {
-        let ix =
-            (((p.xyz_m[0] - origin_x) / res).round() as isize).clamp(0, (nx - 1) as isize) as usize;
-        let iy =
-            (((p.xyz_m[1] - origin_y) / res).round() as isize).clamp(0, (ny - 1) as isize) as usize;
-        let idx = iy * nx + ix;
-        let inv_z = -p.xyz_m[2];
-        if inv_z > terrain_inv_z[idx] {
-            terrain_inv_z[idx] = inv_z;
-        }
-    }
+    let solvr_res = client
+        .classify_ground_csf(&pts_tensor, &solvr_cfg)
+        .map_err(|e| CivilError::InvalidTerrain(e.to_string()))?;
 
-    let init_z = max_inv_z + 2.0;
-    let mut z = vec![init_z; total_nodes];
-    let mut z_prev = vec![init_z; total_nodes];
-    let mut movable = vec![true; total_nodes];
-
-    let gravity_step = config.gravity * config.time_step * config.time_step;
-    let damping = 0.01;
-    let mut iterations = 0usize;
-
-    for iter in 0..config.max_iterations {
-        iterations = iter + 1;
-        let mut max_delta = 0.0f64;
-
-        // 1. Gravity displacement (Verlet step) in -inv_z direction.
-        for idx in 0..total_nodes {
-            if !movable[idx] {
-                continue;
-            }
-            let cur = z[idx];
-            let vel = (cur - z_prev[idx]) * (1.0 - damping);
-            let next = cur + vel - gravity_step;
-            z_prev[idx] = cur;
-            z[idx] = next;
-        }
-
-        // 2. Internal spring-relaxation stiffness passes.
-        for _ in 0..config.rigidness {
-            // Horizontal springs.
-            for iy in 0..ny {
-                let row = iy * nx;
-                for ix in 0..(nx - 1) {
-                    relax_spring(&mut z, &movable, row + ix, row + ix + 1);
-                }
-            }
-            // Vertical springs.
-            for iy in 0..(ny - 1) {
-                let row = iy * nx;
-                let next_row = (iy + 1) * nx;
-                for ix in 0..nx {
-                    relax_spring(&mut z, &movable, row + ix, next_row + ix);
-                }
-            }
-        }
-
-        // 3. Clamp against local inverted terrain height map.
-        for idx in 0..total_nodes {
-            if !movable[idx] {
-                continue;
-            }
-            let floor_z = terrain_inv_z[idx];
-            if floor_z.is_finite() && z[idx] <= floor_z {
-                z[idx] = floor_z;
-                z_prev[idx] = floor_z;
-                movable[idx] = false;
-            }
-            let delta = (z[idx] - z_prev[idx]).abs();
-            if delta > max_delta {
-                max_delta = delta;
-            }
-        }
-
-        if max_delta < 1e-4 {
-            break;
-        }
-    }
-
-    // Classify input points by vertical distance to bilinearly interpolated cloth surface.
-    let mut ground_indices = Vec::new();
-    let mut off_ground_indices = Vec::new();
-    let mut classified_points = Vec::with_capacity(points.len());
-
-    for (idx, p) in points.iter().enumerate() {
-        let cloth_inv_z =
-            sample_cloth_bilinear(&z, nx, ny, origin_x, origin_y, res, p.xyz_m[0], p.xyz_m[1]);
-        let cloth_z = -cloth_inv_z;
-        let dz = (p.xyz_m[2] - cloth_z).abs();
-        let mut updated = *p;
-        if dz <= config.class_threshold_m {
-            updated.classification = LAS_GROUND_CLASS;
-            ground_indices.push(idx);
-        } else {
-            updated.classification = CSF_OFF_GROUND_CLASS;
-            off_ground_indices.push(idx);
-        }
-        classified_points.push(updated);
-    }
+    let classified_points = points
+        .iter()
+        .zip(solvr_res.ground_mask.iter())
+        .map(|(p, &is_ground)| {
+            let mut updated = *p;
+            updated.classification = if is_ground {
+                LAS_GROUND_CLASS
+            } else {
+                CSF_OFF_GROUND_CLASS
+            };
+            updated
+        })
+        .collect();
 
     Ok(CsfResult {
-        ground_indices,
-        off_ground_indices,
+        ground_indices: solvr_res.ground_indices,
+        off_ground_indices: solvr_res.off_ground_indices,
         classified_points,
-        iterations,
+        iterations: solvr_res.iterations,
     })
 }
 
@@ -299,56 +202,6 @@ pub fn build_ground_tin_from_csf(
 
     let tin = TinSurface::from_points_delaunay(&ground_xyz)?;
     Ok((result, tin))
-}
-
-#[inline]
-fn relax_spring(z: &mut [f64], movable: &[bool], a: usize, b: usize) {
-    let ma = movable[a];
-    let mb = movable[b];
-    if !ma && !mb {
-        return;
-    }
-    let diff = z[b] - z[a];
-    if ma && mb {
-        let half = 0.5 * diff;
-        z[a] += half;
-        z[b] -= half;
-    } else if ma {
-        z[a] += 0.875 * diff;
-    } else {
-        z[b] -= 0.875 * diff;
-    }
-}
-
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn sample_cloth_bilinear(
-    z: &[f64],
-    nx: usize,
-    ny: usize,
-    origin_x: f64,
-    origin_y: f64,
-    res: f64,
-    x: f64,
-    y: f64,
-) -> f64 {
-    let fx = ((x - origin_x) / res).clamp(0.0, (nx - 1) as f64);
-    let fy = ((y - origin_y) / res).clamp(0.0, (ny - 1) as f64);
-    let ix0 = (fx.floor() as usize).min(nx - 1);
-    let iy0 = (fy.floor() as usize).min(ny - 1);
-    let ix1 = (ix0 + 1).min(nx - 1);
-    let iy1 = (iy0 + 1).min(ny - 1);
-    let tx = fx - (ix0 as f64);
-    let ty = fy - (iy0 as f64);
-
-    let z00 = z[iy0 * nx + ix0];
-    let z10 = z[iy0 * nx + ix1];
-    let z01 = z[iy1 * nx + ix0];
-    let z11 = z[iy1 * nx + ix1];
-
-    let z0 = z00 + (z10 - z00) * tx;
-    let z1 = z01 + (z11 - z01) * tx;
-    z0 + (z1 - z0) * ty
 }
 
 #[cfg(test)]

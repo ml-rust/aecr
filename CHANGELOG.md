@@ -14,6 +14,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - `aecr-pig`: delegate `evaluate_panel_schedule` phase totals, currents, and imbalance to `electr::protect::summarize_panel_phases`. No action needed.
+- `aecr-civil`: delegate point-to-plane ICP, RANSAC plane/cylinder fitting, and CSF ground classification to `solvr::spatial`. No action needed.
 
 ### Removed
 
