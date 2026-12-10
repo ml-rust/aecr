@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aecr"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "aecr-ai",
  "aecr-arch",
@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-ai"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "aecr-codes",
  "aecr-cost",
@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-arch"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "aecr-codes",
  "aecr-cost",
@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-axp"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "aecr",
  "aecr-ai",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-civil"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "aecr-cost",
  "aecr-pig",
@@ -112,13 +112,13 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
- "solvr",
+ "solvr 0.7.0",
  "thiserror",
 ]
 
 [[package]]
 name = "aecr-cli"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "aecr",
  "aecr-ai",
@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-codes"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "aecr-pig",
  "serde",
@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-cost"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "aecr-pig",
  "matlr",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-draw"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "aecr-arch",
  "aecr-cost",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-pig"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "cadr",
  "electr",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-sync"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "aecr-pig",
  "axum",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "aecr-view"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "aecr-ai",
  "aecr-pig",
@@ -1140,9 +1140,9 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "electr"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "abe78f75f2fb9206a946b415840aceff2d878c2d55a72413f0f9a6b831a35456"
+checksum = "d06620231699f0b5844d612d83fb6703ecf890734ede0d063f35fb2ea486bea6"
 dependencies = [
  "electr-core",
  "electr-fault",
@@ -1152,9 +1152,9 @@ dependencies = [
 
 [[package]]
 name = "electr-core"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d489bdf5e6f0c8c873f2c4d922464ad238bcbe6a80dcbadbddf39e0d4f1774c4"
+checksum = "fbdccf711382808c3d872489145646827adea557e53815dca721a4827422d283"
 dependencies = [
  "serde",
  "serde_json",
@@ -1163,9 +1163,9 @@ dependencies = [
 
 [[package]]
 name = "electr-fault"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "138f68bb759c68d9f570d7f469fb85c6a366913d386364b1af5d906b0c7a31f1"
+checksum = "66d1b7158a0a8ac7686698c8ab4bd32075325fba344ed1ada698be4f7a0c94a4"
 dependencies = [
  "electr-core",
  "electr-flow",
@@ -1175,9 +1175,9 @@ dependencies = [
 
 [[package]]
 name = "electr-flow"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "078644f4097d835d27e3deb6c79f4d604b3b9a595794490c5f080a3165522635"
+checksum = "e046c1b6d735cb9fae6a65d821cb48217d451593e03794172cea568ad9cf9d8c"
 dependencies = [
  "electr-core",
  "numr",
@@ -1186,9 +1186,9 @@ dependencies = [
 
 [[package]]
 name = "electr-protect"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a17d0f59c674db5af700cd4b1a7f7a8cdf67338913d3234f0ee094f417f1ea9"
+checksum = "39ae9e65ce2dc11c3413af54cba671c6d02c680aab258efe005541fdc032cf86"
 dependencies = [
  "electr-core",
  "electr-flow",
@@ -1286,9 +1286,9 @@ dependencies = [
 
 [[package]]
 name = "femr"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b18e10e999f67bb4ead7ad8739fab8abe19ce62873efa3995ce9aca601d59427"
+checksum = "e0d6ab627d1f14f642ba8a44928038fedf01dcb0484d39276049fe76da5bbf3e"
 dependencies = [
  "femr-core",
  "femr-design",
@@ -1299,9 +1299,9 @@ dependencies = [
 
 [[package]]
 name = "femr-core"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70274d00f57abb1047f895cdd3fbf7d489d60baa85b1b54af6666609a07d82a5"
+checksum = "2590b860728349b3f3c77539519bb8c1a382d7853b098a5da0cad0304573baa4"
 dependencies = [
  "serde",
  "serde_json",
@@ -1310,9 +1310,9 @@ dependencies = [
 
 [[package]]
 name = "femr-design"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ffd379c60c6c22bd45c14072d61b093e84099e5612148d8c55c29c98de5e4f6"
+checksum = "84ebda881d5c71d037155d185514ce2cb2a05b78dc92bbd89941291a4c562ba3"
 dependencies = [
  "femr-core",
  "serde",
@@ -1322,9 +1322,9 @@ dependencies = [
 
 [[package]]
 name = "femr-elements"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5acabebc37a9f8c13aeb3e4fb843e077a8fb32a455e5e0a77440ff538392dab"
+checksum = "ea07eb50fe3c7a91d837284e2f85b6eaeccdf9656c22f81135ba9957bce2ee05"
 dependencies = [
  "femr-core",
  "thiserror",
@@ -1332,9 +1332,9 @@ dependencies = [
 
 [[package]]
 name = "femr-material"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca0f8150b59717b00af215c013852bc11b1f06a6e517eeeb1b2ccf5136218cfe"
+checksum = "577341324de7ff3f2f04d56b57b97148a3a064a989d43f7b3c60e62c8937f008"
 dependencies = [
  "femr-core",
  "thiserror",
@@ -1342,9 +1342,9 @@ dependencies = [
 
 [[package]]
 name = "femr-solver"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb1eebc6c66d6a521f75e9c400d71b7edd4b05863a110a5692fd034e73eaf103"
+checksum = "5ed98d33daa458cb7bc1ec73d176f9a1cd4318d4a506e8c5bdee8f8d1308d6c0"
 dependencies = [
  "femr-core",
  "femr-elements",
@@ -1803,7 +1803,7 @@ dependencies = [
  "hydr-storage",
  "hydr-structures",
  "numr",
- "solvr",
+ "solvr 0.6.3",
 ]
 
 [[package]]
@@ -1814,7 +1814,7 @@ checksum = "9629319c9d2b2ef989aeab2d292fcfbc35df840c4e44fdac9c29de9ee613b6e1"
 dependencies = [
  "hydr-core",
  "numr",
- "solvr",
+ "solvr 0.6.3",
 ]
 
 [[package]]
@@ -1824,7 +1824,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5042bfd4440f750100064a6c0cc995dbb69be8a6ad9d4cd3c6d6fdf6b50c9db9"
 dependencies = [
  "numr",
- "solvr",
+ "solvr 0.6.3",
 ]
 
 [[package]]
@@ -1842,7 +1842,7 @@ dependencies = [
  "hydr-storage",
  "hydr-structures",
  "numr",
- "solvr",
+ "solvr 0.6.3",
 ]
 
 [[package]]
@@ -1865,7 +1865,7 @@ dependencies = [
  "hydr-core",
  "hydr-soil",
  "numr",
- "solvr",
+ "solvr 0.6.3",
 ]
 
 [[package]]
@@ -1876,7 +1876,7 @@ checksum = "77c3ef9b5312344e288f660dc2ecbe4e13bcd4c8bafd8f4d8043adbed9a68e58"
 dependencies = [
  "hydr-core",
  "numr",
- "solvr",
+ "solvr 0.6.3",
 ]
 
 [[package]]
@@ -1889,7 +1889,7 @@ dependencies = [
  "hydr-soil",
  "numr",
  "sha2",
- "solvr",
+ "solvr 0.6.3",
 ]
 
 [[package]]
@@ -1900,7 +1900,7 @@ checksum = "9343557ae7cb2fcec8a3ed38c734227091ec252cad36e4f8b0a6ee712b9b5dbb"
 dependencies = [
  "hydr-core",
  "numr",
- "solvr",
+ "solvr 0.6.3",
 ]
 
 [[package]]
@@ -1911,7 +1911,7 @@ checksum = "ffaa8b6937bc769932dd50f1f3707e33537152f526b6935f5b28f42baea48d75"
 dependencies = [
  "hydr-core",
  "numr",
- "solvr",
+ "solvr 0.6.3",
 ]
 
 [[package]]
@@ -3771,6 +3771,15 @@ name = "solvr"
 version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55cc69bfaacc46b22117e6fe915955c75bbafc7b42bbd512f3f2a139846ef209"
+dependencies = [
+ "numr",
+]
+
+[[package]]
+name = "solvr"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de96daaa522b56c8c849d970e7b5d297e564b233480d5f7f15f8600e3362afba"
 dependencies = [
  "numr",
 ]

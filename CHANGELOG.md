@@ -7,6 +7,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-10
+
 ### Added
 
 - `aecr-pig`: expose per-member internal force envelopes/stations (`MemberForceRecord`, `MemberStationForce`) and per-node 6-DOF displacements (`NodalDisplacementRecord`) on `StructuralReport` and `Tier2Report`. Populate `member_forces` and `nodal_displacements` if constructing either struct directly.
@@ -337,7 +339,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `workspace`: initial pure-Rust `aecr` workspace (`aecr-pig`, `aecr-cost`, `aecr-codes`, `aecr-draw`, `aecr-arch`, `aecr-civil`, `aecr-sync`, `aecr-ai`, `aecr-cli`, `aecr`).
 
-[Unreleased]: https://github.com/ml-rust/aecr/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/ml-rust/aecr/compare/v0.30.0...HEAD
+[0.30.0]: https://github.com/ml-rust/aecr/compare/v0.29.0...v0.30.0
 [0.17.0]: https://github.com/ml-rust/aecr/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/ml-rust/aecr/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/ml-rust/aecr/compare/v0.14.0...v0.15.0

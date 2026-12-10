@@ -4,7 +4,7 @@ default-members = [".", "crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.29.0"
+version = "0.30.0"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -13,15 +13,15 @@ publish = true
 
 [workspace.dependencies]
 cadr = { version = "0.6.5", default-features = false }
-electr = { version = "0.2.1", default-features = false }
-femr = { version = "0.6", default-features = false }
+electr = { version = "0.2.2", default-features = false }
+femr = { version = "0.6.1", default-features = false }
 ifcr = { version = "0.6", default-features = false }
 hydr = { version = "0.5.1", default-features = false }
 laz = "0.14"
 matlr = "0.2"
 mepr = { version = "0.3.1", default-features = false }
 numr = { version = "1.1", default-features = false }
-solvr = { version = "0.6.3", default-features = false }
+solvr = { version = "0.7.0", default-features = false }
 thiserror = "2.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
@@ -43,16 +43,16 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 png = "0.18"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
 url = "2.5"
-aecr-pig = { path = "crates/aecr-pig", version = "=0.29.0", default-features = false }
-aecr-cost = { path = "crates/aecr-cost", version = "=0.29.0" }
-aecr-codes = { path = "crates/aecr-codes", version = "=0.29.0" }
-aecr-draw = { path = "crates/aecr-draw", version = "=0.29.0" }
-aecr-arch = { path = "crates/aecr-arch", version = "=0.29.0" }
-aecr-civil = { path = "crates/aecr-civil", version = "=0.29.0" }
-aecr-sync = { path = "crates/aecr-sync", version = "=0.29.0" }
-aecr-ai = { path = "crates/aecr-ai", version = "=0.29.0" }
-aecr-axp = { path = "crates/aecr-axp", version = "=0.29.0" }
-aecr-view = { path = "crates/aecr-view", version = "=0.29.0" }
+aecr-pig = { path = "crates/aecr-pig", version = "=0.30.0", default-features = false }
+aecr-cost = { path = "crates/aecr-cost", version = "=0.30.0" }
+aecr-codes = { path = "crates/aecr-codes", version = "=0.30.0" }
+aecr-draw = { path = "crates/aecr-draw", version = "=0.30.0" }
+aecr-arch = { path = "crates/aecr-arch", version = "=0.30.0" }
+aecr-civil = { path = "crates/aecr-civil", version = "=0.30.0" }
+aecr-sync = { path = "crates/aecr-sync", version = "=0.30.0" }
+aecr-ai = { path = "crates/aecr-ai", version = "=0.30.0" }
+aecr-axp = { path = "crates/aecr-axp", version = "=0.30.0" }
+aecr-view = { path = "crates/aecr-view", version = "=0.30.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
