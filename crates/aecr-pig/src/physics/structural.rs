@@ -111,6 +111,67 @@ pub struct StructuralSummary {
     pub foundations_checked: usize,
 }
 
+/// Internal shear and bending moment sampled at a local station along a beam or column.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MemberStationForce {
+    /// Local station coordinate from the element start node in meters (`0 <= x_m <= L`).
+    pub x_m: f64,
+    /// Shear force `V_z` in N along local `z`.
+    pub shear_z_n: f64,
+    /// Bending moment `M_y` in N*m about local `y`.
+    pub moment_y_nm: f64,
+    /// Shear force `V_y` in N along local `y`.
+    pub shear_y_n: f64,
+    /// Bending moment `M_z` in N*m about local `z`.
+    pub moment_z_nm: f64,
+}
+
+/// Per-member internal force envelope and sampled diagram stations for one solved load case.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemberForceRecord {
+    /// PIG node identifier of the beam or column element.
+    pub pig_id: NodeId,
+    /// Name of the solved load case.
+    pub load_case: String,
+    /// `true` for columns, `false` for beams.
+    pub is_column: bool,
+    /// Clear center-to-center element length in meters.
+    pub length_m: f64,
+    /// Axial force `N_Ed` in N (compression positive).
+    pub n_ed_n: f64,
+    /// Peak positive (sagging) bending moment `M_Ed,y+` in N*m (`>= 0`).
+    pub m_ed_pos_nm: f64,
+    /// Peak negative (hogging) bending moment `M_Ed,y-` in N*m (`<= 0`).
+    pub m_ed_neg_nm: f64,
+    /// Peak positive bending moment `M_Ed,z+` in N*m (`>= 0`).
+    pub m_ed_z_pos_nm: f64,
+    /// Peak negative bending moment `M_Ed,z-` in N*m (`<= 0`).
+    pub m_ed_z_neg_nm: f64,
+    /// Peak absolute shear force `V_Ed,y` in N.
+    pub v_ed_y_n: f64,
+    /// Peak absolute shear force `V_Ed,z` in N.
+    pub v_ed_z_n: f64,
+    /// Peak absolute torsional moment `T_Ed` in N*m.
+    pub t_ed_nm: f64,
+    /// Evenly spaced internal force stations along the member span (`0..=L`).
+    pub stations: Vec<MemberStationForce>,
+}
+
+/// Per-node 6-DOF global displacement vector for one solved load case.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodalDisplacementRecord {
+    /// PIG node identifier of the structural node.
+    pub pig_id: NodeId,
+    /// Name of the solved load case.
+    pub load_case: String,
+    /// Undeformed global node coordinates `[x, y, z]` in meters.
+    pub coords_m: [f64; 3],
+    /// Global nodal translations `[ux, uy, uz]` in meters.
+    pub translation_m: [f64; 3],
+    /// Global nodal rotations `[rx, ry, rz]` in radians.
+    pub rotation_rad: [f64; 3],
+}
+
 /// Complete output of [`verify_structural`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructuralReport {
@@ -122,6 +183,10 @@ pub struct StructuralReport {
     pub diagnostics: Vec<Diagnostic>,
     /// Quantitative summary when structural elements solved cleanly.
     pub summary: Option<StructuralSummary>,
+    /// Per-member internal force envelopes and station diagrams across solved load cases.
+    pub member_forces: Vec<MemberForceRecord>,
+    /// Per-node global displacements across solved load cases.
+    pub nodal_displacements: Vec<NodalDisplacementRecord>,
 }
 
 struct ParsedStructuralNode {
@@ -209,6 +274,8 @@ where
             watched_nodes: Vec::new(),
             diagnostics: Vec::new(),
             summary: None,
+            member_forces: Vec::new(),
+            nodal_displacements: Vec::new(),
         });
     }
 
@@ -288,6 +355,8 @@ where
                     max_foundation_utilization: adv_metrics.max_foundation_utilization,
                     foundations_checked: adv_metrics.foundations_checked,
                 }),
+                member_forces: Vec::new(),
+                nodal_displacements: Vec::new(),
             });
         }
         let diag = Diagnostic {
@@ -301,6 +370,8 @@ where
             watched_nodes: watched_nodes.into_iter().collect(),
             diagnostics: vec![diag],
             summary: None,
+            member_forces: Vec::new(),
+            nodal_displacements: Vec::new(),
         });
     }
 
@@ -320,6 +391,10 @@ where
 
     let mut drift_failures: BTreeMap<NodeId, (f64, Diagnostic)> = BTreeMap::new();
     let mut member_failures: BTreeMap<NodeId, (f64, Diagnostic)> = BTreeMap::new();
+    let mut member_forces: Vec<MemberForceRecord> =
+        Vec::with_capacity(load_cases.len().saturating_mul(records.len()));
+    let mut nodal_displacements: Vec<NodalDisplacementRecord> =
+        Vec::with_capacity(load_cases.len().saturating_mul(collected.nodes.len()));
 
     let mut max_displacement_m = 0.0_f64;
     let mut max_equilibrium_residual = 0.0_f64;
@@ -436,7 +511,50 @@ where
         max_displacement_m = max_displacement_m.max(governing_sol.max_displacement_m);
         max_equilibrium_residual = max_equilibrium_residual.max(governing_sol.equilibrium_residual);
 
+        for node in &collected.nodes {
+            if let Some(&femr_node_id) = pig_to_femr_node.get(&node.pig_id) {
+                let disp = governing_sol.displacement(femr_node_id)?;
+                nodal_displacements.push(NodalDisplacementRecord {
+                    pig_id: node.pig_id,
+                    load_case: lc_spec.name.clone(),
+                    coords_m: node.coords_m,
+                    translation_m: [disp[0], disp[1], disp[2]],
+                    rotation_rad: [disp[3], disp[4], disp[5]],
+                });
+            }
+        }
+
         for rec in &records {
+            let env = governing_sol.beam_span_envelope(&model, &lc, rec.elem_id)?;
+            let end_forces = governing_sol.beam_end_force(rec.elem_id)?;
+            let mut stations = Vec::with_capacity(9);
+            for i in 0..=8 {
+                let x_m = rec.length_m * (i as f64 / 8.0);
+                let st = governing_sol.beam_station_forces(&model, &lc, rec.elem_id, x_m)?;
+                stations.push(MemberStationForce {
+                    x_m: st.x_m,
+                    shear_z_n: st.shear_z_n,
+                    moment_y_nm: st.moment_y_nm,
+                    shear_y_n: st.shear_y_n,
+                    moment_z_nm: st.moment_z_nm,
+                });
+            }
+            member_forces.push(MemberForceRecord {
+                pig_id: rec.pig_id,
+                load_case: lc_spec.name.clone(),
+                is_column: rec.is_column,
+                length_m: rec.length_m,
+                n_ed_n: 0.5 * (end_forces[0] - end_forces[6]),
+                m_ed_pos_nm: env.moment_y_max_nm.max(0.0),
+                m_ed_neg_nm: env.moment_y_min_nm.min(0.0),
+                m_ed_z_pos_nm: env.moment_z_max_nm.max(0.0),
+                m_ed_z_neg_nm: env.moment_z_min_nm.min(0.0),
+                v_ed_y_n: env.shear_y_max_abs_n,
+                v_ed_z_n: env.shear_z_max_abs_n,
+                t_ed_nm: end_forces[3].abs().max(end_forces[9].abs()),
+                stations,
+            });
+
             if rec.is_column {
                 let drift =
                     governing_sol.member_chord_drift_ratio(&model, rec.start_femr, rec.end_femr)?;
@@ -623,6 +741,8 @@ where
         watched_nodes: watched_nodes.into_iter().collect(),
         diagnostics,
         summary,
+        member_forces,
+        nodal_displacements,
     })
 }
 

@@ -17,7 +17,10 @@ use crate::physics::mep::{
     FireSprinklerEvalConfig, FireSprinklerSummary, MepHydraulicsEvalConfig, MepHydraulicsSummary,
     MepThermalSummary, verify_fire_sprinkler, verify_mep_hydraulics, verify_mep_thermal,
 };
-use crate::physics::structural::{StructuralEvalConfig, StructuralSummary, verify_structural};
+use crate::physics::structural::{
+    MemberForceRecord, NodalDisplacementRecord, StructuralEvalConfig, StructuralSummary,
+    verify_structural,
+};
 use crate::verify::{
     CheckKind, Diagnostic, DiagnosticSeverity, VerificationPipeline, VerificationTier,
 };
@@ -95,6 +98,10 @@ pub struct Tier2Report {
     pub structural: DisciplineRunReport,
     /// Quantitative structural summary when structural FEA solved cleanly.
     pub structural_summary: Option<StructuralSummary>,
+    /// Per-member internal force envelopes and station diagrams across solved load cases.
+    pub member_forces: Vec<MemberForceRecord>,
+    /// Per-node global displacements across solved load cases.
+    pub nodal_displacements: Vec<NodalDisplacementRecord>,
     /// Electrical AC power flow, fault, and cable check outcome (`CheckKind::ElectricalPower`).
     pub electrical: DisciplineRunReport,
     /// Quantitative electrical summary when AC power flow converged cleanly.
@@ -214,6 +221,8 @@ where
             diagnostics: s_rep.diagnostics,
         },
         structural_summary: s_rep.summary,
+        member_forces: s_rep.member_forces,
+        nodal_displacements: s_rep.nodal_displacements,
         electrical: DisciplineRunReport {
             check: CheckKind::ElectricalPower,
             active: e_rep.active,

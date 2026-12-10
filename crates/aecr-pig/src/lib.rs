@@ -67,11 +67,12 @@ pub use modify::{
     rotate_nodes, split_wall_at, trim_extend_wall_to_line,
 };
 pub use physics::{
-    DisciplineRunReport, MepAcousticsReport, MepAcousticsSummary, MepDuctEvalConfig, MepDuctReport,
-    MepDuctSummary, PigPhysicsSpec, StructuralEvalConfig, StructuralReport, StructuralSummary,
-    Tier2Config, Tier2Report, parse_physics_spec, register_and_run_tier2,
-    register_and_run_tier2_cpu, verify_mep_acoustics, verify_mep_duct_tree, verify_snapshot_tier2,
-    verify_snapshot_tier2_cpu, verify_structural,
+    DisciplineRunReport, MemberForceRecord, MemberStationForce, MepAcousticsReport,
+    MepAcousticsSummary, MepDuctEvalConfig, MepDuctReport, MepDuctSummary, NodalDisplacementRecord,
+    PigPhysicsSpec, StructuralEvalConfig, StructuralReport, StructuralSummary, Tier2Config,
+    Tier2Report, parse_physics_spec, register_and_run_tier2, register_and_run_tier2_cpu,
+    verify_mep_acoustics, verify_mep_duct_tree, verify_snapshot_tier2, verify_snapshot_tier2_cpu,
+    verify_structural,
 };
 pub use sketch_family::{
     BuiltFamilyForm, ConstraintSketch2D, SketchConstraint, SketchDofReport, SketchFormOp,

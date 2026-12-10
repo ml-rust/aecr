@@ -7,6 +7,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `aecr-pig`: expose per-member internal force envelopes/stations (`MemberForceRecord`, `MemberStationForce`) and per-node 6-DOF displacements (`NodalDisplacementRecord`) on `StructuralReport` and `Tier2Report`. Populate `member_forces` and `nodal_displacements` if constructing either struct directly.
+
 ### Changed
 
 - `aecr-pig`: delegate `evaluate_panel_schedule` phase totals, currents, and imbalance to `electr::protect::summarize_panel_phases`. No action needed.

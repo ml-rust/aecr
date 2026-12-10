@@ -39,5 +39,6 @@ pub use schema::{
     resolve_node_elevation, resolve_node_position,
 };
 pub use structural::{
-    StructuralEvalConfig, StructuralReport, StructuralSummary, verify_structural,
+    MemberForceRecord, MemberStationForce, NodalDisplacementRecord, StructuralEvalConfig,
+    StructuralReport, StructuralSummary, verify_structural,
 };

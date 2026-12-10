@@ -14,6 +14,7 @@ use aecr_pig::{
     ActorId, CheckKind, Command, CommandBus, ContentHash, DatumAnchor, DiagnosticSeverity,
     ElementGuid, NodeId, NodeKind, NodePayload, PigError, PigNode, Tier2Config,
     VerificationPipeline, VerificationState, register_and_run_tier2_cpu, verify_snapshot_tier2,
+    verify_snapshot_tier2_cpu,
 };
 use electr::core::BusKind;
 use electr::protect::InstallationMethod;
@@ -1340,5 +1341,91 @@ fn mep_duct_tree_sizing_reports_pressure_fan_power_and_velocity_limits() -> Resu
         .summary
         .ok_or_else(|| PigError::InvalidParameter("missing duct fail summary".to_owned()))?;
     assert!(!fail_summary.all_velocity_compliant);
+    Ok(())
+}
+
+#[test]
+fn structural_portal_frame_exposes_member_forces_and_nodal_displacements() -> Result<(), PigError> {
+    let mut bus = CommandBus::new();
+    let actor = ActorId::new("struct-forces-eng");
+    let _ = bus.apply_batch(actor, 1_000, build_portal_frame_commands(-20_000.0)?)?;
+    let snap = bus.snapshot();
+
+    let device = CpuDevice::new();
+    let client = CpuRuntime::default_client(&device);
+    let rep = verify_structural::<CpuRuntime>(&client, &snap, &StructuralEvalConfig::default())?;
+    assert!(rep.active);
+    assert_eq!(rep.member_forces.len(), 3);
+    assert_eq!(rep.nodal_displacements.len(), 4);
+
+    let beam = rep
+        .member_forces
+        .iter()
+        .find(|m| m.pig_id == NodeId(22))
+        .ok_or_else(|| PigError::InvalidParameter("missing roof girder force record".to_owned()))?;
+    assert_eq!(beam.load_case, "ULS");
+    assert!(!beam.is_column);
+    assert!((beam.length_m - 6.0).abs() < 1.0e-9);
+    assert!(
+        beam.m_ed_pos_nm > 0.0,
+        "expected positive sagging moment, got {}",
+        beam.m_ed_pos_nm
+    );
+    assert!(
+        beam.m_ed_neg_nm < 0.0,
+        "expected negative hogging moment, got {}",
+        beam.m_ed_neg_nm
+    );
+    assert!(
+        beam.v_ed_z_n > 0.0,
+        "expected non-zero shear Vz, got {}",
+        beam.v_ed_z_n
+    );
+    assert_eq!(beam.stations.len(), 9);
+    assert!(beam.stations[0].x_m.abs() < 1.0e-9);
+    assert!((beam.stations[8].x_m - 6.0).abs() < 1.0e-9);
+    assert!(beam.stations.iter().all(|s| {
+        s.x_m.is_finite()
+            && s.shear_z_n.is_finite()
+            && s.moment_y_nm.is_finite()
+            && s.shear_y_n.is_finite()
+            && s.moment_z_nm.is_finite()
+    }));
+
+    let base_a = rep
+        .nodal_displacements
+        .iter()
+        .find(|n| n.pig_id == NodeId(10))
+        .ok_or_else(|| PigError::InvalidParameter("missing base A1 displacement".to_owned()))?;
+    assert_eq!(base_a.load_case, "ULS");
+    assert!(base_a.translation_m.iter().all(|v| v.abs() < 1.0e-12));
+    assert!(base_a.rotation_rad.iter().all(|v| v.abs() < 1.0e-12));
+
+    let eave_a = rep
+        .nodal_displacements
+        .iter()
+        .find(|n| n.pig_id == NodeId(12))
+        .ok_or_else(|| PigError::InvalidParameter("missing eave A1 displacement".to_owned()))?;
+    assert!((eave_a.coords_m[2] - 4.0).abs() < 1.0e-9);
+    assert!(
+        eave_a.translation_m[0] > 0.0,
+        "expected positive lateral X sway, got {:?}",
+        eave_a.translation_m
+    );
+    assert!(
+        eave_a.translation_m[2] < 0.0,
+        "expected downward Z settlement, got {:?}",
+        eave_a.translation_m
+    );
+
+    let tier2 = verify_snapshot_tier2_cpu(
+        &snap,
+        &Tier2Config {
+            structural_pdelta: false,
+            ..Tier2Config::default()
+        },
+    )?;
+    assert_eq!(tier2.member_forces, rep.member_forces);
+    assert_eq!(tier2.nodal_displacements, rep.nodal_displacements);
     Ok(())
 }
