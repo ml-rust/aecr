@@ -168,9 +168,6 @@ struct MemberRecord {
     is_column: bool,
     start_femr: FemrNodeId,
     end_femr: FemrNodeId,
-    start_coords: [f64; 3],
-    end_coords: [f64; 3],
-    frame: [[f64; 3]; 3],
     length_m: f64,
     beam_section: BeamSection,
     section_dims: Option<(f64, f64)>,
@@ -441,12 +438,8 @@ where
 
         for rec in &records {
             if rec.is_column {
-                let u0 = governing_sol.displacement(rec.start_femr)?;
-                let u1 = governing_sol.displacement(rec.end_femr)?;
-                let horiz = (u1[0] - u0[0]).hypot(u1[1] - u0[1]);
-                let dz = (rec.end_coords[2] - rec.start_coords[2]).abs();
-                let height = if dz > 1.0e-3 { dz } else { rec.length_m };
-                let drift = horiz / height;
+                let drift =
+                    governing_sol.member_chord_drift_ratio(&model, rec.start_femr, rec.end_femr)?;
                 max_drift_ratio = max_drift_ratio.max(drift);
 
                 let limit = rec.story_drift_limit_ratio.unwrap_or(drift_limit_default);
@@ -464,7 +457,9 @@ where
                 }
             }
 
-            if let Some((ratio, diag)) = check_member_design(rec, &lc, &governing_sol, &pack)? {
+            if let Some((ratio, diag)) =
+                check_member_design(rec, &model, &lc, &governing_sol, &pack)?
+            {
                 max_utilization_ratio = max_utilization_ratio.max(ratio);
                 if let Some(d) = diag {
                     record_worst_diagnostic(&mut member_failures, rec.pig_id, ratio, d);
@@ -996,7 +991,7 @@ fn build_femr_model(
             beam_section,
         )?)?;
 
-        let (frame, length_m) = beam_local_frame(start_coords, end_coords, m.ref_vector)?;
+        let (_frame, length_m) = beam_local_frame(start_coords, end_coords, m.ref_vector)?;
 
         let elem_id = ElementId(next_elem_id);
         next_elem_id = next_elem_id.saturating_add(1);
@@ -1018,9 +1013,6 @@ fn build_femr_model(
             is_column: m.is_column,
             start_femr,
             end_femr,
-            start_coords,
-            end_coords,
-            frame,
             length_m,
             beam_section,
             section_dims: m.section.dimensions_m(),
@@ -1129,6 +1121,7 @@ fn estimate_load_norm(
 
 fn check_member_design(
     rec: &MemberRecord,
+    model: &StructuralModel,
     lc: &LoadCase,
     sol: &femr::solver::StaticSolution,
     pack: &DesignCodePack,
@@ -1149,27 +1142,15 @@ fn check_member_design(
     };
 
     let end_forces = sol.beam_end_force(rec.elem_id)?;
-    let q_local = total_beam_local_load(rec, lc);
 
     // `beam_end_forces` follows [Fx1, Fy1, Fz1, Mx1, My1, Mz1, Fx2, Fy2, Fz2, Mx2, My2, Mz2].
     // Positive compression axial force corresponds to +Fx1 / -Fx2.
     let n_ed_n = 0.5 * (end_forces[0] - end_forces[6]);
     let vy_ed_n = end_forces[1].abs().max(end_forces[7].abs());
     let vz_ed_n = end_forces[2].abs().max(end_forces[8].abs());
-    let my_ed_nm = max_span_moment(
-        end_forces[4],
-        end_forces[10],
-        end_forces[2],
-        q_local[2],
-        rec.length_m,
-    );
-    let mz_ed_nm = max_span_moment(
-        end_forces[5],
-        end_forces[11],
-        -end_forces[1],
-        -q_local[1],
-        rec.length_m,
-    );
+    let spans = sol.beam_span_moments(model, lc, rec.elem_id)?;
+    let my_ed_nm = spans.moment_y_max_abs_nm;
+    let mz_ed_nm = spans.moment_z_max_abs_nm;
 
     match design {
         StructuralMemberDesign::Steel {
@@ -1297,37 +1278,6 @@ fn resolve_rc_dims(
             ))
         })?;
     Ok((width, depth))
-}
-
-fn total_beam_local_load(rec: &MemberRecord, lc: &LoadCase) -> [f64; 3] {
-    let mut q = [0.0_f64; 3];
-    for bl in &lc.beam_loads {
-        if bl.element == rec.elem_id {
-            q[0] += bl.local_force_n_per_m[0];
-            q[1] += bl.local_force_n_per_m[1];
-            q[2] += bl.local_force_n_per_m[2];
-        }
-    }
-    if let Some(g_global) = lc.gravity_m_s2 {
-        let w_per_m = rec.density_kg_m3 * rec.beam_section.area_m2;
-        for (axis, row) in rec.frame.iter().enumerate() {
-            let g_loc = row[0] * g_global[0] + row[1] * g_global[1] + row[2] * g_global[2];
-            q[axis] += w_per_m * g_loc;
-        }
-    }
-    q
-}
-
-fn max_span_moment(m1: f64, m2: f64, shear_slope: f64, q_load: f64, length_m: f64) -> f64 {
-    let eval = |x: f64| -> f64 { (m1 + shear_slope * x + 0.5 * q_load * x * x).abs() };
-    let mut best = m1.abs().max(m2.abs()).max(eval(length_m));
-    if q_load.abs() > 1.0e-12 {
-        let x_crit = -shear_slope / q_load;
-        if x_crit > 0.0 && x_crit < length_m {
-            best = best.max(eval(x_crit));
-        }
-    }
-    best
 }
 
 fn solve_failed_diagnostic(node: Option<NodeId>, lc_name: &str, detail: &str) -> Diagnostic {

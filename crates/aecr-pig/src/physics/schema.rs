@@ -846,10 +846,10 @@ pub fn check_port_compatibility(
 )]
 #[serde(rename_all = "snake_case")]
 pub enum FixtureSizingStandard {
-    /// IPC 2024 Table E103.3(2) predominantly flush-tank WSFU curve.
+    /// IPC 2024 Table E103.3(3) predominantly flush-tank WSFU curve.
     #[default]
     Ipc2024FlushTank,
-    /// IPC 2024 Table E103.3(2) predominantly flushometer-valve WSFU curve.
+    /// IPC 2024 Table E103.3(3) predominantly flushometer-valve WSFU curve.
     Ipc2024FlushValve,
     /// EN 806-3 simplified loading-unit (LU) simultaneous flow curve.
     En806_3,

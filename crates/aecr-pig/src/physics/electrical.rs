@@ -10,7 +10,8 @@ use electr::core::{
 use electr::fault::{FaultOptions, FaultResult, VoltageFactorMode, calculate_all_buses_3ph};
 use electr::flow::{BranchFlowResult, FlowError, PowerFlowOptions, solve_newton_raphson};
 use electr::protect::{
-    CableCatalog, CableSizingInput, CableSpec, InstallationMethod, ProtectError, evaluate_cable,
+    CableCatalog, CableSizingInput, CableSpec, InstallationMethod, PanelCircuitLoad, PanelPhase,
+    ProtectError, evaluate_cable,
 };
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::dtype::DType;
@@ -1053,7 +1054,8 @@ cumulative_v_drop_pct,status\n",
 }
 
 /// Balances single-phase circuits across L1, L2, and L3 using greedy Longest Processing Time (LPT)
-/// scheduling to minimize `(max - min) / max` phase current imbalance percentage.
+/// scheduling (delegated to [`electr::protect::balance_panel_phases`]) to minimize
+/// `(max - min) / max` phase current imbalance percentage.
 ///
 /// Balanced [`PhaseAssignment::ThreePhase`] circuits remain three-phase and contribute one-third
 /// of their demand VA equally to each phase. Current values in the returned [`PhaseBalanceReport`]
@@ -1065,49 +1067,67 @@ pub fn balance_panel_phases(circuits: &mut [FinalCircuitSpec]) -> PhaseBalanceRe
 
 /// Balances single-phase circuits across L1, L2, and L3 via greedy LPT and reports phase currents
 /// at `line_to_line_v` volts.
+///
+/// Invalid inputs never fail: a non-finite or negative `load_va`, or a non-finite or non-positive
+/// `demand_factor`, counts as zero demand, and a non-finite or non-positive `line_to_line_v` falls
+/// back to 400 V. A `demand_factor` above 1 scales `load_va` directly.
 pub fn balance_panel_phases_at_voltage(
     circuits: &mut [FinalCircuitSpec],
     line_to_line_v: f64,
 ) -> PhaseBalanceReport {
-    let mut totals_va = [0.0_f64; 3];
-    let mut single_phase_indices: Vec<(usize, f64)> = Vec::new();
+    let v_ll = if line_to_line_v.is_finite() && line_to_line_v > 0.0 {
+        line_to_line_v
+    } else {
+        DEFAULT_PANEL_LINE_TO_LINE_V
+    };
+    let loads: Vec<PanelCircuitLoad> = circuits.iter().map(panel_circuit_load).collect();
+    let Ok(balance) = electr::protect::balance_panel_phases(&loads, v_ll) else {
+        // Unreachable after clamping; leave phases untouched and report an unloaded panel.
+        return build_phase_balance_report([0.0; 3], v_ll);
+    };
 
-    for (idx, circ) in circuits.iter().enumerate() {
-        let demand_va = effective_demand_va(circ);
-        if circ.phase.is_three_phase() {
-            let third = demand_va / 3.0;
-            totals_va[0] += third;
-            totals_va[1] += third;
-            totals_va[2] += third;
-        } else {
-            single_phase_indices.push((idx, demand_va));
-        }
-    }
-
-    // Greedy LPT: assign largest single-phase demand first to the lightest phase.
-    single_phase_indices.sort_by(|&(ia, va), &(ib, vb)| {
-        vb.total_cmp(&va)
-            .then_with(|| circuits[ia].circuit_id.cmp(&circuits[ib].circuit_id))
-            .then_with(|| ia.cmp(&ib))
-    });
-
-    for (idx, demand_va) in single_phase_indices {
-        let mut best_phase = 0_usize;
-        if totals_va[1] < totals_va[best_phase] {
-            best_phase = 1;
-        }
-        if totals_va[2] < totals_va[best_phase] {
-            best_phase = 2;
-        }
-        circuits[idx].phase = match best_phase {
-            0 => PhaseAssignment::L1,
-            1 => PhaseAssignment::L2,
-            _ => PhaseAssignment::L3,
+    for (circ, phase) in circuits.iter_mut().zip(&balance.assignments) {
+        circ.phase = match phase {
+            PanelPhase::L1 => PhaseAssignment::L1,
+            PanelPhase::L2 => PhaseAssignment::L2,
+            PanelPhase::L3 => PhaseAssignment::L3,
+            PanelPhase::ThreePhase => PhaseAssignment::ThreePhase,
         };
-        totals_va[best_phase] += demand_va;
     }
 
-    build_phase_balance_report(totals_va, line_to_line_v)
+    let [l1_current_a, l2_current_a, l3_current_a] = balance.phase_current_a;
+    PhaseBalanceReport {
+        l1_va: balance.phase_va[0],
+        l2_va: balance.phase_va[1],
+        l3_va: balance.phase_va[2],
+        l1_current_a,
+        l2_current_a,
+        l3_current_a,
+        imbalance_pct: balance.imbalance_pct,
+        max_phase_current_a: l1_current_a.max(l2_current_a).max(l3_current_a),
+        min_phase_current_a: l1_current_a.min(l2_current_a).min(l3_current_a),
+    }
+}
+
+/// Maps a final circuit to an engine input, clamping invalid load or demand factor to zero demand.
+fn panel_circuit_load(circ: &FinalCircuitSpec) -> PanelCircuitLoad {
+    let valid = circ.load_va.is_finite()
+        && circ.load_va >= 0.0
+        && circ.demand_factor.is_finite()
+        && circ.demand_factor > 0.0;
+    let (load_va, demand_factor) = if !valid {
+        (0.0, 0.0)
+    } else if circ.demand_factor > 1.0 {
+        (circ.load_va * circ.demand_factor, 1.0)
+    } else {
+        (circ.load_va, circ.demand_factor)
+    };
+    PanelCircuitLoad {
+        id: circ.circuit_id.clone(),
+        load_va,
+        demand_factor,
+        three_phase: circ.phase.is_three_phase(),
+    }
 }
 
 /// Evaluates a distribution panel's final circuits via [`electr::protect::evaluate_cable`],
@@ -1310,18 +1330,6 @@ pub fn evaluate_panel_schedule(
         passed,
         diagnostics,
     })
-}
-
-fn effective_demand_va(circ: &FinalCircuitSpec) -> f64 {
-    if circ.load_va.is_finite()
-        && circ.load_va >= 0.0
-        && circ.demand_factor.is_finite()
-        && circ.demand_factor > 0.0
-    {
-        circ.load_va * circ.demand_factor
-    } else {
-        0.0
-    }
 }
 
 fn build_phase_balance_report(totals_va: [f64; 3], line_to_line_v: f64) -> PhaseBalanceReport {

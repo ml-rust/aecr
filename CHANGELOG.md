@@ -11,6 +11,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `civil`: Daylight, grading, cut/fill balance and pipe normal-depth searches use the shared `solvr` 0.6.3 bisection. No action needed.
 - `collision`: Clash detection, scan-to-model deviation and viewer picking use the shared `cadr` 0.6.5 collision and spatial-index queries. No action needed.
+- `structural`: Member checks and column drift run on `femr` 0.6, whose beam span-moment and chord-drift results replace aecr's own copies. Results are unchanged.
+- `electrical`: Panel phase balancing runs on `electr` 0.2.1. Assignments and imbalance are unchanged.
+- `sewerage`: Gravity sewer, sanitary and pumping station design run on `hydr` 0.5.1, with the same types and results. Error messages now come from the engine.
+- `plumbing`: Pipe-tree sizing runs on `mepr` 0.3.1, and a supply root that carries fixture units is now rejected. Move those fixture units onto a branch node.
+
+### Fixed
+
+- `plumbing`: IPC flush-valve demand now matches IPC Appendix E Table E103.3(3) at 50, 80, 200 and 2000 WSFU, so some branches size differently. Re-run plumbing sizing on flush-valve systems.
 
 ## [0.28.0] - 2026-12-09
 
