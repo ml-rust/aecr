@@ -20,8 +20,8 @@ pub use layered::{
     AccessibilityAmendment, ClauseCitationAmendment, CodeAmendmentFormat, CodeAmendmentLayer,
     CodeLayerTier, CompartmentAmendment, DryRiserAmendment, FireSafetyAmendment,
     HabitableAmendment, HeightThresholdAmendment, LayeredCodeStack, LocalOverlayAmendment,
-    ManualReviewClauseAmendment, MepCodeLimits, MepCodeLimitsAmendment, MepSizingTables,
-    ResolvedLayeredPack, SizingTablePoint, StaircaseAmendment, TravelDistanceAmendment,
+    ManualReviewClauseAmendment, MepCodeLimits, MepCodeLimitsAmendment, ResolvedLayeredPack,
+    StaircaseAmendment, TravelDistanceAmendment,
 };
 pub use model::{
     AccessibleToiletInput, BuildingComplianceInput, CompartmentInput, CorridorInput, DoorInput,

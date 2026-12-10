@@ -7,6 +7,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Removed
+
+- `aecr-codes`: remove duplicate `MepSizingTables` IPC and EN 806-3 plumbing demand tables. Use `mepr::plumbing::fixture_units_to_flow_m3_s` or `aecr_pig::physics::fixture_units_to_flow_m3_s`.
+
 ## [0.29.0] - 2026-12-10
 
 ### Changed

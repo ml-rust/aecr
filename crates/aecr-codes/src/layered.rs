@@ -1,4 +1,4 @@
-//! Layered building code stacks, JSON/TOML amendment merging, field provenance, and MEP sizing tables.
+//! Layered building code stacks, JSON/TOML amendment merging, and field provenance.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -11,8 +11,6 @@ use crate::model::BuildingComplianceInput;
 use crate::report::ComplianceReport;
 use crate::rules::{LocalOverlayRule, ManualReviewClause, StatutoryRulePack};
 use crate::statutory::ComplianceEngine;
-
-const ISO_MEP_SIZING_TABLES_JSON: &str = include_str!("../packs/iso/mep_sizing_tables.json");
 
 /// Precedence tier of a layered building code amendment.
 ///
@@ -656,74 +654,6 @@ impl LayeredCodeStack {
     }
 }
 
-/// Single `(units, flow_l_s)` breakpoint in a piecewise-linear plumbing sizing table.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SizingTablePoint {
-    /// Fixture or loading units (`WSFU` or `LU`, strictly positive).
-    pub units: f64,
-    /// Peak simultaneous demand flow rate in liters per second (`L/s`).
-    pub flow_l_s: f64,
-}
-
-/// Piecewise-linear plumbing demand sizing tables for IPC Table E103.3(2) and EN 806-3.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MepSizingTables {
-    /// Citation for IPC Table E103.3(2) WSFU demand curves.
-    pub ipc_citation: ClauseCitation,
-    /// Citation for EN 806-3 loading unit (LU) demand curve.
-    pub en_806_citation: ClauseCitation,
-    /// IPC Table E103.3(2) breakpoints for predominantly flush-tank systems (`WSFU -> L/s`).
-    pub ipc_e103_3_2_flush_tank: Vec<SizingTablePoint>,
-    /// IPC Table E103.3(2) breakpoints for predominantly flushometer-valve systems (`WSFU -> L/s`).
-    pub ipc_e103_3_2_flush_valve: Vec<SizingTablePoint>,
-    /// EN 806-3 simplified method breakpoints (`LU -> L/s`).
-    pub en_806_3_lu: Vec<SizingTablePoint>,
-}
-
-impl MepSizingTables {
-    /// Loads and validates the embedded ISO/IPC/EN built-in plumbing sizing tables.
-    pub fn builtin_iso() -> Result<Self, CodeError> {
-        Self::from_json_str(ISO_MEP_SIZING_TABLES_JSON)
-    }
-
-    /// Parses and validates [`MepSizingTables`] from a JSON string.
-    pub fn from_json_str(json: &str) -> Result<Self, CodeError> {
-        let tables: Self = serde_json::from_str(json)?;
-        tables.validate()?;
-        Ok(tables)
-    }
-
-    /// Validates citations and monotonic positive breakpoints for all lookup curves.
-    pub fn validate(&self) -> Result<(), CodeError> {
-        validate_citation_fields(&self.ipc_citation, "mep_sizing_tables.ipc_citation")?;
-        validate_citation_fields(&self.en_806_citation, "mep_sizing_tables.en_806_citation")?;
-        validate_curve(&self.ipc_e103_3_2_flush_tank, "ipc_e103_3_2_flush_tank")?;
-        validate_curve(&self.ipc_e103_3_2_flush_valve, "ipc_e103_3_2_flush_valve")?;
-        validate_curve(&self.en_806_3_lu, "en_806_3_lu")?;
-        Ok(())
-    }
-
-    /// Interpolates peak domestic water demand (`L/s`) for flush-tank `wsfu` via IPC Table E103.3(2).
-    ///
-    /// Returns `0.0` for `wsfu == 0.0`, linearly interpolates between `(0.0, 0.0)` and table
-    /// breakpoints, and linearly extrapolates above the highest breakpoint using the final slope.
-    pub fn lookup_wsfu_flush_tank_l_s(&self, wsfu: f64) -> Result<f64, CodeError> {
-        interpolate_curve(&self.ipc_e103_3_2_flush_tank, wsfu, "wsfu_flush_tank")
-    }
-
-    /// Interpolates peak domestic water demand (`L/s`) for flush-valve `wsfu` via IPC Table E103.3(2).
-    pub fn lookup_wsfu_flush_valve_l_s(&self, wsfu: f64) -> Result<f64, CodeError> {
-        interpolate_curve(&self.ipc_e103_3_2_flush_valve, wsfu, "wsfu_flush_valve")
-    }
-
-    /// Interpolates peak domestic water demand (`L/s`) for EN 806-3 loading units (`lu`).
-    pub fn lookup_en806_lu_l_s(&self, lu: f64) -> Result<f64, CodeError> {
-        interpolate_curve(&self.en_806_3_lu, lu, "en_806_3_lu")
-    }
-}
-
 fn seed_base_provenance(pack: &StatutoryRulePack) -> BTreeMap<String, CodeLayerTier> {
     let mut map = BTreeMap::new();
     let base = CodeLayerTier::Base;
@@ -1344,69 +1274,6 @@ fn validate_positive_f64(value: f64, label: &str) -> Result<(), CodeError> {
     Ok(())
 }
 
-fn validate_curve(points: &[SizingTablePoint], label: &str) -> Result<(), CodeError> {
-    if points.len() < 2 {
-        return Err(CodeError::InvalidRulePack(format!(
-            "sizing table `{label}` requires at least 2 breakpoints"
-        )));
-    }
-    let mut prev_units = 0.0_f64;
-    let mut prev_flow = 0.0_f64;
-    for (idx, pt) in points.iter().enumerate() {
-        if !pt.units.is_finite() || pt.units <= prev_units {
-            return Err(CodeError::InvalidRulePack(format!(
-                "sizing table `{label}` breakpoint {idx} units ({}) must be strictly ascending > {prev_units}",
-                pt.units
-            )));
-        }
-        if !pt.flow_l_s.is_finite() || pt.flow_l_s < prev_flow || pt.flow_l_s <= 0.0 {
-            return Err(CodeError::InvalidRulePack(format!(
-                "sizing table `{label}` breakpoint {idx} flow_l_s ({}) must be finite and non-decreasing > 0",
-                pt.flow_l_s
-            )));
-        }
-        prev_units = pt.units;
-        prev_flow = pt.flow_l_s;
-    }
-    Ok(())
-}
-
-fn interpolate_curve(
-    points: &[SizingTablePoint],
-    units: f64,
-    label: &str,
-) -> Result<f64, CodeError> {
-    if !units.is_finite() || units < 0.0 {
-        return Err(CodeError::MissingBuildingMetric(format!(
-            "{label} units must be finite and >= 0.0 (got {units})"
-        )));
-    }
-    if units == 0.0 {
-        return Ok(0.0);
-    }
-    let first = points
-        .first()
-        .ok_or_else(|| CodeError::InvalidRulePack(format!("sizing table `{label}` is empty")))?;
-    if units <= first.units {
-        return Ok(first.flow_l_s * (units / first.units));
-    }
-    for window in points.windows(2) {
-        let lo = window[0];
-        let hi = window[1];
-        if units <= hi.units {
-            let t = (units - lo.units) / (hi.units - lo.units);
-            return Ok(lo.flow_l_s + t * (hi.flow_l_s - lo.flow_l_s));
-        }
-    }
-    let [.., p0, p1] = *points else {
-        return Err(CodeError::InvalidRulePack(format!(
-            "sizing table `{label}` requires at least 2 breakpoints"
-        )));
-    };
-    let slope = (p1.flow_l_s - p0.flow_l_s) / (p1.units - p0.units);
-    Ok(p1.flow_l_s + slope * (units - p1.units))
-}
-
 const fn purpose_group_key(group: PurposeGroup) -> &'static str {
     match group {
         PurposeGroup::SmallResidential => "SmallResidential",
@@ -1422,9 +1289,7 @@ const fn purpose_group_key(group: PurposeGroup) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CodeAmendmentFormat, CodeAmendmentLayer, CodeLayerTier, LayeredCodeStack, MepSizingTables,
-    };
+    use super::{CodeAmendmentFormat, CodeAmendmentLayer, CodeLayerTier, LayeredCodeStack};
     use crate::error::CodeError;
     use crate::jurisdiction::PurposeGroup;
 
@@ -1627,39 +1492,6 @@ min_supply_pressure_kpa = 600.0
         assert!(matches!(
             mep_stack.resolve(),
             Err(CodeError::InvalidRulePack(_))
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn builtin_mep_sizing_tables_interpolate_ipc_and_en806_cleanly() -> Result<(), CodeError> {
-        let tables = MepSizingTables::builtin_iso()?;
-
-        // Exact breakpoints.
-        assert!((tables.lookup_wsfu_flush_tank_l_s(0.0)? - 0.0).abs() < 1e-12);
-        assert!((tables.lookup_wsfu_flush_tank_l_s(10.0)? - 0.92).abs() < 1e-12);
-        assert!((tables.lookup_wsfu_flush_valve_l_s(10.0)? - 1.58).abs() < 1e-12);
-        assert!((tables.lookup_en806_lu_l_s(20.0)? - 0.70).abs() < 1e-12);
-
-        // Piecewise-linear midpoint interpolation: WSFU 15 (1.14) to 20 (1.32) -> 17.5 = 1.23.
-        assert!((tables.lookup_wsfu_flush_tank_l_s(17.5)? - 1.23).abs() < 1e-12);
-
-        // Flush-valve demand exceeds flush-tank demand at equal WSFU.
-        assert!(
-            tables.lookup_wsfu_flush_valve_l_s(35.0)? > tables.lookup_wsfu_flush_tank_l_s(35.0)?
-        );
-
-        // Monotonic above highest breakpoint.
-        assert!(tables.lookup_en806_lu_l_s(6000.0)? > tables.lookup_en806_lu_l_s(5000.0)?);
-
-        // Rejects negative and non-finite inputs.
-        assert!(matches!(
-            tables.lookup_wsfu_flush_tank_l_s(-1.0),
-            Err(CodeError::MissingBuildingMetric(_))
-        ));
-        assert!(matches!(
-            tables.lookup_en806_lu_l_s(f64::NAN),
-            Err(CodeError::MissingBuildingMetric(_))
         ));
         Ok(())
     }
