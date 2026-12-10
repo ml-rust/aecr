@@ -7,6 +7,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-10
+
 ### Changed
 
 - `civil`: Daylight, grading, cut/fill balance and pipe normal-depth searches use the shared `solvr` 0.6.3 bisection. No action needed.
